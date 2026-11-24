@@ -1617,6 +1617,7 @@ InsertResult RadixShmemTree::insert_impl(const uint64_t* hashes, int n,
     // Prefix broke (parent evicted/shrunk): real matched < start, can't form a
     // contiguous prefix from `start`. Reject entirely; all slots are unused.
     if (match.matched_blocks < start) {
+        result.error = InsertError::FULL_PATH_MISSING;
         result.unused_slots.assign(ext_slots, ext_slots + ext_num_slots);
         write_unlock();
         return finish();
