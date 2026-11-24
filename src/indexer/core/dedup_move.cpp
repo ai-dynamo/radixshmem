@@ -11,7 +11,7 @@ namespace radixshmem {
 
 namespace {
 
-constexpr uint32_t AUX_LRU_STEPS = 4096;
+constexpr uint32_t AUX_LRU_STEPS = 256;
 
 uint64_t age_of(uint64_t ts, uint64_t now) { return now > ts ? now - ts : 0; }
 

@@ -526,7 +526,7 @@ static void test_adopt_after_reset() {
 }
 
 static void test_slot_lru_by_ts() {
-    TEST_BEGIN("SlotLru::insert_by_ts: by time, into an empty list, past the step limit at the head");
+    TEST_BEGIN("SlotLru::insert_by_ts: from the nearer end, into an empty list, a step limit stops it in place");
     std::vector<SlotLruEntry> e(16);
     AuxListAnchors anchors{INVALID_SLOT_LINK, INVALID_SLOT_LINK};
     SlotLru::init_region(e.data(), 16);
@@ -540,9 +540,13 @@ static void test_slot_lru_by_ts() {
     assert(anchors.head == 13 && e[13].prev == INVALID_SLOT_LINK && e[13].next == 0);
     lru.insert_by_ts(14, 1, 0, 200, 0);
     assert(anchors.tail == 14 && e[9].next == 14);
+    lru.insert_by_ts(15, 1, 0, 65, 1);    // nearer the head; one step stops it after 0, not 1
+    assert(e[15].prev == 0 && e[15].next == 1);
+    lru.insert_by_ts(11, 1, 0, 125, 1);   // nearer the tail; one step stops it after 8, not 7
+    assert(e[11].prev == 8 && e[11].next == 9);
     std::vector<int32_t> order;
     for (uint32_t cur = anchors.head; cur != INVALID_SLOT_LINK; cur = e[cur].next) order.push_back((int32_t)cur);
-    assert(order == (std::vector<int32_t>{13, 0, 1, 2, 12, 3, 4, 5, 6, 7, 8, 9, 14}));
+    assert(order == (std::vector<int32_t>{13, 0, 15, 1, 2, 12, 3, 4, 5, 6, 7, 8, 11, 9, 14}));
     TEST_PASS();
 }
 
