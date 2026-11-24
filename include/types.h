@@ -332,7 +332,7 @@ enum class InsertError : uint32_t {
     MEMPOOL_FULL   = 4,   // out of slots; insert may be partial (unlanded slots in unused_slots)
     REMOTE_FAILED  = 5,   // remote_insert only: transport error / bad target / request rejected
     BAD_REQUEST       = 6,   // component publish: component disabled / bad window shape
-    FULL_PATH_MISSING = 7,   // component publish: [0, n) Full path incomplete
+    FULL_PATH_MISSING = 7,   // Full path incomplete: [0, start) for a FULL insert, [0, n) for a component publish
     RESET             = 8,
 };
 

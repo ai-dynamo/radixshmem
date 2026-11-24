@@ -211,7 +211,7 @@ Publishes one component of the prefix `hashes[0, n)`. The local tree is updated 
 
 | Case | Result |
 |---|---|
-| `matched < start` | Nothing is inserted and every slot is returned in `unused_slots`; `error` is still `OK`. |
+| `matched < start` | Nothing is inserted and every slot is returned in `unused_slots`; `error` is `FULL_PATH_MISSING`. |
 | `matched == start` | The slots are placed on `hashes[start, start + num_slots)`. |
 | `matched > start` | The first `matched - start` slots are skipped (another writer inserted those blocks) and returned in `unused_slots`. |
 
@@ -237,7 +237,7 @@ SWA and MAMBA slots must come from the matching pool, and the FULL path `[0, n)`
 | `OK` | Published, including when every block was already there. |
 | `NODE_POOL_FULL`, `DATA_POOL_FULL`, `HT_POOL_FULL` | The tree ran out of nodes, node data or child table entries; what the call inserted is rolled back. |
 | `BAD_REQUEST` | SWA or MAMBA: component not enabled, `num_slots` out of range, or `start != 0`. |
-| `FULL_PATH_MISSING` | SWA or MAMBA: the FULL path `[0, n)` is not in the tree. |
+| `FULL_PATH_MISSING` | FULL: the prefix `[0, start)` is not in the tree. SWA or MAMBA: the FULL path `[0, n)` is not in the tree. |
 
 Every input slot is either taken by the tree or returned in `unused_slots`. With `auto_recycle` the call recycles them itself; otherwise the caller does.
 
@@ -503,7 +503,7 @@ enum class InsertError : uint32_t {
     MEMPOOL_FULL      = 4,  // remote_allocate*: the target's pool cannot supply the slots
     REMOTE_FAILED     = 5,  // remote inserts: see InsertResult::remote_status
     BAD_REQUEST       = 6,  // SWA / MAMBA publish: invalid arguments
-    FULL_PATH_MISSING = 7,  // SWA / MAMBA publish: the FULL path [0, n) is missing
+    FULL_PATH_MISSING = 7,  // FULL insert: [0, start) missing; SWA / MAMBA publish: [0, n) missing
     RESET             = 8,  // adopt: the tree was reset after its slots were allocated
 };
 
