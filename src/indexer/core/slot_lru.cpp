@@ -45,13 +45,24 @@ void SlotLru::push_tail(int32_t slot, uint32_t node_id, uint32_t idx,
 void SlotLru::insert_by_ts(int32_t slot, uint32_t node_id, uint32_t idx,
                            uint64_t ts, uint32_t max_steps) {
     if (linked(slot)) unlink(slot);
-    uint32_t after = anchors_->tail;
-    for (uint32_t steps = 0; after != INVALID_SLOT_LINK && entries_[after].ts > ts;
-         after = entries_[after].prev)
-        if (++steps > max_steps) {
-            after = INVALID_SLOT_LINK;
-            break;
+    // Walk from the end nearer in time, at most max_steps; past that, link where the walk stopped.
+    uint32_t after = INVALID_SLOT_LINK;   // link after this entry; INVALID_SLOT_LINK = at the head
+    const uint32_t head = anchors_->head, tail = anchors_->tail;
+    if (tail != INVALID_SLOT_LINK && entries_[tail].ts <= ts) {
+        after = tail;
+    } else if (head != INVALID_SLOT_LINK && entries_[head].ts <= ts) {
+        if (ts - entries_[head].ts < entries_[tail].ts - ts) {
+            after = head;
+            for (uint32_t steps = 0; steps < max_steps && entries_[after].next != INVALID_SLOT_LINK &&
+                                     entries_[entries_[after].next].ts <= ts; steps++)
+                after = entries_[after].next;
+        } else {
+            after = entries_[tail].prev;
+            for (uint32_t steps = 0; steps < max_steps && after != INVALID_SLOT_LINK && entries_[after].ts > ts;
+                 steps++)
+                after = entries_[after].prev;
         }
+    }
     SlotLruEntry& e = entries_[slot];
     e.node_id = node_id;
     e.idx = idx;

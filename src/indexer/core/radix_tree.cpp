@@ -1005,25 +1005,43 @@ void RadixShmemTree::leaf_list_move_to_tail(uint32_t node_id) {
     leaf_list_add(node_id);
 }
 
+constexpr uint32_t LEAF_LRU_STEPS = 4096;
+
 void RadixShmemTree::leaf_list_insert_by_access_time(uint32_t node_id) {
     ShmHeader* hdr = header();
     TreeNode* node = nodes_.get(node_id);
     uint64_t t = node->last_access_time.load(std::memory_order_relaxed);
+    auto at = [&](uint32_t id) { return nodes_.get(id)->last_access_time.load(std::memory_order_relaxed); };
 
-    uint32_t cur = hdr->leaf_list_tail;
-    while (cur != INVALID_NODE_ID) {
-        TreeNode* cn = nodes_.get(cur);
-        if (cn->last_access_time.load(std::memory_order_relaxed) <= t) {
-            node->leaf_prev = cur;
-            node->leaf_next = cn->leaf_next;
-            if (cn->leaf_next != INVALID_NODE_ID)
-                nodes_.get(cn->leaf_next)->leaf_prev = node_id;
-            else
-                hdr->leaf_list_tail = node_id;
-            cn->leaf_next = node_id;
-            return;
+    // Walk from the end nearer in time, at most LEAF_LRU_STEPS; past that, link where the walk stopped.
+    uint32_t cur = INVALID_NODE_ID;   // link after this leaf; INVALID_NODE_ID = at the head
+    const uint32_t head = hdr->leaf_list_head, tail = hdr->leaf_list_tail;
+    if (tail != INVALID_NODE_ID && at(tail) <= t) {
+        cur = tail;
+    } else if (head != INVALID_NODE_ID && at(head) <= t) {
+        if (t - at(head) < at(tail) - t) {
+            cur = head;
+            for (uint32_t s = 0; s < LEAF_LRU_STEPS; s++) {
+                const uint32_t next = nodes_.get(cur)->leaf_next;
+                if (next == INVALID_NODE_ID || at(next) > t) break;
+                cur = next;
+            }
+        } else {
+            cur = nodes_.get(tail)->leaf_prev;
+            for (uint32_t s = 0; s < LEAF_LRU_STEPS && cur != INVALID_NODE_ID && at(cur) > t; s++)
+                cur = nodes_.get(cur)->leaf_prev;
         }
-        cur = cn->leaf_prev;
+    }
+    if (cur != INVALID_NODE_ID) {
+        TreeNode* cn = nodes_.get(cur);
+        node->leaf_prev = cur;
+        node->leaf_next = cn->leaf_next;
+        if (cn->leaf_next != INVALID_NODE_ID)
+            nodes_.get(cn->leaf_next)->leaf_prev = node_id;
+        else
+            hdr->leaf_list_tail = node_id;
+        cn->leaf_next = node_id;
+        return;
     }
 
     node->leaf_prev = INVALID_NODE_ID;
