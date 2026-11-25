@@ -795,7 +795,18 @@ void RadixClient::recycle_slots(const int32_t* slots, int num,
     local_->recycle_slots(slots, num, component);
 }
 
-void RadixClient::reset() {
+uint64_t RadixClient::reset_generation() const {
+    return local_ ? local_->tree().reset_generation() : 0;
+}
+
+int RadixClient::release_kept_slots(const int32_t* slots, int num, ComponentType component,
+                                    uint64_t generation) {
+    if (!local_) return 0;
+    require_writable("release_kept_slots");
+    return local_->tree().release_kept_slots(slots, num, component, generation);
+}
+
+void RadixClient::reset(const std::vector<int32_t>* keep) {
     require_writable("reset");
     std::lock_guard<std::mutex> g(reset_mu_);
     int32_t rank = -1;
@@ -811,7 +822,7 @@ void RadixClient::reset() {
     } unlock{tree};
     if (tree.reset_generation() != gen) return;
     if (rank < 0) {
-        tree.reset();
+        tree.reset(nullptr, 0, keep);
         return;
     }
     // The routes go first, while the tree still lists them.
@@ -820,7 +831,7 @@ void RadixClient::reset() {
     for (const NodeHead& h : tree.node_heads()) own.push_back({h.first_hash, rank, h.tree_node_id});
     rht_->reset(own.data(), (int)own.size());
     std::vector<NodeHead> left;
-    tree.reset(&left, published);
+    tree.reset(&left, published, keep);
     own.clear();
     for (const NodeHead& h : left) own.push_back({h.first_hash, rank, h.tree_node_id});
     if (!own.empty()) {
@@ -980,6 +991,7 @@ int RadixClient::dedup_move(int rank, const uint64_t* hashes, int n, int tail_ca
     if (n <= 0 || !local_ || !distributed_) return 0;
     RadixShmemTree& tree = local_->tree();
     recycle_held_landing();
+    const uint64_t gen = tree.reset_generation();
     // Our copy must outlive the source's: hold it until what moves has landed.
     TreeComponentQueryResult held =
         tree.query_components(hashes, n, COMPONENT_MASK_FULL, true, false);
@@ -987,7 +999,6 @@ int RadixClient::dedup_move(int rank, const uint64_t* hashes, int n, int tail_ca
         (void)tree.dec_ref(hashes, n, std::move(held.pin));
         return 0;
     }
-    const uint64_t gen = tree.reset_generation();
     DedupRequest req;
     req.rank = peer_reg_->my_rank();
     req.tail_cap = tail_cap;

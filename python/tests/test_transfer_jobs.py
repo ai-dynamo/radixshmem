@@ -52,9 +52,9 @@ def item(op=XFER_WRITE):
     return 1, int(FULL), [5, 6], [10, 11], op
 
 
-def run(jobs, plans):
+def run(jobs, plans, iclient=None):
     srv = RadixServer(ServerConfig(name="/py_tj"))
-    srv._xfer = FakeXfer(plans)
+    srv._xfer, srv._iclient = FakeXfer(plans), iclient
     for ticket, job in enumerate(jobs, start=1):
         job.ticket, job.segs = ticket, ["seg"] * len(job.items)
         srv._jobs[ticket] = job
@@ -118,7 +118,93 @@ def test_items_go_out_in_their_direction_and_resolved_items_are_skipped():
     assert [r[0] for r in job.replies] == [True, True, False]
 
 
+class ResetIndex:
+    """The server's index client as a reset sees it."""
+
+    def __init__(self, gen=0):
+        self.gen, self.keeps, self.released = gen, [], []
+
+    def reset_generation(self):
+        return self.gen
+
+    def reset(self, keep=None):
+        self.keeps.append(None if keep is None else [[int(x) for x in k] for k in keep])
+        self.gen += 1
+
+    def release_kept_slots(self, slots, kind, generation):
+        self.released.append((kind, [int(x) for x in slots], generation))
+
+
+def start_loop(srv, jobs):
+    for ticket, job in enumerate(jobs, start=1):
+        job.ticket, job.segs = ticket, ["seg"] * len(job.items)
+        srv._jobs[ticket] = job
+        srv._queue.append(job)
+    srv._running = True
+    srv._thread = threading.Thread(target=srv._transfer_loop, daemon=True)
+    srv._thread.start()
+
+
+def stop_loop(srv):
+    srv._running = False
+    srv._wake.set()
+    srv._thread.join(5)
+
+
+def test_a_reset_keeps_the_slots_of_a_read_in_flight_until_it_ends():
+    S, OK = _data.XferState, _data.XFER_OK
+    srv = RadixServer(ServerConfig(name="/py_tj_reset"))
+    srv._xfer, srv._iclient = FakeXfer([(S.PENDING, OK), (S.PENDING, OK)]), ResetIndex()
+    job = _Job([item(XFER_READ), item(XFER_WRITE)], time.monotonic() + 30, generation=0)
+    start_loop(srv, [job])
+    try:
+        wait_for(lambda: len(srv._xfer.calls) == 2)
+        assert srv.reset_index() == 1
+        assert srv._iclient.keeps == [[[10, 11], [], []]]   # the read's local slots, not the write's
+        assert srv._iclient.released == []
+        for h in srv._xfer.handles:
+            srv._xfer.handles[h][0] = S.COMPLETED
+        wait_for(lambda: job.done)
+        assert srv._iclient.released == [(FULL, [10, 11], 1)]
+    finally:
+        stop_loop(srv)
+
+
+def test_a_reset_keeps_the_slots_of_a_read_the_engine_holds_until_it_is_reaped():
+    S, EBUSY, OK = _data.XferState, _data.XFER_EBUSY, _data.XFER_OK
+    srv = RadixServer(ServerConfig(name="/py_tj_reset_zombie"))
+    srv._xfer, srv._iclient = FakeXfer([(S.PENDING, EBUSY)]), ResetIndex()
+    job = _Job([item(XFER_READ)], time.monotonic() + 0.2, generation=0)
+    start_loop(srv, [job])
+    try:
+        wait_for(lambda: job.done)
+        assert job.replies[0][3] == XFER_IN_FLIGHT and srv._zombies == [1]
+        assert srv.reset_index() == 1 and srv._iclient.keeps == [[[10, 11], [], []]]
+        srv._xfer.handles[1][1] = OK
+        wait_for(lambda: srv._iclient.released)
+        assert srv._zombies == [] and srv._iclient.released == [(FULL, [10, 11], 1)]
+    finally:
+        stop_loop(srv)
+
+
+def test_reads_staged_before_a_reset_are_not_issued():
+    S, OK = _data.XferState, _data.XFER_OK
+    job = _Job([item(XFER_READ), item(XFER_WRITE)], time.monotonic() + 5, generation=0)
+    srv = run([job], [(S.COMPLETED, OK)], ResetIndex(gen=1))
+    assert srv._xfer.calls == [(XFER_WRITE, [10, 11], [5, 6])]
+    assert job.replies[0][0] is False and job.replies[0][3] == "the index was reset after the slots were staged"
+    assert job.replies[1][0] is True
+
+
+def test_a_server_without_a_data_plane_resets_its_index_directly():
+    srv = RadixServer(ServerConfig(name="/py_tj_reset_direct"))
+    srv._iclient = ResetIndex()
+    assert srv.reset_index() == 1 and srv._iclient.keeps == [None]
+
+
 class StubIndex:
+    gen = 0
+
     def __init__(self, hit=0, status=None, full_error=None, run_errors=None, alloc=None):
         self.hit, self.next = hit, 100
         self.status, self.full_error, self.run_errors = status, full_error, run_errors or {}
@@ -155,13 +241,19 @@ class StubIndex:
     def recycle_slots(self, slots, kind):
         self.log.append(("local recycle", kind, [int(x) for x in slots]))
 
+    def reset_generation(self):
+        return self.gen
+
+    def reset(self):
+        self.log.append(("reset",))
+
 
 class StubTransport:
     def __init__(self, replies):
         self.replies = replies
         self.items = []
 
-    def submit(self, items, timeout_ms):
+    def submit(self, items, timeout_ms, generation=None):
         self.items = list(items)
         return 1
 
@@ -294,8 +386,9 @@ def test_push_rejects_parts_that_end_outside_the_path():
         c.close()
 
 
-def pull_job(c, replies):
+def pull_job(c, replies, gen=None):
     job = PullJob(1, c)
+    job._gen = gen
     job._q, job._hashes = SimpleNamespace(finalize=lambda: None), np.arange(8, dtype=np.uint64)
     job._items = [(1, int(FULL), [5, 6], [10, 11]), (1, int(SWA), [7], [12])]
     job._staged = {FULL: (0, np.array([10, 11], dtype=np.int32)), SWA: (0, np.array([12], dtype=np.int32))}
@@ -312,6 +405,44 @@ def test_pull_keeps_the_staging_slots_a_read_may_still_reach():
     c = client(StubIndex())
     pull_job(c, [(False, 0, 0, "XferState.FAILED"), (False, 0, 0, XFER_IN_FLIGHT)])
     assert c._index.log == [("local recycle", FULL, [10, 11])]
+
+
+def test_a_pull_completed_after_a_reset_takes_none_of_its_staged_slots():
+    index = StubIndex()
+    index.gen = 1
+    c = client(index)
+    job = pull_job(c, [(True, 64, 1, ""), (False, 0, 0, "XferState.FAILED")], gen=0)
+    assert index.log == []                      # neither inserted nor recycled
+    assert job.wait(0).common_hit == 0
+
+
+class ResetTransport(StubTransport):
+    def __init__(self, error=None):
+        super().__init__({})
+        self.error, self.resets = error, 0
+
+    def reset(self):
+        self.resets += 1
+        if self.error is not None:
+            raise self.error
+        return 1
+
+
+def test_reset_goes_through_the_server_and_resets_directly_when_nothing_answers():
+    c = client(StubIndex())
+    try:
+        c._t = ResetTransport()
+        c.reset()
+        assert c._t.resets == 1 and c._index.log == []
+        c._t = ResetTransport(radixshmem.rpc.ServerUnreachable("UNAVAILABLE: no server"))
+        c.reset()
+        assert c._index.log == [("reset",)]
+        c._t = ResetTransport(TimeoutError("the server did not answer in time"))
+        with pytest.raises(TimeoutError):
+            c.reset()
+        assert c._index.log == [("reset",)]
+    finally:
+        c.close()
 
 
 class DedupIndex(StubIndex):
@@ -443,7 +574,7 @@ class ClosingTransport(StubTransport):
         super().__init__({})
         self.client = None
 
-    def submit(self, items, timeout_ms):
+    def submit(self, items, timeout_ms, generation=None):
         ticket = super().submit(items, timeout_ms)
         self.client.close()
         return ticket
@@ -576,7 +707,7 @@ class ManyTransport(StubTransport):
         super().__init__({})
         self.next, self.tickets = 1, []
 
-    def submit(self, items, timeout_ms):
+    def submit(self, items, timeout_ms, generation=None):
         ticket, self.next = self.next, self.next + 1
         self.tickets.append(ticket)
         return ticket

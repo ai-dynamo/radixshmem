@@ -268,7 +268,7 @@ What each component accepts as a boundary `L`:
 
 **Other nodes.** With `local_only = false` the client looks up the node with the longest route in the RHT. If that extends the local hit, the query continues there through the peer index, and the result is the local prefix plus that node's suffix: `full_fragments` then has two entries, each with its `source_rank`, and `swa` and `mamba` come from the remote node. If the remote part fails, the local result stands. An observer has no local prefix.
 
-**Pins.** With `lock`, FULL pins every node that intersects `[0, f)`, where `f` is the matched FULL length, SWA pins the nodes that intersect its window, and MAMBA the node that ends at `common_hit`. A remote suffix is pinned on its node, and only when it extends the local hit. `finalize()` releases all of them; it runs once and later calls do nothing. Without it the nodes stay pinned. Call it before `reset()` or the client's destruction; the client must outlive it.
+**Pins.** With `lock`, FULL pins every node that intersects `[0, f)`, where `f` is the matched FULL length, SWA pins the nodes that intersect its window, and MAMBA the node that ends at `common_hit`. A remote suffix is pinned on its node, and only when it extends the local hit. `finalize()` releases all of them; it runs once and later calls do nothing. Without it the nodes stay pinned. Call it before `reset()` or the client's destruction; the client must outlive it. A local pin taken before a `reset()` went with the old tree: `finalize()` after the reset releases nothing locally, even where the same prefix was inserted again, and still releases a remote suffix's pin.
 
 **LRU.** `update_meta` refreshes FULL recency up to `f` only when the mask includes FULL; SWA refreshes its window only. A remote node's LRU is never touched.
 
@@ -279,7 +279,9 @@ int  allocate_slots(int num_slots, std::vector<int32_t>& out,
                     ComponentType component = ComponentType::FULL);
 void recycle_slots(const int32_t* slots, int num,
                    ComponentType component = ComponentType::FULL);
-void reset();
+void reset(const std::vector<int32_t>* keep = nullptr);
+uint64_t reset_generation() const;
+int  release_kept_slots(const int32_t* slots, int num, ComponentType component, uint64_t generation);
 void flush();
 ```
 
@@ -288,6 +290,8 @@ void flush();
 `recycle_slots` returns slots to the component's pool; a slot that is already free is ignored. Do not recycle slots the tree holds or that a transfer may still write.
 
 `reset()` empties the node's tree, returning every slot to its pool, and removes the node's routes from the RHT: with Redis the routes of this rank (retried for up to 30 s), with RDMA the shards this rank holds. Each node resets only itself; to clear a cluster, every node calls it. Calls on one node run one at a time, and a call that waited for another one's reset returns without a second reset. Slot ids, results and `FinalizeFn`s obtained before the call are invalid after it.
+
+`keep`, when given, points to `NUM_COMPONENT_TYPES` lists, one per component: those slots stay allocated after the reset, for transfers that may still write them. They count in `held_slots` and, like write-back holds, as leaked in the health audit. `release_kept_slots(slots, num, component, generation)` with the `reset_generation()` the reset left returns them to the pool and their held count; after a later reset it does nothing, since that reset freed them. `reset_generation()` counts the resets of the tree. The Python server resets this way (see [5.2](#52-radixshmemradixclient)).
 
 `flush()` waits until the RHT writes of earlier inserts are done, so that other nodes' queries see them. On a single node it does nothing.
 
@@ -369,7 +373,7 @@ Tells `rank` that the caller holds `hashes[0, n)`. If the target's match ends at
 
 With landing slots in `req` (free slots of the caller's pools; `req.rank` is the caller), the target also moves what keeps its copy alive into them: the subtree below the match if it has at most `tail_cap` blocks, the side subtrees of at most `branch_cap` blocks along the path, and the SWA cells and Mamba checkpoints of the dropped part. It stops at a pin, at a larger side subtree, or when the landing slots run out. `moved` lists the paths written, with their slots and ages; `unused` lists the landing slots nothing was written to. Other landing slots not in `moved` may still be written and must not be reused.
 
-`dedup_move` is the caller's side: it takes `landing[k]` free slots of each pool without evicting, sends the request, publishes the moved paths in the local tree with their ages, and recycles the landing slots not used. It returns `freed`, and does nothing when the caller no longer holds `[0, n)`.
+`dedup_move` is the caller's side: it takes `landing[k]` free slots of each pool without evicting, sends the request, publishes the moved paths in the local tree with their ages, and recycles the landing slots not used. It returns `freed`, and does nothing when the caller no longer holds `[0, n)`. If the caller's node was reset meanwhile, it takes nothing in and recycles nothing: the landing slots and the moved paths belong to the old tree.
 
 ### 3.6 Accessors and `compute_hashes`
 
@@ -579,6 +583,8 @@ client.wait_ready()
 
 Other attributes are those of `index`: `client.query(...)`, `client.insert(...)`, `client.allocate_slots(...)` and the rest of [5.5](#55-radixshmem_core). `local_read_only=True` attaches the index read-only, as in [3.1](#31-construction); `pull_async`, `push_async`, `insert`, `allocate_slots`, `recycle_slots` and `reset` then raise `RuntimeError`.
 
+`reset()` asks the server to reset the index. The server keeps the local slots of reads it has issued, in flight or still held by the engine, out of the pool until each read ends, and does not issue reads of slots staged before the reset. A pull that completes after the reset neither inserts nor recycles its staged slots and returns a hit of 0. When nothing answers at the server's endpoint (`rpc.ServerUnreachable`), `reset()` resets the index directly, without that protection. Writes from other nodes into this node's slots (pushes, dedup moves) are not covered.
+
 ```python
 pull_async(hashes, mask=COMPONENT_MASK_FULL, *, lock=True, timeout_ms=30000, block=True) -> PullJob
 ```
@@ -644,6 +650,7 @@ The C++ classes, with these differences:
 - `InsertResult` has `error`, `remote_status` and `unused_slots`.
 - `check_health()` and `health_report()` on both classes; `HealthFlag` is an arithmetic enum (`int(HealthFlag.FULL_SLOT_LEAK)`). `peer_fault_counts()` returns a dict, `dump_tree(max_nodes=0, max_blocks=0)` a dict of numpy arrays.
 - `RadixServer` adds `pop_writeback`, `complete_writeback`, `drop_writeback`, `set_writeback_active`, `writeback_stats` and `reset_generation` for the write-back queue.
+- `RadixClient.reset(keep=None)` takes `keep` as up to `NUM_COMPONENT_TYPES` slot lists; `reset_generation()`; `release_kept_slots(slots, component, generation)`.
 - `compute_hashes(token_ids, tokens_per_block)`, also as `radixshmem.compute_hashes`.
 - `kvevent_enabled()` and `kvevent_drain(max_hashes)` on `RadixClient` read the region's KV-event ring ([5.6](#56-kv-event-stream)); `kvevent_drain` returns `(records, overflow)`, records as `(kind, uint64 hashes)`. One reader per process; the server's publisher is the intended one.
 - `EtcdKv(registry)`: `put`, `create` (put if absent), `get`, `get_prefix`, `count`, `delete`, `grant_lease`, `keep_alive`, `keep_alive_stop`, `revoke`.

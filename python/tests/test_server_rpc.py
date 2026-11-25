@@ -494,7 +494,7 @@ class _Transport:
         self.items, self.submitted, self.n, self.order = {}, [], 0, []
         self.fail, self.lose, self.busy = set(), set(), False
 
-    def submit(self, items, timeout_ms):
+    def submit(self, items, timeout_ms, generation=None):
         if self.busy:
             raise radixshmem.ServerBusy("full")
         self.n += 1

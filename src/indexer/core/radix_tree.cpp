@@ -183,7 +183,8 @@ void RadixShmemTree::alloc_root() {
     root->parent_id = INVALID_NODE_ID;
 }
 
-void RadixShmemTree::reset(std::vector<NodeHead>* left, uint64_t since) {
+void RadixShmemTree::reset(std::vector<NodeHead>* left, uint64_t since,
+                           const std::vector<int32_t>* keep) {
     set_write_op("reset");
     write_lock();
     if (left && route_publishes() != since) *left = collect_heads();
@@ -191,9 +192,11 @@ void RadixShmemTree::reset(std::vector<NodeHead>* left, uint64_t since) {
     nodes_.reset();   // also resets every ComponentStateTable entry
     data_.reset();
     child_table_.reset();
-    for (Mempool* p : {&mempool_, &swa_mempool_, &mamba_mempool_})
-        if (p->enabled())
-            p->reset();
+    Mempool* pools[NUM_COMPONENT_TYPES] = {&mempool_, &swa_mempool_, &mamba_mempool_};
+    int kept[NUM_COMPONENT_TYPES] = {};
+    for (int k = 0; k < NUM_COMPONENT_TYPES; k++)
+        if (pools[k]->enabled())
+            kept[k] = keep ? pools[k]->reset(keep[k].data(), (int)keep[k].size()) : pools[k]->reset();
 
     for (SlotLru* l : {&swa_lru_, &mamba_lru_})
         if (l->enabled())
@@ -209,8 +212,8 @@ void RadixShmemTree::reset(std::vector<NodeHead>* left, uint64_t since) {
     hdr->insert_error_data_pool.store(0, std::memory_order_relaxed);
     hdr->insert_error_ht_pool.store(0, std::memory_order_relaxed);
     hdr->insert_error_mempool.store(0, std::memory_order_relaxed);
-    for (auto& held : hdr->held_slots)
-        held.store(0, std::memory_order_relaxed);
+    for (int k = 0; k < NUM_COMPONENT_TYPES; k++)
+        hdr->held_slots[k].store((uint32_t)kept[k], std::memory_order_relaxed);
     hdr->reset_generation.fetch_add(1, std::memory_order_relaxed);
 
     alloc_root();
@@ -1340,6 +1343,7 @@ void RadixShmemTree::inc_ref(const std::vector<MatchedNodeSpanView>& spans,
                            uint32_t swa_start, uint32_t full_lo, uint32_t full_hi,
                            PinRecord& pin) {
     const uint32_t L = common_hit;
+    pin.generation = header()->reset_generation.load(std::memory_order_relaxed) + 1;
     // Index math plus, for a partial terminal, a copy of its tail hashes.
     PinCoverage cov = compute_pin_coverage(spans.data(), spans.size(), mask, L,
                                            swa_start, full_lo, full_hi);
@@ -1429,6 +1433,12 @@ bool RadixShmemTree::dec_ref(const uint64_t* hashes, int n,
     }
 
     read_lock();
+    // A pin taken before a reset() refers to a tree that is gone; its hashes may name new nodes.
+    if (pin.generation != 0 &&
+        pin.generation != header()->reset_generation.load(std::memory_order_relaxed) + 1) {
+        read_unlock();
+        return true;
+    }
     QueryInternalDetail m = query_internal(k, (int)end, 0, false);
     for (const MatchedNodeSpanView& v : path_spans(m)) {
         const uint32_t s = v.absolute_start;
@@ -2133,6 +2143,23 @@ bool RadixShmemTree::hold_slots_if(uint64_t generation, uint32_t num, ComponentT
         hdr->held_slots[(int)component].fetch_add(num, std::memory_order_relaxed);
     write_unlock();
     return same;
+}
+
+int RadixShmemTree::release_kept_slots(const int32_t* slots, int num, ComponentType component,
+                                       uint64_t generation) {
+    set_write_op("recycle");
+    Mempool* pool = try_component_pool(component);
+    if (pool == nullptr || !pool->enabled() || num <= 0 || slots == nullptr)
+        return 0;
+    write_lock();
+    int freed = 0;
+    ShmHeader* hdr = header();
+    if (hdr->reset_generation.load(std::memory_order_relaxed) == generation) {
+        freed = pool->recycle(slots, num);
+        hdr->held_slots[(int)component].fetch_sub((uint32_t)freed, std::memory_order_relaxed);
+    }
+    write_unlock();
+    return freed;
 }
 
 // ==================== Stats & debug ====================

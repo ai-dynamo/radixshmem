@@ -29,7 +29,7 @@ import numpy as np
 
 from radixshmem import _core, _geometry, rpc
 from radixshmem._core import COMPONENT_MASK_FULL, ComponentType
-from radixshmem.rpc import DataPlaneUnavailable, ServerNotReady
+from radixshmem.rpc import DataPlaneUnavailable, ServerNotReady, ServerUnreachable
 
 FULL, SWA, MAMBA = ComponentType.FULL, ComponentType.SWA, ComponentType.MAMBA
 
@@ -117,6 +117,7 @@ class PullJob:
         self._staged: Dict[ComponentType, Tuple[int, np.ndarray]] = {}
         self._src = -1
         self._ticket = -1
+        self._gen: Optional[int] = None   # the index's reset_generation before the query and staging
         self._cancelled = False
         # Known when pull_async() returns: blocks the local tree already held, and
         # that plus the remote run being pulled (equal when nothing is pulled).
@@ -179,6 +180,7 @@ class PushJob:
         self._parts: Dict[ComponentType, List[Tuple[int, int]]] = {}
         self._valid: Optional[Callable[[], bool]] = None
         self._ticket = -1
+        self._gen: Optional[int] = None
         self.no_space = False
 
     def done(self) -> bool:
@@ -214,10 +216,15 @@ class _Rpc:
     def nodes(self) -> List[Dict[str, Any]]:
         return self._stub.call("Nodes", timeout=30)["nodes"]
 
-    def submit(self, items, timeout_ms) -> int:
+    def submit(self, items, timeout_ms, generation=None) -> int:
         req = {"items": [[int(it[0]), int(it[1]), [int(x) for x in it[2]], [int(x) for x in it[3]],
                           *it[4:5]] for it in items], "timeout_ms": int(timeout_ms)}
+        if generation is not None:
+            req["generation"] = int(generation)
         return int(self._stub.call("Submit", req, timeout=30)["ticket"])
+
+    def reset(self) -> int:
+        return int(self._stub.call("Reset", timeout=60)["generation"])
 
     def wait_any(self, tickets, timeout_ms) -> Dict[str, Any]:
         r = self._stub.call("WaitAny", {"tickets": list(tickets), "timeout_ms": int(timeout_ms)},
@@ -252,8 +259,11 @@ class _LocalTransport:
     def nodes(self) -> List[Dict[str, Any]]:
         return self._s.nodes()
 
-    def submit(self, items, timeout_ms) -> int:
-        return self._s.submit(items, int(timeout_ms))
+    def submit(self, items, timeout_ms, generation=None) -> int:
+        return self._s.submit(items, int(timeout_ms), generation)
+
+    def reset(self) -> int:
+        return self._s.reset_index()
 
     def wait_any(self, tickets, timeout_ms) -> Dict[str, Any]:
         r = self._s.wait_any([int(t) for t in tickets], int(timeout_ms))
@@ -392,6 +402,18 @@ class RadixClient:
             raise AttributeError(name)
         return getattr(self._attach(), name)
 
+    def reset(self) -> None:
+        """Clear this node's index through its server, which keeps the local slots an issued
+        read may still write until the read ends. When nothing answers at the server's endpoint,
+        reset the index directly, without that protection."""
+        if self.local_read_only:
+            raise RuntimeError("local_read_only client: reset() writes the index")
+        try:
+            self._t.reset()
+        except ServerUnreachable as e:
+            print(f"radixshmem: {e}; resetting the index without the server", file=sys.stderr)
+            self._attach().reset()
+
     @property
     def index(self):
         return self._attach()
@@ -458,6 +480,7 @@ class RadixClient:
             self._jobs[job.job_id] = job
         job._hashes = np.ascontiguousarray(hashes, dtype=np.uint64)
         job._mask, job._lock = mask, lock
+        job._gen = int(self._index.reset_generation())
         job._q = q = self._index.query(job._hashes, mask=mask, local_only=False, lock=True,
                                        update_meta=True)
         job._hit = self._stage(job, int(q.common_hit) if int(q.status) == 0 else 0)
@@ -583,7 +606,7 @@ class RadixClient:
             self._complete_push(job, [(False, 0, 0, CLIENT_CLOSED)] * len(job._items))
             return
         try:
-            job._ticket = self._t.submit(job._items, timeout_ms)
+            job._ticket = self._t.submit(job._items, timeout_ms, job._gen)
         except Exception as e:  # noqa: BLE001 - busy or unreachable server: nothing moves
             self._slots.release()
             self._complete_any(job, [(False, 0, 0, str(e))] * len(job._items))
@@ -719,6 +742,10 @@ class RadixClient:
         late = {ComponentType(k) for (_, k, _, _), rep in zip(job._items, replies) if rep[3] == XFER_IN_FLIGHT}
         self.transfer_failures += sum(not v for v in ok.values())
         job._q.finalize()   # unpinned parent absorbs the promoted leaf; an evicted prefix fails the insert (slots auto-recycled)
+        if job._gen is not None and int(self._index.reset_generation()) != job._gen:
+            # A reset freed the staged slots or keeps them for a read still in flight: they are not ours.
+            self._finish(job, 0)
+            return
         hit, pulled, nbytes = job._hit, 0, 0
         if FULL in job._staged:
             off, st = job._staged[FULL]

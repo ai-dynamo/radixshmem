@@ -109,8 +109,9 @@ public:
     // Clear all tree data in place under the write lock (empty tree, single root,
     // slots free); layout/magic/locks untouched. Invalidates prior slot/node IDs.
     // With `left`, lists there the nodes it drops if a route was published since
-    // route_publishes() returned `since`.
-    void reset(std::vector<NodeHead>* left = nullptr, uint64_t since = 0);
+    // route_publishes() returned `since`. `keep` (one list per component) stays allocated and held.
+    void reset(std::vector<NodeHead>* left = nullptr, uint64_t since = 0,
+               const std::vector<int32_t>* keep = nullptr);
     // One reset at a time across processes (flock on the shm file).
     void lock_reset();
     void unlock_reset();
@@ -193,6 +194,9 @@ public:
                           ComponentType component, bool held);
     // Count `num` slots in held_slots while reset_generation() is still `generation`.
     bool hold_slots_if(uint64_t generation, uint32_t num, ComponentType component);
+    // Recycle slots a reset() kept, unless a later reset() has freed them already.
+    int release_kept_slots(const int32_t* slots, int num, ComponentType component,
+                           uint64_t generation);
 
     void set_background_evict_ratio(float ratio) { background_evict_ratio_ = ratio; }
     float background_evict_ratio() const { return background_evict_ratio_; }
