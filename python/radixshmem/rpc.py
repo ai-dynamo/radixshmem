@@ -37,6 +37,10 @@ class ServerBusy(RuntimeError):
     """The server's job table is full; the client falls back to its local hit."""
 
 
+class ServerUnreachable(ConnectionError):
+    """Nothing answers at the server's endpoint."""
+
+
 class GeometryMismatch(RuntimeError):
     """The server, or a node of its cluster, already serves another geometry."""
 
@@ -91,6 +95,8 @@ def _raise(e: grpc.RpcError) -> Exception:
         return ValueError(msg)
     if code == grpc.StatusCode.DEADLINE_EXCEEDED:
         return TimeoutError(msg)
+    if code == grpc.StatusCode.UNAVAILABLE:
+        return ServerUnreachable(f"{code.name}: {msg}")
     return RuntimeError(f"{code.name}: {msg}")
 
 

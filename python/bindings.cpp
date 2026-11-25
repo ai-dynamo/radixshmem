@@ -685,9 +685,28 @@ PYBIND11_MODULE(_core, m) {
             c.recycle_slots(ptr, len, component);
         }, py::arg("slots"), py::arg("component") = ComponentType::FULL)
 
-        .def("reset", &RadixClient::reset,
-             py::call_guard<py::gil_scoped_release>(),
-             "Clear all cached data in place; invalidates prior slot IDs.")
+        .def("reset", [](RadixClient& c, py::object keep) {
+            std::vector<int32_t> lists[NUM_COMPONENT_TYPES];
+            const bool keeping = !keep.is_none();
+            if (keeping) {
+                auto seq = keep.cast<py::sequence>();
+                if (py::len(seq) > (size_t)NUM_COMPONENT_TYPES)
+                    throw py::value_error("keep: at most one slot list per component");
+                for (size_t k = 0; k < py::len(seq); k++) lists[k] = seq[k].cast<std::vector<int32_t>>();
+            }
+            py::gil_scoped_release rel;
+            c.reset(keeping ? lists : nullptr);
+        }, py::arg("keep") = py::none(),
+           "Clear all cached data in place; invalidates prior slot IDs. keep[k]: slots of component k "
+           "that stay allocated and held until release_kept_slots.")
+        .def("reset_generation", &RadixClient::reset_generation)
+        .def("release_kept_slots", [](RadixClient& c, py::array_t<int32_t> slots,
+                                      ComponentType component, uint64_t generation) {
+            auto [ptr, len] = npy_1d(slots, "slots");
+            py::gil_scoped_release rel;
+            return c.release_kept_slots(ptr, len, component, generation);
+        }, py::arg("slots"), py::arg("component"), py::arg("generation"),
+           "Recycle slots reset(keep) kept, unless a later reset has freed them already.")
 
         .def("flush", &RadixClient::flush,
              py::call_guard<py::gil_scoped_release>(),

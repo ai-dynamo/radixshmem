@@ -18,8 +18,9 @@ public:
     // so a double-recycle is a no-op. Returns the count actually freed.
     int recycle(const int32_t* ids, int num);
 
-    // Return every slot to the free stack (dirty-memory safe).
-    void reset();
+    // Return every slot to the free stack except `keep`, which stays used;
+    // returns how many it kept.
+    int reset(const int32_t* keep = nullptr, int num = 0);
 
     uint32_t num_free() const;
     uint32_t num_used() const;
