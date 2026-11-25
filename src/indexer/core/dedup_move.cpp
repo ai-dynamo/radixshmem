@@ -158,11 +158,12 @@ bool RadixShmemTree::plan_dedup(const uint64_t* hashes, int n, int tail_cap, int
                 if (k == spans[i + 1].node_id) continue;
                 MoveCost one;
                 scan_moved(k, 0, (int)spans[i + 1].absolute_start, branch_cap, now, one, sides);
-                if (one.pinned || one.blocks > branch_cap) {
+                c.add(one);
+                // Any of these stops the climb at this node: the other sides need no scan.
+                if (one.pinned || one.blocks > branch_cap || !fits(c)) {
                     ok = false;
                     break;
                 }
-                c.add(one);
             }
         }
         if (!ok) break;
