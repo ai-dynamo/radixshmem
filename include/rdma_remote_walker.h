@@ -28,6 +28,7 @@ struct RemoteTreeInfo {
 
     uint64_t rdma_rwlock_addr;        // remote ShmHeader::rdma_write_flag (CPU-owned, RDMA-read only)
     uint64_t rdma_reader_count_addr;  // remote ShmHeader::rdma_reader_count (NIC FAA only)
+    uint64_t reset_generation_addr = 0;   // remote ShmHeader::reset_generation; 0 = unknown
 
     ComponentConfig component_config{};
     uint64_t component_state_offset = 0;
