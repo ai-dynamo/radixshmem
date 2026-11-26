@@ -154,6 +154,7 @@ RemoteTreeInfo RdmaRemoteWalker::read_remote_info(const RdmaMrInfo& remote_mr) {
     info.root_node_id = hdr->root_node_id;
     info.rdma_rwlock_addr = remote_mr.addr + offsetof(ShmHeader, rdma_write_flag);
     info.rdma_reader_count_addr = info.rdma_rwlock_addr + RDMA_READER_COUNT_DELTA;
+    info.reset_generation_addr = remote_mr.addr + offsetof(ShmHeader, reset_generation);
     // Component fields come from the peer's manifest entry (PeerConnector);
     // component walks fail closed while component_info_valid is false.
 
@@ -622,6 +623,11 @@ RemoteComponentWalkResult RdmaRemoteWalker::walk_components_impl(
         if (cov.pin_mamba)
             rp.mamba_end = (int32_t)L;
 
+        if (remote.reset_generation_addr) {   // the release compares it with the peer's then
+            ep_.rdma_read(local_buf_, local_lkey_, remote.reset_generation_addr, remote.rkey, 8);
+            read_count_++;
+            rp.generation = *reinterpret_cast<const uint64_t*>(local_buf_) + 1;
+        }
         auto pin1 = [&](uint64_t addr) {
             ep_.rdma_fetch_add(addr, remote.rkey, 1, local_buf_, local_lkey_);
             atomic_count_++;
@@ -676,6 +682,16 @@ bool RdmaRemoteWalker::dec_ref_components_remote(const RemoteTreeInfo& remote,
 
     if (!rdma_read_lock(remote)) return false;
     auto unlock_on_throw = on_throw([&] { rdma_read_unlock(remote); });
+    // A reset since the pin dropped what it counted; its hashes may name new nodes now.
+    if (pin.generation != 0 && remote.reset_generation_addr) {
+        ep_.rdma_read(local_buf_, local_lkey_, remote.reset_generation_addr, remote.rkey, 8);
+        read_count_++;
+        if (*reinterpret_cast<const uint64_t*>(local_buf_) + 1 != pin.generation) {
+            unlock_on_throw.armed = false;
+            rdma_read_unlock(remote);
+            return true;
+        }
+    }
 
     // Legacy trust model: descend by hash keys exactly like the local
     // RadixShmemTree::dec_ref and decrement unconditionally inside each lane's

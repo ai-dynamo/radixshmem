@@ -91,6 +91,7 @@ bool RdmaPeerIndex::connect_peer(const PeerEntry& peer, int peer_idx) {
     ri.root_node_id             = peer.root_node_id;
     ri.rdma_rwlock_addr         = peer.shm_base_addr + peer.rdma_rwlock_offset;
     ri.rdma_reader_count_addr   = ri.rdma_rwlock_addr + RDMA_READER_COUNT_DELTA;
+    ri.reset_generation_addr    = peer.shm_base_addr + offsetof(ShmHeader, reset_generation);
 
     ri.component_config           = peer.component_config;
     ri.component_state_offset     = peer.component_state_offset;
