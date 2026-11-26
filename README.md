@@ -62,7 +62,9 @@ A cluster coordinates through etcd. By default the RHT lives in a Redis Cluster
 ([`docs/redis_deployment.md`](docs/redis_deployment.md)) and queries continue on peers over gRPC, so the index
 uses no RDMA; `RADIXSHMEM_RHT_BACKEND=rdma` and `RADIXSHMEM_PEER_INDEX_BACKEND=rdma` move them to one-sided
 RDMA ([Index on RDMA](#index-on-rdma)). `--transfer-dev` selects the NICs of the data plane, which runs on RDMA
-and does not fall back to TCP; a host without a usable RDMA device needs `--transfer-protocol tcp`.
+and does not fall back to TCP; a host without a usable RDMA device needs `--transfer-protocol tcp`. A transfer
+goes to the peer NIC with the local NIC's name (any peer NIC when the peer has none by that name), so NICs that
+share a name must reach each other.
 
 The address peers reach a node at is `--rpc-interface`, else `--rpc-address`, else the source IP of the route
 to the registry.
