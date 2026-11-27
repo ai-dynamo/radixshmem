@@ -151,21 +151,22 @@ def stop_loop(srv):
     srv._thread.join(5)
 
 
-def test_a_reset_keeps_the_slots_of_a_read_in_flight_until_it_ends():
+def test_a_reset_keeps_the_slots_of_a_read_and_a_write_in_flight_until_they_end():
     S, OK = _data.XferState, _data.XFER_OK
     srv = RadixServer(ServerConfig(name="/py_tj_reset"))
     srv._xfer, srv._iclient = FakeXfer([(S.PENDING, OK), (S.PENDING, OK)]), ResetIndex()
-    job = _Job([item(XFER_READ), item(XFER_WRITE)], time.monotonic() + 30, generation=0)
+    job = _Job([item(XFER_READ), (1, int(FULL), [5, 6], [12, 13], XFER_WRITE)], time.monotonic() + 30,
+               generation=0)
     start_loop(srv, [job])
     try:
         wait_for(lambda: len(srv._xfer.calls) == 2)
         assert srv.reset_index() == 1
-        assert srv._iclient.keeps == [[[10, 11], [], []]]   # the read's local slots, not the write's
+        assert srv._iclient.keeps == [[[10, 11, 12, 13], [], []]]   # the write's source slots too
         assert srv._iclient.released == []
         for h in srv._xfer.handles:
             srv._xfer.handles[h][0] = S.COMPLETED
         wait_for(lambda: job.done)
-        assert srv._iclient.released == [(FULL, [10, 11], 1)]
+        assert sorted(srv._iclient.released) == [(FULL, [10, 11], 1), (FULL, [12, 13], 1)]
     finally:
         stop_loop(srv)
 
@@ -187,13 +188,12 @@ def test_a_reset_keeps_the_slots_of_a_read_the_engine_holds_until_it_is_reaped()
         stop_loop(srv)
 
 
-def test_reads_staged_before_a_reset_are_not_issued():
+def test_transfers_staged_before_a_reset_are_not_issued():
     S, OK = _data.XferState, _data.XFER_OK
     job = _Job([item(XFER_READ), item(XFER_WRITE)], time.monotonic() + 5, generation=0)
     srv = run([job], [(S.COMPLETED, OK)], ResetIndex(gen=1))
-    assert srv._xfer.calls == [(XFER_WRITE, [10, 11], [5, 6])]
-    assert job.replies[0][0] is False and job.replies[0][3] == "the index was reset after the slots were staged"
-    assert job.replies[1][0] is True
+    assert srv._xfer.calls == []
+    assert all(r[0] is False and r[3] == "the index was reset after the slots were staged" for r in job.replies)
 
 
 def test_a_server_without_a_data_plane_resets_its_index_directly():
