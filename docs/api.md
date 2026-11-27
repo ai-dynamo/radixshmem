@@ -580,7 +580,7 @@ client.wait_ready()
 
 Other attributes are those of `index`: `client.query(...)`, `client.insert(...)`, `client.allocate_slots(...)` and the rest of [5.5](#55-radixshmem_core). `local_read_only=True` attaches the index read-only, as in [3.1](#31-construction); `pull_async`, `push_async`, `insert`, `allocate_slots`, `recycle_slots` and `reset` then raise `RuntimeError`.
 
-`reset()` asks the server to reset the index. The server keeps the local slots of reads it has issued, in flight or still held by the engine, out of the pool until each read ends, and does not issue reads of slots staged before the reset. A pull that completes after the reset neither inserts nor recycles its staged slots and returns a hit of 0. When nothing answers at the server's endpoint (`rpc.ServerUnreachable`), `reset()` resets the index directly, without that protection. Writes from other nodes into this node's slots (pushes, dedup moves) are not covered.
+`reset()` asks the server to reset the index. The server keeps the local slots of the reads and writes it has issued, in flight or still held by the engine, out of the pool until each ends, and does not issue transfers of slots staged before the reset. A pull that completes after the reset neither inserts nor recycles its staged slots and returns a hit of 0. When nothing answers at the server's endpoint (`rpc.ServerUnreachable`), `reset()` resets the index directly, without that protection. Writes from other nodes into this node's slots (pushes, dedup moves) are not covered.
 
 ```python
 pull_async(hashes, mask=COMPONENT_MASK_FULL, *, lock=True, timeout_ms=30000, block=True) -> PullJob

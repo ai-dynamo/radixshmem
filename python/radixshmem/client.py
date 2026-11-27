@@ -508,6 +508,7 @@ class RadixClient:
             self._next_id += 1
             self._jobs[job.job_id] = job
         job._index, job._store, job._valid = index, store, valid
+        job._gen = int(index.reset_generation())
         job._q = q = index.remote_query(job._rank, h, lock=True, update_meta=False)
         try:
             if int(q.status) == 0:

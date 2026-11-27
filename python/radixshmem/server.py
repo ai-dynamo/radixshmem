@@ -400,8 +400,8 @@ class RadixServer:
         self._rejected: Optional[Dict[str, Any]] = None   # cluster geometry this node could not take
         self._peers: Dict[int, str] = {}
         self._zombies: List[int] = []
-        self._zombie_reads: Dict[int, Tuple[int, List[int]]] = {}   # zombie read -> (component, local slots)
-        self._kept: Dict[int, int] = {}            # read whose slots a reset kept -> that reset's generation
+        self._zombie_slots: Dict[int, Tuple[int, List[int]]] = {}   # zombie transfer -> (component, local slots)
+        self._kept: Dict[int, int] = {}            # transfer whose slots a reset kept -> that reset's generation
         self._reset_reqs: List[Any] = []
         self._rpc = None
         self._stop = threading.Event()
@@ -639,7 +639,7 @@ class RadixServer:
             from radixshmem import _data
 
             self._zombies = [h for h in self._zombies if xfer.release(h) == _data.XFER_EBUSY]
-            self._zombie_reads, self._kept = {}, {}   # the index they refer to is gone
+            self._zombie_slots, self._kept = {}, {}   # the index they refer to is gone
             if store is not None:
                 # The next store registers anew; a stale range would split the segment peers open.
                 rc = xfer.backend.unregister_memory(store.data_addr)
@@ -938,14 +938,14 @@ class RadixServer:
         return job.ticket
 
     def reset_index(self) -> int:
-        """Reset the index. Local slots that issued reads may still write stay allocated until
-        those reads end, and reads of slots staged before the reset are not issued. Returns the
-        new reset_generation."""
+        """Reset the index. Local slots an issued read or write may still use stay allocated until
+        it ends, and transfers of slots staged before the reset are not issued. Returns the new
+        reset_generation."""
         with self._cv:
             iclient, xfer = self._iclient, self._xfer
         if iclient is None:
             raise DataPlaneUnavailable(f"server is {self._mode}: no index to reset")
-        if xfer is None:   # no data plane: no read can be in flight
+        if xfer is None:   # no data plane: no transfer can be in flight
             iclient.reset()
             return int(iclient.reset_generation())
         req = SimpleNamespace(done=threading.Event(), generation=0, error=None)
@@ -968,22 +968,21 @@ class RadixServer:
         return req.generation
 
     def _reset_in_loop(self, inflight: List[tuple]) -> None:
-        """Runs on the transfer loop, so no read is issued or retired meanwhile."""
+        """Runs on the transfer loop, so no transfer is issued or retired meanwhile."""
         with self._jobs_mu:
             reqs, self._reset_reqs = self._reset_reqs, []
-        reads = dict(self._zombie_reads)
+        held = dict(self._zombie_slots)
         for job, i, h, *_ in inflight:
-            _, kind, _, local, op = job.items[i]
-            if op != XFER_WRITE:
-                reads[h] = (int(kind), local)
+            _, kind, _, local, _ = job.items[i]
+            held[h] = (int(kind), local)
         keep: List[List[int]] = [[], [], []]
-        for kind, local in reads.values():
+        for kind, local in held.values():
             keep[kind].extend(int(s) for s in local)
         generation, error = 0, None
         try:
             self._iclient.reset(keep)
             generation = int(self._iclient.reset_generation())
-            self._kept = {h: generation for h in reads}
+            self._kept = {h: generation for h in held}
         except Exception as e:  # noqa: BLE001 - every caller waiting for this reset gets the error
             error = e
         for r in reqs:
@@ -1061,7 +1060,7 @@ class RadixServer:
                     if expired:
                         self._resolve(job, i, (False, 0, 0, "deadline passed before the transfer was issued"))
                         continue
-                    if stale and op != XFER_WRITE:   # its local slots may belong to new data now
+                    if stale:   # its local slots may belong to new data now
                         self._resolve(job, i, (False, 0, 0, "the index was reset after the slots were staged"))
                         continue
                     issued = clock() if xlog is not None else 0
@@ -1092,11 +1091,10 @@ class RadixServer:
                 if st == _data.XferState.PENDING:
                     st = _data.XferState.TIMEOUT
                 busy = self._xfer.release(h) == _data.XFER_EBUSY
-                _, kind, _, local, op = job.items[i]
+                _, kind, _, local, _ = job.items[i]
                 if busy:
                     self._zombies.append(h)
-                    if op != XFER_WRITE:
-                        self._zombie_reads[h] = (int(kind), local)
+                    self._zombie_slots[h] = (int(kind), local)
                 else:
                     self._release_kept(h, int(kind), local)
                 ok = st == _data.XferState.COMPLETED
@@ -1153,6 +1151,6 @@ class RadixServer:
             for h in self._zombies:
                 if self._xfer.release(h) == _data.XFER_EBUSY:
                     left.append(h)
-                elif h in self._zombie_reads:
-                    self._release_kept(h, *self._zombie_reads.pop(h))
+                elif h in self._zombie_slots:
+                    self._release_kept(h, *self._zombie_slots.pop(h))
             self._zombies = left
