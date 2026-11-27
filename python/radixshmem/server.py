@@ -431,7 +431,7 @@ class RadixServer:
             "WaitReady": lambda r: vars(self.wait_ready(r["timeout_ms"] / 1000)),
             "Configure": lambda r: vars(self.configure(r["geometry"])),
             "Submit": lambda r: {"ticket": self.submit(r["items"], r["timeout_ms"], r.get("generation"))},
-            "Reset": lambda _: {"generation": self.reset_index()},
+            "Reset": lambda r: {"generation": self.reset_index(bool(r.get("force", False)))},
             "WaitAny": lambda r: self.wait_any(r["tickets"], r["timeout_ms"]),
             "Stats": lambda _: self.stats(),
             "Nodes": lambda _: {"nodes": self.nodes()},
@@ -937,18 +937,20 @@ class RadixServer:
         self._wake.set()
         return job.ticket
 
-    def reset_index(self) -> int:
+    def reset_index(self, force: bool = False) -> int:
         """Reset the index. Local slots an issued read or write may still use stay allocated until
-        it ends, and transfers of slots staged before the reset are not issued. Returns the new
+        it ends, and transfers of slots staged before the reset are not issued. Raises ResetBusy
+        while other nodes may write into slots granted to them, unless `force`. Returns the new
         reset_generation."""
         with self._cv:
             iclient, xfer = self._iclient, self._xfer
         if iclient is None:
             raise DataPlaneUnavailable(f"server is {self._mode}: no index to reset")
         if xfer is None:   # no data plane: no transfer can be in flight
-            iclient.reset()
+            if not iclient.reset(None, force):
+                raise rpc.ResetBusy.of(*iclient.write_grants())
             return int(iclient.reset_generation())
-        req = SimpleNamespace(done=threading.Event(), generation=0, error=None)
+        req = SimpleNamespace(done=threading.Event(), generation=0, error=None, force=force)
         with self._jobs_mu:
             if self._stop.is_set():
                 raise DataPlaneUnavailable("server is closing")
@@ -980,7 +982,8 @@ class RadixServer:
             keep[kind].extend(int(s) for s in local)
         generation, error = 0, None
         try:
-            self._iclient.reset(keep)
+            if not self._iclient.reset(keep, any(r.force for r in reqs)):
+                raise rpc.ResetBusy.of(*self._iclient.write_grants())
             generation = int(self._iclient.reset_generation())
             self._kept = {h: generation for h in held}
         except Exception as e:  # noqa: BLE001 - every caller waiting for this reset gets the error

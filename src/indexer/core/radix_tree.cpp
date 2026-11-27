@@ -203,6 +203,8 @@ void RadixShmemTree::reset(std::vector<NodeHead>* left, uint64_t since,
     hdr->insert_error_mempool.store(0, std::memory_order_relaxed);
     for (int k = 0; k < NUM_COMPONENT_TYPES; k++)
         hdr->held_slots[k].store((uint32_t)kept[k], std::memory_order_relaxed);
+    for (auto& g : hdr->write_grants) g.store(0, std::memory_order_relaxed);
+    hdr->resetting.store(0, std::memory_order_relaxed);
     hdr->reset_generation.fetch_add(1, std::memory_order_relaxed);
 
     alloc_root();
@@ -2023,7 +2025,8 @@ Mempool* RadixShmemTree::try_component_pool(ComponentType component) noexcept {
 }
 
 int RadixShmemTree::allocate_slots(int num_slots, std::vector<int32_t>& out,
-                                 ComponentType component, bool may_evict) {
+                                 ComponentType component, bool may_evict, int grant,
+                                 uint64_t generation) {
     set_write_op("alloc");
     out.clear();
     Mempool* pool = try_component_pool(component);
@@ -2034,6 +2037,11 @@ int RadixShmemTree::allocate_slots(int num_slots, std::vector<int32_t>& out,
     if (num_slots <= 0 || (may_evict && (uint32_t)num_slots > pool->total())) return -1;
 
     write_lock();
+    if (grant >= 0 && (header()->resetting.load(std::memory_order_relaxed) ||
+                       header()->reset_generation.load(std::memory_order_relaxed) != generation)) {
+        write_unlock();
+        return 0;
+    }
     int free_now = (int)pool->num_free();
     if (!may_evict) {
         num_slots = std::min(num_slots, free_now);
@@ -2062,6 +2070,7 @@ int RadixShmemTree::allocate_slots(int num_slots, std::vector<int32_t>& out,
     int got = pool->allocate(num_slots, out.data());
     out.resize(got);
     assert(component == ComponentType::FULL || got == num_slots);
+    if (grant >= 0) header()->write_grants[grant].fetch_add((uint32_t)got, std::memory_order_relaxed);
     write_unlock();
     flush_evicted();
     return got;
@@ -2077,6 +2086,34 @@ void RadixShmemTree::recycle_slots(const int32_t* slots, int num,
     pool->recycle(slots, num);   // idempotent: double-recycle is a no-op
     write_unlock();
 }
+
+void RadixShmemTree::release_grants(int grant, uint32_t n, uint64_t generation) {
+    if (n == 0) return;
+    set_write_op("grants");
+    write_lock();
+    ShmHeader* hdr = header();
+    if (hdr->reset_generation.load(std::memory_order_relaxed) == generation) {
+        const uint32_t c = hdr->write_grants[grant].load(std::memory_order_relaxed);
+        hdr->write_grants[grant].store(c > n ? c - n : 0, std::memory_order_relaxed);
+    }
+    write_unlock();
+}
+
+bool RadixShmemTree::begin_reset(bool force, uint32_t grants[2]) {
+    set_write_op("reset");
+    write_lock();
+    ShmHeader* hdr = header();
+    for (int k = 0; k < 2; k++) grants[k] = hdr->write_grants[k].load(std::memory_order_relaxed);
+    const bool ok = force || (grants[0] == 0 && grants[1] == 0);
+    if (ok) {
+        hdr->resetting.store(1, std::memory_order_relaxed);
+        for (auto& g : hdr->write_grants) g.store(0, std::memory_order_relaxed);
+    }
+    write_unlock();
+    return ok;
+}
+
+void RadixShmemTree::end_reset() { header()->resetting.store(0, std::memory_order_relaxed); }
 
 int RadixShmemTree::release_kept_slots(const int32_t* slots, int num, ComponentType component,
                                        uint64_t generation) {

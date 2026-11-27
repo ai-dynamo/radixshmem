@@ -66,13 +66,33 @@ AllocateReply RemoteOpService::allocate(int n, Deadline deadline,
     if (n == 0) return out;
     std::lock_guard<std::mutex> g(insert_mu_);
     if (expired(deadline)) { out.status = RemoteStatus::TIMEOUT; return out; }
-    int got = tree_.allocate_slots(n, out.slots, component);
+    const uint64_t gen = tree_.tree().reset_generation();
+    int got = tree_.tree().allocate_slots(n, out.slots, component, true, 0, gen);
     if (got < n) {
         tree_.recycle_slots(out.slots.data(), got, component);
+        tree_.tree().release_grants(0, (uint32_t)std::max(got, 0), gen);
         out.slots.clear();
         out.error = InsertError::MEMPOOL_FULL;
+        return out;
     }
+    note_grants(component, out.slots, gen);
     return out;
+}
+
+void RemoteOpService::note_grants(ComponentType component, const std::vector<int32_t>& slots,
+                                  uint64_t gen) {
+    std::lock_guard<std::mutex> g(grants_mu_);
+    if (gen != push_grants_gen_) {
+        for (auto& s : push_grants_) s.clear();
+        push_grants_gen_ = gen;
+    }
+    push_grants_[(int)component].insert(slots.begin(), slots.end());
+}
+
+void RemoteOpService::settle_grants(ComponentType component, const int32_t* slots, int n) {
+    uint32_t ended = 0;
+    for (int i = 0; i < n; i++) ended += (uint32_t)push_grants_[(int)component].erase(slots[i]);
+    tree_.tree().release_grants(0, ended, push_grants_gen_);
 }
 
 AllocateComponentsReply RemoteOpService::allocate_components(
@@ -95,17 +115,26 @@ AllocateComponentsReply RemoteOpService::allocate_components(
     if (components.empty()) return out;
     std::lock_guard<std::mutex> g(insert_mu_);
     if (expired(deadline)) { out.status = RemoteStatus::TIMEOUT; return out; }
+    const uint64_t gen = tree_.tree().reset_generation();
     out.slots.resize(components.size());
     for (size_t i = 0; i < components.size(); i++) {
         const ComponentCount& c = components[i];
-        if (c.n == 0 || tree_.allocate_slots(c.n, out.slots[i], c.component) == c.n) continue;
-        for (size_t j = 0; j <= i; j++)
+        if (c.n == 0 ||
+            tree_.tree().allocate_slots(c.n, out.slots[i], c.component, true, 0, gen) == c.n)
+            continue;
+        uint32_t got = 0;
+        for (size_t j = 0; j <= i; j++) {
             tree_.recycle_slots(out.slots[j].data(), (int)out.slots[j].size(),
                                 components[j].component);
+            got += (uint32_t)out.slots[j].size();
+        }
+        tree_.tree().release_grants(0, got, gen);
         out.slots.clear();
         out.error = InsertError::MEMPOOL_FULL;
         return out;
     }
+    for (size_t i = 0; i < components.size(); i++)
+        note_grants(components[i].component, out.slots[i], gen);
     return out;
 }
 
@@ -145,7 +174,10 @@ InsertResult RemoteOpService::insert(const uint64_t* hashes, int n, int start,
     if (length == 0) return out;
     std::lock_guard<std::mutex> g(insert_mu_);
     // auto_recycle: the target recycles the surplus; else the initiator does.
-    return client_.insert(hashes, n, slots, length, start, auto_recycle, component);
+    out = client_.insert(hashes, n, slots, length, start, auto_recycle, component);
+    std::lock_guard<std::mutex> gg(grants_mu_);
+    settle_grants(component, slots, length);
+    return out;
 }
 
 InsertPathResult RemoteOpService::insert_path(const uint64_t* hashes, int n, int start,
@@ -172,6 +204,10 @@ InsertPathResult RemoteOpService::insert_path(const uint64_t* hashes, int n, int
         out.runs[i] = client_.insert(hashes, runs[i].end, runs[i].slots.data(),
                                      (int)runs[i].slots.size(), 0, auto_recycle,
                                      runs[i].component);
+    std::lock_guard<std::mutex> gg(grants_mu_);
+    settle_grants(ComponentType::FULL, full_slots, length);
+    for (const ComponentRun& r : runs)
+        settle_grants(r.component, r.slots.data(), (int)r.slots.size());
     return out;
 }
 
@@ -179,7 +215,11 @@ RemoteStatus RemoteOpService::recycle(const int32_t* slots, int num_slots,
                                       ComponentType component) {
     if (!valid_count(num_slots) || (num_slots > 0 && !slots) || !valid_component(component))
         return RemoteStatus::BAD_REQUEST;
-    if (num_slots > 0) tree_.recycle_slots(slots, num_slots, component);
+    if (num_slots == 0) return RemoteStatus::OK;
+    // Settled before a concurrent allocate can note a slot this returns to the pool.
+    std::lock_guard<std::mutex> g(grants_mu_);
+    tree_.recycle_slots(slots, num_slots, component);
+    settle_grants(component, slots, num_slots);
     return RemoteStatus::OK;
 }
 

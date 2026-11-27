@@ -181,7 +181,16 @@ public:
     // return fewer; SWA/Mamba are all-or-none — insufficient capacity returns 0).
     // Without `may_evict`, takes up to num_slots of the free ones.
     int allocate_slots(int num_slots, std::vector<int32_t>& out,
-                       ComponentType component = ComponentType::FULL, bool may_evict = true);
+                       ComponentType component = ComponentType::FULL, bool may_evict = true,
+                       int grant = -1, uint64_t generation = 0);
+
+    // A grant (allocate_slots with `grant` >= 0) needs `generation` current and no reset starting;
+    // it counts in write_grants[grant] until released, or until a reset drops it.
+    void release_grants(int grant, uint32_t n, uint64_t generation);
+    // False while slots are granted to other nodes' writes, unless `force`, which drops them;
+    // true stops new grants until reset() or end_reset(). `grants` gets the two counts.
+    bool begin_reset(bool force, uint32_t grants[2]);
+    void end_reset();
 
     // Return allocated slot IDs to the component's pool; safe on never-inserted slots.
     void recycle_slots(const int32_t* slots, int num,

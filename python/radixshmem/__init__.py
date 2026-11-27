@@ -34,7 +34,7 @@ from radixshmem import _data  # noqa: F401
 from radixshmem._geometry import Geometry, check_pools_aligned
 from radixshmem._version import __version__
 from radixshmem.client import NodeInfo, PullJob, PullResult, PushJob, PushResult, RadixClient
-from radixshmem.rpc import DataPlaneUnavailable, GeometryMismatch, ServerBusy, ServerNotReady
+from radixshmem.rpc import DataPlaneUnavailable, GeometryMismatch, ResetBusy, ServerBusy, ServerNotReady
 from radixshmem.server import ClusterConfig, RadixServer, ServerConfig
 from radixshmem.writeback import WritebackHandler, WritebackTask
 
@@ -82,6 +82,7 @@ __all__ = [
     "RadixClient",
     "RadixServer",
     "RemoteStatus",
+    "ResetBusy",
     "ServerBusy",
     "ServerConfig",
     "ServerNotReady",
