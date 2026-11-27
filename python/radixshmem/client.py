@@ -29,7 +29,7 @@ import numpy as np
 
 from radixshmem import _core, _geometry, rpc
 from radixshmem._core import COMPONENT_MASK_FULL, ComponentType
-from radixshmem.rpc import DataPlaneUnavailable, ServerNotReady, ServerUnreachable
+from radixshmem.rpc import DataPlaneUnavailable, ResetBusy, ServerNotReady, ServerUnreachable
 
 FULL, SWA, MAMBA = ComponentType.FULL, ComponentType.SWA, ComponentType.MAMBA
 
@@ -223,8 +223,8 @@ class _Rpc:
             req["generation"] = int(generation)
         return int(self._stub.call("Submit", req, timeout=30)["ticket"])
 
-    def reset(self) -> int:
-        return int(self._stub.call("Reset", timeout=60)["generation"])
+    def reset(self, force: bool = False) -> int:
+        return int(self._stub.call("Reset", {"force": bool(force)}, timeout=60)["generation"])
 
     def wait_any(self, tickets, timeout_ms) -> Dict[str, Any]:
         r = self._stub.call("WaitAny", {"tickets": list(tickets), "timeout_ms": int(timeout_ms)},
@@ -262,8 +262,8 @@ class _LocalTransport:
     def submit(self, items, timeout_ms, generation=None) -> int:
         return self._s.submit(items, int(timeout_ms), generation)
 
-    def reset(self) -> int:
-        return self._s.reset_index()
+    def reset(self, force: bool = False) -> int:
+        return self._s.reset_index(force)
 
     def wait_any(self, tickets, timeout_ms) -> Dict[str, Any]:
         r = self._s.wait_any([int(t) for t in tickets], int(timeout_ms))
@@ -402,17 +402,19 @@ class RadixClient:
             raise AttributeError(name)
         return getattr(self._attach(), name)
 
-    def reset(self) -> None:
+    def reset(self, force: bool = False) -> None:
         """Clear this node's index through its server, which keeps the local slots an issued
-        read may still write until the read ends. When nothing answers at the server's endpoint,
-        reset the index directly, without that protection."""
+        read may still write until the read ends. Raises ResetBusy while other nodes may write
+        into slots granted to them, unless `force`. When nothing answers at the server's endpoint,
+        reset the index directly, without the in-flight protection."""
         if self.local_read_only:
             raise RuntimeError("local_read_only client: reset() writes the index")
         try:
-            self._t.reset()
+            self._t.reset(force)
         except ServerUnreachable as e:
             print(f"radixshmem: {e}; resetting the index without the server", file=sys.stderr)
-            self._attach().reset()
+            if not self._attach().reset(None, force):
+                raise ResetBusy.of(*self._attach().write_grants()) from None
 
     @property
     def index(self):

@@ -386,6 +386,54 @@ void test_allocate_components() {
 }
 
 // ---- deadline: TIMEOUT, the op still runs once, the client never replays ----
+void test_reset_waits_for_granted_writes() {
+    TEST_BEGIN("reset refuses while pushes or dedup moves may still write; force drops the grants");
+    Node node("grants");
+    RadixShmemTree& t = node.tree->tree();
+    auto h = make_hashes(340, 4);
+    AllocateReply a = node.svc->allocate(4);   // a push's slots
+    assert(a.error == InsertError::OK && node.client->write_grants().first == 4);
+    assert(!node.client->reset() && node.used() == 4);
+    assert(node.svc->insert(h.data(), 4, 0, 4, a.slots.data(), true).error == InsertError::OK);
+    assert(node.client->write_grants().first == 0 && node.client->reset() && node.used() == 0);
+    a = node.svc->allocate(2);
+    assert(node.svc->recycle(a.slots.data(), 2) == RemoteStatus::OK && node.client->reset());
+    std::vector<int32_t> land;   // a dedup move's landing slots
+    uint64_t gen = t.reset_generation();
+    assert(t.allocate_slots(3, land, ComponentType::FULL, false, 1, gen) == 3 && !node.client->reset());
+    t.release_grants(1, 3, gen);
+    t.recycle_slots(land.data(), 3);
+    uint32_t g[2];
+    assert(t.begin_reset(false, g) && t.allocate_slots(1, land, ComponentType::FULL, false, 1, gen) == 0);
+    t.end_reset();
+    // Force drops the grants; the pusher settling afterwards ends nothing granted since.
+    a = node.svc->allocate(3);
+    assert(node.client->reset(nullptr, true) && node.client->write_grants().first == 0);
+    assert(node.svc->recycle(a.slots.data(), 3) == RemoteStatus::OK);
+    AllocateReply b = node.svc->allocate(1);
+    assert(node.client->write_grants().first == 1 && !node.client->reset());
+    assert(node.svc->recycle(b.slots.data(), 1) == RemoteStatus::OK && node.client->reset());
+    expect_healthy(*node.client);
+    TEST_PASS();
+}
+
+void test_concurrent_push_grants_settle() {
+    TEST_BEGIN("concurrent allocate/recycle of pushes ends every grant");
+    Node node("grantrace");
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 16; t++)
+        threads.emplace_back([&node] {
+            for (int i = 0; i < 1000; i++) {
+                AllocateReply a = node.svc->allocate(1);
+                assert(a.error == InsertError::OK && a.slots.size() == 1);
+                assert(node.svc->recycle(a.slots.data(), 1) == RemoteStatus::OK);
+            }
+        });
+    for (auto& t : threads) t.join();
+    assert(node.client->write_grants().first == 0 && node.used() == 0 && node.client->reset());
+    TEST_PASS();
+}
+
 void test_dedup_prefix() {
     TEST_BEGIN("DedupPrefix drops a covered leaf; RADIXSHMEM_DISABLE_AUTO_DEDUP=1 keeps it");
     auto h = make_hashes(300, 8);
@@ -1269,6 +1317,8 @@ int main() {
     test_insert_path_rejects_bad_runs();
     test_allocate_components();
     test_dedup_prefix();
+    test_reset_waits_for_granted_writes();
+    test_concurrent_push_grants_settle();
     test_dedup_move();
     test_dedup_move_fallbacks();
     test_dedup_move_cells();

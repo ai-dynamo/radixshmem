@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdint>
 #include <mutex>
+#include <unordered_set>
 
 namespace radixshmem {
 
@@ -53,6 +54,12 @@ private:
     std::mutex&         insert_mu_;
     bool                dedup_off_;
     DedupWriter*        writer_ = nullptr;
+    // Slots allocated for pushes in generation push_grants_gen_, until inserted or recycled.
+    std::mutex          grants_mu_;   // recycle() runs without insert_mu_
+    std::unordered_set<int32_t> push_grants_[NUM_COMPONENT_TYPES];
+    uint64_t            push_grants_gen_ = 0;
+    void note_grants(ComponentType component, const std::vector<int32_t>& slots, uint64_t gen);
+    void settle_grants(ComponentType component, const int32_t* slots, int n);   // under grants_mu_
 };
 
 }  // namespace radixshmem

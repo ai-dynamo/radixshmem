@@ -806,13 +806,20 @@ int RadixClient::release_kept_slots(const int32_t* slots, int num, ComponentType
     return local_->tree().release_kept_slots(slots, num, component, generation);
 }
 
-void RadixClient::reset(const std::vector<int32_t>* keep) {
+std::pair<uint32_t, uint32_t> RadixClient::write_grants() const {
+    if (!local_) return {0, 0};
+    const ShmHeader* hdr = static_cast<const ShmHeader*>(local_->tree().shm_base());
+    return {hdr->write_grants[0].load(std::memory_order_relaxed),
+            hdr->write_grants[1].load(std::memory_order_relaxed)};
+}
+
+bool RadixClient::reset(const std::vector<int32_t>* keep, bool force) {
     require_writable("reset");
     std::lock_guard<std::mutex> g(reset_mu_);
     int32_t rank = -1;
     if (distributed_ && rht_) rank = peer_reg_->my_rank();
     if (!local_ && rank >= 0) rht_->reset(nullptr, -1);
-    if (!local_) return;
+    if (!local_) return true;
     RadixShmemTree& tree = local_->tree();
     const uint64_t gen = tree.reset_generation();
     tree.lock_reset();
@@ -820,10 +827,19 @@ void RadixClient::reset(const std::vector<int32_t>* keep) {
         RadixShmemTree& t;
         ~Unlock() { t.unlock_reset(); }
     } unlock{tree};
-    if (tree.reset_generation() != gen) return;
+    if (tree.reset_generation() != gen) return true;
+    uint32_t grants[2];
+    if (!tree.begin_reset(force, grants)) return false;
+    if (grants[0] || grants[1])
+        fprintf(stderr, "[radixshmem] forced reset: %u slots granted to pushes and %u to dedup moves "
+                        "may still be written\n", grants[0], grants[1]);
+    struct EndReset {   // tree.reset() ends it; an exception before must too
+        RadixShmemTree& t;
+        ~EndReset() { t.end_reset(); }
+    } end{tree};
     if (rank < 0) {
         tree.reset(nullptr, 0, keep);
-        return;
+        return true;
     }
     // The routes go first, while the tree still lists them.
     const uint64_t published = tree.route_publishes();
@@ -838,6 +854,7 @@ void RadixClient::reset(const std::vector<int32_t>* keep) {
         rht_->remove_batch(own.data(), (int)own.size());
         rht_->flush();
     }
+    return true;
 }
 
 
@@ -979,9 +996,11 @@ void RadixClient::recycle_held_landing() {
         HeldLanding& h = held_landing_.front();
         // A reset dropped them with the pool.
         for (int k = 0; k < NUM_COMPONENT_TYPES; k++)
-            if (!h.slots[k].empty())
+            if (!h.slots[k].empty()) {
                 tree.recycle_slots_if(h.generation, h.slots[k].data(), (int)h.slots[k].size(),
                                       (ComponentType)k, true);
+                tree.release_grants(1, (uint32_t)h.slots[k].size(), h.generation);
+            }
         held_landing_.pop_front();
     }
 }
@@ -1005,7 +1024,7 @@ int RadixClient::dedup_move(int rank, const uint64_t* hashes, int n, int tail_ca
     req.branch_cap = branch_cap;
     for (int k = 0; k < NUM_COMPONENT_TYPES; k++)
         if (landing[k] > 0)
-            (void)tree.allocate_slots(landing[k], req.landing[k], (ComponentType)k, false);
+            (void)tree.allocate_slots(landing[k], req.landing[k], (ComponentType)k, false, 1, gen);
     DedupReply rep = remote_dedup_prefix(rank, hashes, n, req);
     if (tree.reset_generation() != gen) {
         // Reset during the move: nothing to adopt, nothing of ours to return.
@@ -1026,7 +1045,11 @@ int RadixClient::dedup_move(int rank, const uint64_t* hashes, int n, int tail_ca
     }
     HeldLanding hold;
     bool holding = false;
+    // Landing slots the source neither wrote nor returned (LATE, or no reply) stay granted.
+    uint32_t settled = 0;
+    for (const MovedPath& m : rep.moved) settled += (uint32_t)(m.full.size() + m.cells.size());
     for (int k = 0; k < NUM_COMPONENT_TYPES; k++) {
+        settled += (uint32_t)rep.unused[k].size();
         unused[k].insert(unused[k].end(), rep.unused[k].begin(), rep.unused[k].end());
         if (!unused[k].empty())
             tree.recycle_slots_if(gen, unused[k].data(), (int)unused[k].size(),
@@ -1052,6 +1075,7 @@ int RadixClient::dedup_move(int rank, const uint64_t* hashes, int n, int tail_ca
                 hold.slots[k].clear();
         held_landing_.push_back(std::move(hold));
     }
+    tree.release_grants(1, settled, gen);
     (void)tree.dec_ref(hashes, n, std::move(held.pin));
     return rep.status == RemoteStatus::OK ? rep.freed : 0;
 }

@@ -451,6 +451,24 @@ def test_local_read_only_client_reads_index_and_store_but_never_writes(cfg):
         srv.close()
 
 
+def test_a_reset_the_server_refuses_raises_reset_busy_at_the_client(cfg, monkeypatch):
+    c = cfg(**data())
+    srv = up(c, geometry())
+    try:
+        def reset_index(force=False):
+            if not force:
+                raise radixshmem.ResetBusy.of(2, 1)
+            return 7
+        monkeypatch.setattr(srv, "reset_index", reset_index)
+        w = client(c)
+        with pytest.raises(radixshmem.ResetBusy, match="2 slots granted to pushes and 1 to dedup moves"):
+            w.reset()
+        w.reset(force=True)
+        w.close()
+    finally:
+        srv.close()
+
+
 class _Q:
     """Scripted cluster query: local prefix + a rank-7 suffix; `pin` is a real
     locked local query so the prefix is pinned like the C++ query would."""

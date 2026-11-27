@@ -121,15 +121,21 @@ def test_items_go_out_in_their_direction_and_resolved_items_are_skipped():
 class ResetIndex:
     """The server's index client as a reset sees it."""
 
-    def __init__(self, gen=0):
-        self.gen, self.keeps, self.released = gen, [], []
+    def __init__(self, gen=0, busy=False):
+        self.gen, self.keeps, self.released, self.busy = gen, [], [], busy
 
     def reset_generation(self):
         return self.gen
 
-    def reset(self, keep=None):
+    def reset(self, keep=None, force=False):
+        if self.busy and not force:
+            return False
         self.keeps.append(None if keep is None else [[int(x) for x in k] for k in keep])
         self.gen += 1
+        return True
+
+    def write_grants(self):
+        return 2, 1
 
     def release_kept_slots(self, slots, kind, generation):
         self.released.append((kind, [int(x) for x in slots], generation))
@@ -202,6 +208,22 @@ def test_a_server_without_a_data_plane_resets_its_index_directly():
     assert srv.reset_index() == 1 and srv._iclient.keeps == [None]
 
 
+@pytest.mark.parametrize("data_plane", [False, True])
+def test_a_reset_refuses_while_other_nodes_may_write_unless_forced(data_plane):
+    srv = RadixServer(ServerConfig(name="/py_tj_reset_busy"))
+    srv._iclient = ResetIndex(busy=True)
+    if data_plane:
+        srv._xfer = FakeXfer([])
+        start_loop(srv, [])
+    try:
+        with pytest.raises(radixshmem.ResetBusy, match="2 slots granted to pushes and 1 to dedup moves"):
+            srv.reset_index()
+        assert srv._iclient.keeps == [] and srv.reset_index(force=True) == 1
+    finally:
+        if data_plane:
+            stop_loop(srv)
+
+
 class StubIndex:
     gen = 0
 
@@ -244,8 +266,14 @@ class StubIndex:
     def reset_generation(self):
         return self.gen
 
-    def reset(self):
+    busy = False
+
+    def reset(self, keep=None, force=False):
         self.log.append(("reset",))
+        return force or not self.busy
+
+    def write_grants(self):
+        return 2, 1
 
 
 class StubTransport:
@@ -419,10 +447,11 @@ def test_a_pull_completed_after_a_reset_takes_none_of_its_staged_slots():
 class ResetTransport(StubTransport):
     def __init__(self, error=None):
         super().__init__({})
-        self.error, self.resets = error, 0
+        self.error, self.resets, self.forces = error, 0, []
 
-    def reset(self):
+    def reset(self, force=False):
         self.resets += 1
+        self.forces.append(force)
         if self.error is not None:
             raise self.error
         return 1
@@ -441,6 +470,11 @@ def test_reset_goes_through_the_server_and_resets_directly_when_nothing_answers(
         with pytest.raises(TimeoutError):
             c.reset()
         assert c._index.log == [("reset",)]
+        c._t, c._index.busy = ResetTransport(radixshmem.rpc.ServerUnreachable("UNAVAILABLE")), True
+        with pytest.raises(radixshmem.ResetBusy):
+            c.reset()
+        c.reset(force=True)
+        assert c._t.forces == [False, True] and len(c._index.log) == 3
     finally:
         c.close()
 

@@ -699,7 +699,7 @@ PYBIND11_MODULE(_core, m) {
             c.recycle_slots(ptr, len, component);
         }, py::arg("slots"), py::arg("component") = ComponentType::FULL)
 
-        .def("reset", [](RadixClient& c, py::object keep) {
+        .def("reset", [](RadixClient& c, py::object keep, bool force) {
             std::vector<int32_t> lists[NUM_COMPONENT_TYPES];
             const bool keeping = !keep.is_none();
             if (keeping) {
@@ -709,10 +709,13 @@ PYBIND11_MODULE(_core, m) {
                 for (size_t k = 0; k < py::len(seq); k++) lists[k] = seq[k].cast<std::vector<int32_t>>();
             }
             py::gil_scoped_release rel;
-            c.reset(keeping ? lists : nullptr);
-        }, py::arg("keep") = py::none(),
+            return c.reset(keeping ? lists : nullptr, force);
+        }, py::arg("keep") = py::none(), py::arg("force") = false,
            "Clear all cached data in place; invalidates prior slot IDs. keep[k]: slots of component k "
-           "that stay allocated and held until release_kept_slots.")
+           "that stay allocated and held until release_kept_slots. False, changing nothing, while "
+           "other nodes may still write into slots granted to them, unless force.")
+        .def("write_grants", &RadixClient::write_grants,
+             "Slots granted to other nodes' writes: (pushes, dedup moves).")
         .def("reset_generation", &RadixClient::reset_generation)
         .def("release_kept_slots", [](RadixClient& c, py::array_t<int32_t> slots,
                                       ComponentType component, uint64_t generation) {

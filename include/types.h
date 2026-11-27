@@ -268,6 +268,9 @@ struct ShmHeader {
     std::atomic<uint32_t> held_slots[NUM_COMPONENT_TYPES];
     uint32_t _held_pad;
     std::atomic<uint64_t> reset_generation;
+    // Slots other nodes may still write into: [0] granted to pushes, [1] landing of dedup moves.
+    std::atomic<uint32_t> write_grants[2];
+    std::atomic<uint32_t> resetting;   // set by begin_reset() until reset(): no new grants
 
     alignas(64) std::atomic<int64_t> rdma_write_flag{0};
     char _rwf_pad[56];

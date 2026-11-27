@@ -279,8 +279,9 @@ int  allocate_slots(int num_slots, std::vector<int32_t>& out,
                     ComponentType component = ComponentType::FULL);
 void recycle_slots(const int32_t* slots, int num,
                    ComponentType component = ComponentType::FULL);
-void reset(const std::vector<int32_t>* keep = nullptr);
+bool reset(const std::vector<int32_t>* keep = nullptr, bool force = false);
 uint64_t reset_generation() const;
+std::pair<uint32_t, uint32_t> write_grants() const;
 int  release_kept_slots(const int32_t* slots, int num, ComponentType component, uint64_t generation);
 void flush();
 ```
@@ -292,6 +293,8 @@ void flush();
 `reset()` empties the node's tree, returning every slot to its pool, and removes the node's routes from the RHT: with Redis the routes of this rank (retried for up to 30 s), with RDMA the shards this rank holds. Each node resets only itself; to clear a cluster, every node calls it. Calls on one node run one at a time, and a call that waited for another one's reset returns without a second reset. Slot ids, results and `FinalizeFn`s obtained before the call are invalid after it.
 
 `keep`, when given, points to `NUM_COMPONENT_TYPES` lists, one per component: those slots stay allocated after the reset, for transfers that may still write them. They count in `held_slots` and, like write-back holds, as leaked in the health audit. `release_kept_slots(slots, num, component, generation)` with the `reset_generation()` the reset left returns them to the pool and their held count; after a later reset it does nothing, since that reset freed them. `reset_generation()` counts the resets of the tree. The Python server resets this way (see [5.2](#52-radixshmemradixclient)).
+
+`write_grants()` counts the slots this node granted to other nodes' writes: slots a `remote_allocate` gave a push, until its `remote_insert` or `remote_recycle` arrives, and the landing slots of a `dedup_move`, until the source answers. While either count is above zero, `reset()` returns false and changes nothing; with `force` it resets anyway, and a write still on its way may then land in slots that hold new data. Landing slots the source answered LATE for, or did not answer, stay granted until such a forced reset. While a reset runs, new grants are refused: a push gets `MEMPOOL_FULL`, a dedup move no landing slots.
 
 `flush()` waits until the RHT writes of earlier inserts are done, so that other nodes' queries see them. On a single node it does nothing.
 
@@ -583,7 +586,7 @@ client.wait_ready()
 
 Other attributes are those of `index`: `client.query(...)`, `client.insert(...)`, `client.allocate_slots(...)` and the rest of [5.5](#55-radixshmem_core). `local_read_only=True` attaches the index read-only, as in [3.1](#31-construction); `pull_async`, `push_async`, `insert`, `allocate_slots`, `recycle_slots` and `reset` then raise `RuntimeError`.
 
-`reset()` asks the server to reset the index. The server keeps the local slots of the reads and writes it has issued, in flight or still held by the engine, out of the pool until each ends, and does not issue transfers of slots staged before the reset. A pull that completes after the reset neither inserts nor recycles its staged slots and returns a hit of 0. When nothing answers at the server's endpoint (`rpc.ServerUnreachable`), `reset()` resets the index directly, without that protection. Writes from other nodes into this node's slots (pushes, dedup moves) are not covered.
+`reset()` asks the server to reset the index. The server keeps the local slots of the reads and writes it has issued, in flight or still held by the engine, out of the pool until each ends, and does not issue transfers of slots staged before the reset. A pull that completes after the reset neither inserts nor recycles its staged slots and returns a hit of 0. When nothing answers at the server's endpoint (`rpc.ServerUnreachable`), `reset()` resets the index directly, without that protection. While other nodes may still write into slots this node granted them ([3.4](#34-slots-reset-and-flush)), `reset()` raises `rpc.ResetBusy` and changes nothing; it can be retried, and `reset(force=True)` resets anyway.
 
 ```python
 pull_async(hashes, mask=COMPONENT_MASK_FULL, *, lock=True, timeout_ms=30000, block=True) -> PullJob
@@ -650,7 +653,7 @@ The C++ classes, with these differences:
 - `InsertResult` has `error`, `remote_status` and `unused_slots`.
 - `check_health()` and `health_report()` on both classes; `HealthFlag` is an arithmetic enum (`int(HealthFlag.FULL_SLOT_LEAK)`). `peer_fault_counts()` returns a dict, `dump_tree(max_nodes=0, max_blocks=0)` a dict of numpy arrays.
 - `RadixServer` adds `pop_writeback`, `complete_writeback`, `drop_writeback`, `set_writeback_active`, `writeback_stats` and `reset_generation` for the write-back queue.
-- `RadixClient.reset(keep=None)` takes `keep` as up to `NUM_COMPONENT_TYPES` slot lists; `reset_generation()`; `release_kept_slots(slots, component, generation)`.
+- `RadixClient.reset(keep=None, force=False)` takes `keep` as up to `NUM_COMPONENT_TYPES` slot lists and returns whether it reset; `write_grants()`; `reset_generation()`; `release_kept_slots(slots, component, generation)`.
 - `compute_hashes(token_ids, tokens_per_block)`, also as `radixshmem.compute_hashes`.
 - `kvevent_enabled()` and `kvevent_drain(max_hashes)` on `RadixClient` read the region's KV-event ring ([5.6](#56-kv-event-stream)); `kvevent_drain` returns `(records, overflow)`, records as `(kind, uint64 hashes)`. One reader per process; the server's publisher is the intended one.
 - `EtcdKv(registry)`: `put`, `create` (put if absent), `get`, `get_prefix`, `count`, `delete`, `grant_lease`, `keep_alive`, `keep_alive_stop`, `revoke`.

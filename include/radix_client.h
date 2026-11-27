@@ -155,8 +155,11 @@ public:
     // Clear cached data in place (node-local tree + owned RHT shards); per-node.
     // Invalidates every slot ID / query result obtained before the call. `keep`
     // (one list per component) stays allocated: slots an issued read may still write.
-    void reset(const std::vector<int32_t>* keep = nullptr);
+    // False, changing nothing, while other nodes may still write into granted slots, unless `force`.
+    bool reset(const std::vector<int32_t>* keep = nullptr, bool force = false);
     uint64_t reset_generation() const;
+    // Slots granted to other nodes' writes: pushes, dedup moves.
+    std::pair<uint32_t, uint32_t> write_grants() const;
     // Recycle slots reset(keep) kept, unless a later reset has freed them already.
     int release_kept_slots(const int32_t* slots, int num, ComponentType component,
                            uint64_t generation);

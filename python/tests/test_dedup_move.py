@@ -105,6 +105,7 @@ def client_main(role: str, endpoint: str) -> int:
         out.update(main=local(h), side=local(p["side"]), main8=local(h[:8]))
     elif role == "health":
         out["health"] = int(c.check_health())
+        out["grants"] = list(c.index.write_grants())
         out["report"] = c.health_report().describe().strip()
     print("RESULT " + json.dumps(out), flush=True)
     c.close()
@@ -187,6 +188,7 @@ def orchestrate(a) -> int:
         print("\n[4] both trees are leak-free")
         for i, h in enumerate(run_clients([("health", endpoints[0]), ("health", endpoints[1])])):
             p2p.check(h["health"] == 0, f"node{i} check_health == 0 ({h['report']})")
+            p2p.check(h["grants"] == [0, 0], f"node{i} has no slot granted to another node's write")
         print("\nPASS")
         return 0
     except Exception as exc:  # noqa: BLE001
