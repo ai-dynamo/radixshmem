@@ -449,6 +449,16 @@ struct DedupReply {
     std::vector<int32_t> unused[NUM_COMPONENT_TYPES];
 };
 
+// The DedupPrefix requests a node served as the source.
+struct DedupStats {
+    uint64_t requests = 0;
+    uint64_t kept = 0;           // dropped nothing
+    uint64_t freed_blocks = 0;   // FULL blocks dropped
+    uint64_t moved_blocks = 0;   // FULL blocks written to the requester
+    uint64_t write_failed = 0;
+    uint64_t write_late = 0;
+};
+
 struct InsertResult {
     InsertError error = InsertError::OK;
     // remote_insert only: the comms status behind error == REMOTE_FAILED.

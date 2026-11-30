@@ -496,10 +496,11 @@ class DedupIndex(StubIndex):
         if self.gate is not None:
             self.gate.wait(5)
         self.dedups.append((rank, [int(x) for x in hashes]))
+        return SimpleNamespace(freed=len(hashes))
 
     def dedup_move(self, rank, hashes, tail_cap, branch_cap, landing):
         self.moves.append((tail_cap, branch_cap, tuple(landing)))
-        self.remote_dedup_prefix(rank, hashes)
+        return self.remote_dedup_prefix(rank, hashes).freed
 
 
 def full_pull(c):
@@ -538,7 +539,7 @@ def test_a_failed_dedup_does_not_stop_the_next():
         def dedup_move(self, rank, hashes, tail_cap, branch_cap, landing):
             if rank == 1:
                 raise RuntimeError("peer went away")
-            super().dedup_move(rank, hashes, tail_cap, branch_cap, landing)
+            return super().dedup_move(rank, hashes, tail_cap, branch_cap, landing)
 
     index = Flaky(common=8)
     c = client(index)

@@ -844,7 +844,7 @@ class RadixServer:
             raise RuntimeError("server is closed")
 
     def stats(self) -> Dict[str, Any]:
-        idx = self._index
+        idx, iclient = self._index, self._iclient
         with self._jobs_mu:
             out = {"mode": self._mode, "transfers": self.transfers,
                    "transfer_failures": self.transfer_failures, "transfer_bytes": self.transfer_bytes,
@@ -854,6 +854,8 @@ class RadixServer:
             out["writeback"] = {**self._wb_handler.stats(), **idx.writeback_stats(),
                                 "failed": wb.failed if wb else 0}
         if idx is not None:
+            out["dedup"] = idx.dedup_stats()
+            out["write_grants"] = dict(zip(("push", "move"), iclient.write_grants()))
             out.update(rank=idx.rank(), world_size=idx.world_size(),
                        total_radix_nodes=idx.total_radix_nodes(), total_blocks=idx.total_blocks(),
                        data_pool_utilization=idx.data_pool_utilization(),

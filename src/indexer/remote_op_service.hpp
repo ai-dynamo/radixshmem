@@ -6,6 +6,7 @@
 #include "dedup_writer.h"
 #include "radix_client.h"   // RadixClient
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <mutex>
@@ -47,6 +48,7 @@ public:
     DedupReply    dedup_prefix(const uint64_t* hashes, int n, const DedupRequest& req = {},
                                Deadline deadline = Deadline::max());
     void set_dedup_writer(DedupWriter* w) { writer_ = w; }
+    DedupStats dedup_stats() const;
 
 private:
     LocalTreeConnector& tree_;
@@ -54,6 +56,10 @@ private:
     std::mutex&         insert_mu_;
     bool                dedup_off_;
     DedupWriter*        writer_ = nullptr;
+    struct {
+        std::atomic<uint64_t> requests{0}, kept{0}, freed_blocks{0}, moved_blocks{0},
+            write_failed{0}, write_late{0};
+    } dedup_counts_;
     // Slots allocated for pushes in generation push_grants_gen_, until inserted or recycled.
     std::mutex          grants_mu_;   // recycle() runs without insert_mu_
     std::unordered_set<int32_t> push_grants_[NUM_COMPONENT_TYPES];

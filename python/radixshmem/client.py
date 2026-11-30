@@ -330,6 +330,7 @@ class RadixClient:
         self.staging_shortfalls = 0
         self.promotion_shortfalls = 0
         self.saturated = 0
+        self.dedup_sent = self.dedup_freed = self.dedup_failed = self.dedup_dropped = 0
         self._mu = threading.Lock()
         self._jobs: Dict[int, Union[PullJob, PushJob]] = {}
         self._pending: Dict[int, Union[PullJob, PushJob]] = {}
@@ -808,6 +809,8 @@ class RadixClient:
             for rank in {int(item[0]) for item in job._items}:
                 if len(self._dedups) < DEDUP_QUEUE:
                     self._dedups.append((rank, hashes))
+                else:
+                    self.dedup_dropped += 1
             if self._deduper is None:
                 self._deduper = threading.Thread(target=self._run_dedup, name="radixshmem-dedup",
                                                  daemon=True)
@@ -824,10 +827,13 @@ class RadixClient:
                 rank, hashes = self._dedups.popleft()
             try:
                 if self._dedup_move:
-                    self._index.dedup_move(rank, hashes, *self._dedup_caps, DEDUP_LANDING)
+                    freed = self._index.dedup_move(rank, hashes, *self._dedup_caps, DEDUP_LANDING)
                 else:
-                    self._index.remote_dedup_prefix(rank, hashes)
+                    freed = self._index.remote_dedup_prefix(rank, hashes).freed
+                self.dedup_sent += 1
+                self.dedup_freed += int(freed)
             except Exception as e:  # noqa: BLE001 - the next request still goes out
+                self.dedup_failed += 1
                 print(f"radixshmem: dedup on rank {rank} failed: {type(e).__name__}: {e}", file=sys.stderr)
 
     def _recycle(self, slots, kind: ComponentType) -> None:

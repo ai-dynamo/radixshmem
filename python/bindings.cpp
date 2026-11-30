@@ -543,6 +543,18 @@ PYBIND11_MODULE(_core, m) {
             q.drop_all();
         })
         .def("reset_generation", [](RadixServer& s) { return s.tree().reset_generation(); })
+        .def("dedup_stats", [](RadixServer& s) {
+            const DedupStats d = s.dedup_stats();
+            py::dict o;
+            o["requests"] = d.requests;
+            o["kept"] = d.kept;
+            o["freed_blocks"] = d.freed_blocks;
+            o["moved_blocks"] = d.moved_blocks;
+            o["write_failed"] = d.write_failed;
+            o["write_late"] = d.write_late;
+            return o;
+        }, "Dedup requests served as the source: requests, kept, freed_blocks, moved_blocks, "
+           "write_failed, write_late.")
         .def("writeback_stats", [](RadixServer& s) -> py::object {
             WritebackQueue* q = s.writeback();
             if (!q) return py::none();
