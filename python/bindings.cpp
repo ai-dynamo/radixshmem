@@ -135,7 +135,8 @@ PYBIND11_MODULE(_core, m) {
         .value("MEMPOOL_FULL", InsertError::MEMPOOL_FULL)
         .value("REMOTE_FAILED", InsertError::REMOTE_FAILED)
         .value("BAD_REQUEST", InsertError::BAD_REQUEST)
-        .value("FULL_PATH_MISSING", InsertError::FULL_PATH_MISSING);
+        .value("FULL_PATH_MISSING", InsertError::FULL_PATH_MISSING)
+        .value("RESET", InsertError::RESET);
 
     py::enum_<EvictPolicy>(m, "EvictPolicy")
         .value("LRU", EvictPolicy::LRU);

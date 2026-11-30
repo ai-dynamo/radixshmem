@@ -283,7 +283,8 @@ int RadixShmemTree::finish_dedup(DedupPlan& plan, bool commit) {
 }
 
 InsertResult RadixShmemTree::adopt(const uint64_t* hashes, int n, const MovedPath& p,
-                                   std::vector<int32_t> unused[NUM_COMPONENT_TYPES]) {
+                                   std::vector<int32_t> unused[NUM_COMPONENT_TYPES],
+                                   uint64_t generation) {
     InsertResult r;
     const uint64_t now = now_ts();
     auto at = [now](uint64_t age) { return now > age ? now - age : 1; };
@@ -291,13 +292,19 @@ InsertResult RadixShmemTree::adopt(const uint64_t* hashes, int n, const MovedPat
         std::vector<uint64_t> ts(p.full.size());
         for (size_t i = 0; i < ts.size(); i++) ts[i] = at(p.full_age_ns[i]);
         r = insert_impl(hashes, n, p.full.data(), (int)p.full.size(), p.full_from, false,
-                        ts.data());
+                        ts.data(), &generation);
         std::vector<int32_t>& u = unused[(int)ComponentType::FULL];
         u.insert(u.end(), r.unused_slots.begin(), r.unused_slots.end());
     }
     if (p.cells.empty()) return r;
     set_write_op("adopt");
     write_lock();
+    if (header()->reset_generation.load(std::memory_order_relaxed) != generation) {
+        for (const MovedCell& c : p.cells) unused[(int)c.component].push_back(c.slot);
+        write_unlock();
+        r.error = InsertError::RESET;
+        return r;
+    }
     for (const MovedCell& c : p.cells) {
         const int k = (int)c.component;
         const bool swa = c.component == ComponentType::SWA;

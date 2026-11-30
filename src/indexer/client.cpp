@@ -1008,7 +1008,11 @@ int RadixClient::dedup_move(int rank, const uint64_t* hashes, int n, int tail_ca
     for (const MovedPath& m : rep.moved) {
         path.assign(hashes, hashes + std::min(m.base, n));
         path.insert(path.end(), m.hashes.begin(), m.hashes.end());
-        InsertResult r = tree.adopt(path.data(), (int)path.size(), m, unused);
+        InsertResult r = tree.adopt(path.data(), (int)path.size(), m, unused, gen);
+        if (r.error == InsertError::RESET) {
+            (void)tree.dec_ref(hashes, n, std::move(held.pin));
+            return 0;
+        }
         publish_chain(path.data(), (int)path.size(), r, m.full_from);
     }
     HeldLanding hold;

@@ -504,6 +504,7 @@ enum class InsertError : uint32_t {
     REMOTE_FAILED     = 5,  // remote inserts: see InsertResult::remote_status
     BAD_REQUEST       = 6,  // SWA / MAMBA publish: invalid arguments
     FULL_PATH_MISSING = 7,  // SWA / MAMBA publish: the FULL path [0, n) is missing
+    RESET             = 8,  // adopt: the tree was reset after its slots were allocated
 };
 
 enum class RemoteStatus : uint16_t {

@@ -142,7 +142,7 @@ public:
     // Publishes a moved path [0, n) and leaves what is already there untouched; new
     // entries take now - age as their access time. Slots not taken go to `unused`.
     InsertResult adopt(const uint64_t* hashes, int n, const MovedPath& p,
-                       std::vector<int32_t> unused[NUM_COMPONENT_TYPES]);
+                       std::vector<int32_t> unused[NUM_COMPONENT_TYPES], uint64_t generation);
 
     std::vector<NodeBoundary> get_node_boundaries(const uint64_t* hashes, int n);
 
@@ -270,7 +270,8 @@ private:
     InsertResult insert_impl(const uint64_t* hashes, int n,
                              const int32_t* ext_slots, int ext_num_slots,
                              int start, bool auto_recycle,
-                             const uint64_t* ts = nullptr);
+                             const uint64_t* ts = nullptr,
+                             const uint64_t* generation = nullptr);
 
     void* base_ = nullptr;
     size_t size_ = 0;

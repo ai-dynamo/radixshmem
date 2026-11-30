@@ -334,6 +334,7 @@ enum class InsertError : uint32_t {
     REMOTE_FAILED  = 5,   // remote_insert only: transport error / bad target / request rejected
     BAD_REQUEST       = 6,   // component publish: component disabled / bad window shape
     FULL_PATH_MISSING = 7,   // component publish: [0, n) Full path incomplete
+    RESET             = 8,
 };
 
 enum class EvictPolicy : uint32_t {

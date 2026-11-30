@@ -1615,7 +1615,8 @@ InsertResult RadixShmemTree::insert_impl(const uint64_t* hashes, int n,
                                        const int32_t* ext_slots,
                                        int ext_num_slots,
                                        int start, bool auto_recycle,
-                                       const uint64_t* ts) {
+                                       const uint64_t* ts,
+                                       const uint64_t* generation) {
     set_write_op("insert");
     InsertResult result;
 
@@ -1637,6 +1638,13 @@ InsertResult RadixShmemTree::insert_impl(const uint64_t* hashes, int n,
     }
 
     write_lock();
+    if (generation &&
+        header()->reset_generation.load(std::memory_order_relaxed) != *generation) {
+        result.error = InsertError::RESET;
+        result.unused_slots.assign(ext_slots, ext_slots + ext_num_slots);
+        write_unlock();
+        return finish();
+    }
     QueryInternalDetail match = query_internal(hashes, n, ts ? 0 : now_ts(), ts == nullptr);
 
     // Strict-LRU: promote terminal leaf to tail (safe under write_lock).
