@@ -691,12 +691,14 @@ ComponentQueryResult RadixClient::query(const uint64_t* hashes, int n,
                                        hc = std::move(hashes_copy),
                                        pins = std::move(pins)]() {
             int hn = (int)hc.size();
+            bool current = true;
             for (const PinRecord& p : pins) {
                 if (p.source_rank < 0)
                     self->dec_ref(hc.data(), hn, p);
                 else
-                    self->dec_ref_remote(hc.data(), hn, p);
+                    current = self->dec_ref_remote(hc.data(), hn, p) && current;
             }
+            return current;
         });
     }
     return result;
@@ -867,9 +869,8 @@ void RadixClient::flush() {
     if (distributed_) dist_flush();
 }
 
-void RadixClient::dec_ref_remote(const uint64_t* hashes, int n, PinRecord pin) {
-    if (distributed_ && peer_index_) peer_index_->unlock(hashes, n, std::move(pin));
-    (void)hashes; (void)n;
+bool RadixClient::dec_ref_remote(const uint64_t* hashes, int n, PinRecord pin) {
+    return !distributed_ || !peer_index_ || peer_index_->unlock(hashes, n, std::move(pin));
 }
 
 
@@ -883,7 +884,7 @@ static RemoteStatus retry_unexecuted(Op op) {
     return st;
 }
 
-static void release_remote_pin(RemotePeer& peer, const std::vector<uint64_t>& hashes,
+static bool release_remote_pin(RemotePeer& peer, const std::vector<uint64_t>& hashes,
                                const PinRecord& pin) {
     RemoteStatus st = retry_unexecuted([&] {
         return peer.unlock(hashes.data(), (int)hashes.size(), pin);
@@ -891,6 +892,7 @@ static void release_remote_pin(RemotePeer& peer, const std::vector<uint64_t>& ha
     if (st != RemoteStatus::OK && st != RemoteStatus::STALE_TARGET)
         fprintf(stderr, "[RadixClient] remote unlock on rank %d failed: status %d\n",
                 peer.peer_rank(), (int)st);
+    return st == RemoteStatus::OK;
 }
 
 AllocateReply RadixClient::remote_allocate(int rank, int n, ComponentType component) {
@@ -967,7 +969,7 @@ QueryResult RadixClient::remote_query(int rank, const uint64_t* hashes, int n,
     if (lock && rep.status == RemoteStatus::OK && !rep.pin.empty()) {
         std::vector<uint64_t> hc(hashes, hashes + n);
         out.finalize = FinalizeFn([p, hc = std::move(hc), pin = std::move(rep.pin)]() {
-            release_remote_pin(*p, hc, pin);
+            return release_remote_pin(*p, hc, pin);
         });
     }
     return out;

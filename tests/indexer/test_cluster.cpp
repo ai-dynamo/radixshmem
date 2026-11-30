@@ -324,7 +324,7 @@ int run_split_remote_process(const radixshmem::RadixClientConfig& cc0,
 }
 
 // Reset pin: rank 1 pins a prefix on rank 0; rank 0 resets, takes the same hashes again and
-// pins them itself. Releasing rank 1's pin must leave the new tree's refs as they are.
+// pins them itself. Releasing rank 1's pin must leave the new tree's refs as they are and say so.
 int run_reset_pin_process(const radixshmem::RadixClientConfig& cc0,
                           const radixshmem::RadixClientConfig& cc1) {
     try {
@@ -345,12 +345,22 @@ int run_reset_pin_process(const radixshmem::RadixClientConfig& cc0,
         if (new_q.common_hit != 16) return 83;
         radixshmem::HealthReport before, after;
         w.check_health(&before);
-        old_q.finalize();
+        const bool stale_current = old_q.finalize();
         w.check_health(&after);
         if (before.ref_total == 0 || after.ref_total != before.ref_total) {
             fprintf(stderr, "[reset_pin] stale release changed refs %lld -> %lld\n",
                     (long long)before.ref_total, (long long)after.ref_total);
             return 84;
+        }
+        w.flush();
+        auto cur_q = r.query(h.data(), 16, radixshmem::COMPONENT_MASK_FULL, /*local_only=*/false,
+                             /*lock=*/true);
+        const bool cur_hit = cur_q.common_hit == 16 && remote_src(cur_q) == 0;
+        const bool current = cur_q.finalize();
+        if (stale_current || !cur_hit || !current) {
+            fprintf(stderr, "[reset_pin] current: stale pin %d, new pin %d (hit %d)\n",
+                    (int)stale_current, (int)current, (int)cur_hit);
+            return 87;
         }
         new_q.finalize();
         w.check_health(&after);

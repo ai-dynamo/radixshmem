@@ -414,10 +414,10 @@ def test_push_rejects_parts_that_end_outside_the_path():
         c.close()
 
 
-def pull_job(c, replies, gen=None):
+def pull_job(c, replies, gen=None, current=True):
     job = PullJob(1, c)
     job._gen = gen
-    job._q, job._hashes = SimpleNamespace(finalize=lambda: None), np.arange(8, dtype=np.uint64)
+    job._q, job._hashes = SimpleNamespace(finalize=lambda: current), np.arange(8, dtype=np.uint64)
     job._items = [(1, int(FULL), [5, 6], [10, 11]), (1, int(SWA), [7], [12])]
     job._staged = {FULL: (0, np.array([10, 11], dtype=np.int32)), SWA: (0, np.array([12], dtype=np.int32))}
     c._complete(job, replies)
@@ -441,6 +441,13 @@ def test_a_pull_completed_after_a_reset_takes_none_of_its_staged_slots():
     c = client(index)
     job = pull_job(c, [(True, 64, 1, ""), (False, 0, 0, "XferState.FAILED")], gen=0)
     assert index.log == []                      # neither inserted nor recycled
+    assert job.wait(0).common_hit == 0
+
+
+def test_a_pull_whose_source_reset_since_its_pin_takes_in_nothing_it_read():
+    c = client(StubIndex())
+    job = pull_job(c, [(True, 64, 1, ""), (True, 64, 1, "")], current=False)
+    assert c._index.log == [("local recycle", FULL, [10, 11]), ("local recycle", SWA, [12])]
     assert job.wait(0).common_hit == 0
 
 
@@ -505,7 +512,7 @@ class DedupIndex(StubIndex):
 
 def full_pull(c):
     job = PullJob(1, c)
-    job._q, job._hashes, job._hit = SimpleNamespace(finalize=lambda: None), np.arange(8, dtype=np.uint64), 8
+    job._q, job._hashes, job._hit = SimpleNamespace(finalize=lambda: True), np.arange(8, dtype=np.uint64), 8
     job._items = [(1, int(FULL), [5, 6], [10, 11]), (2, int(SWA), [7], [12])]
     job._staged = {FULL: (6, np.array([10, 11], dtype=np.int32)), SWA: (0, np.array([12], dtype=np.int32))}
     c._complete(job, [(True, 64, 1, ""), (True, 64, 1, "")])

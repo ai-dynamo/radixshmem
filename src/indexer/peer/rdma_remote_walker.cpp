@@ -689,7 +689,7 @@ bool RdmaRemoteWalker::dec_ref_components_remote(const RemoteTreeInfo& remote,
         if (*reinterpret_cast<const uint64_t*>(local_buf_) + 1 != pin.generation) {
             unlock_on_throw.armed = false;
             rdma_read_unlock(remote);
-            return true;
+            return false;
         }
     }
 

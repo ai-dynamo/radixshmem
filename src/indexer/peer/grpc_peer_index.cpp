@@ -124,14 +124,14 @@ QueryReply GrpcPeerIndex::query(int rank, const uint64_t* hashes, int n, const R
     return out;
 }
 
-void GrpcPeerIndex::unlock(const uint64_t* hashes, int n, PinRecord&& pin) {
+bool GrpcPeerIndex::unlock(const uint64_t* hashes, int n, PinRecord&& pin) {
     const int rank = pin.source_rank;
     std::shared_ptr<Session> s = session(rank);
     // The run that took the pin is gone, and its pins with it.
-    if (!s || s->stale || s->instance != pin.source_instance) return;
+    if (!s || s->stale || s->instance != pin.source_instance) return false;
     if (breaker_.gate(rank) == PeerBreaker::Gate::SKIP) {
         breaker_.skipped(rank, PeerBreaker::Op::RELEASE);
-        return;
+        return false;
     }
     const auto t0 = Clock::now();
     RemoteStatus st = s->ops->unlock(hashes, n, pin);
@@ -141,12 +141,13 @@ void GrpcPeerIndex::unlock(const uint64_t* hashes, int n, PinRecord&& pin) {
         st = s->ops->unlock(hashes, n, pin);
     }
     if (st == RemoteStatus::OK) breaker_.succeeded(rank);
-    if (st == RemoteStatus::OK || st == RemoteStatus::STALE_TARGET) return;
+    if (st == RemoteStatus::OK || st == RemoteStatus::STALE_TARGET) return st == RemoteStatus::OK;
     if (unreachable(st))
         breaker_.failed(rank, "unlock",
                         st == RemoteStatus::TIMEOUT ? "timed out" : "unavailable", since(t0));
     fprintf(stderr, "[GrpcPeerIndex rank %d] unlock on peer rank %d failed (status %d); "
             "its pin may stay\n", peers_.my_rank(), rank, (int)st);
+    return false;
 }
 
 } // namespace radixshmem

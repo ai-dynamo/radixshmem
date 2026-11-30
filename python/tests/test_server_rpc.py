@@ -482,8 +482,7 @@ class _Q:
         self.pin = None
 
     def finalize(self):
-        if self.pin is not None:
-            self.pin.finalize()
+        return self.pin is None or self.pin.finalize()
 
 
 def scripted_index(real, script):
