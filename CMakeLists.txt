@@ -691,6 +691,7 @@ endforeach()
 
 # ---------- radixshmem._core: the pybind11 extension module (index and data plane) ----------
 option(BUILD_PYTHON_MODULES "Build the radixshmem._core pybind11 extension" ON)
+option(RADIXSHMEM_REQUIRE_KV_EVENTS "Fail the configuration when test_kv_events cannot run" OFF)
 if(BUILD_PYTHON_MODULES)
     find_package(Python3 COMPONENTS Interpreter Development.Module QUIET)
     if(Python3_FOUND)
@@ -746,7 +747,7 @@ if(BUILD_PYTHON_MODULES)
         execute_process(COMMAND ${Python3_EXECUTABLE} -c "import pytest"
             RESULT_VARIABLE _pytest_rc OUTPUT_QUIET ERROR_QUIET)
         foreach(_t test_geometry test_server_rpc test_radixshmem test_geometry_registry test_writeback
-                   test_monitor test_transfer_jobs test_slot_transfer test_kv_events)
+                   test_monitor test_transfer_jobs test_slot_transfer)
             if(_pytest_rc EQUAL 0)
                 add_test(NAME py_${_t}
                          COMMAND ${Python3_EXECUTABLE} -m pytest -q tests/${_t}.py)
@@ -755,6 +756,18 @@ if(BUILD_PYTHON_MODULES)
                          COMMAND ${Python3_EXECUTABLE} -c "print('SKIP: pytest not installed'); raise SystemExit(77)")
             endif()
         endforeach()
+        execute_process(COMMAND ${Python3_EXECUTABLE} -c "import zmq, msgpack"
+            RESULT_VARIABLE _kv_events_rc OUTPUT_QUIET ERROR_QUIET)
+        if(_pytest_rc EQUAL 0 AND _kv_events_rc EQUAL 0)
+            add_test(NAME py_test_kv_events
+                     COMMAND ${Python3_EXECUTABLE} -m pytest -q tests/test_kv_events.py)
+        elseif(RADIXSHMEM_REQUIRE_KV_EVENTS)
+            message(FATAL_ERROR "RADIXSHMEM_REQUIRE_KV_EVENTS: test_kv_events needs pytest, pyzmq and "
+                                "msgpack (pip install pytest radixshmem[kv-events])")
+        else()
+            add_test(NAME py_test_kv_events
+                     COMMAND ${Python3_EXECUTABLE} -c "print('SKIP: test_kv_events needs pytest, pyzmq and msgpack (pip install pytest radixshmem[kv-events])'); raise SystemExit(77)")
+        endif()
         add_test(NAME py_test_cluster COMMAND ${Python3_EXECUTABLE} tests/test_cluster.py)
         # No RADIXSHMEM_INDEX_DEV: the servers discover the index device from the control address.
         add_test(NAME py_test_cluster_auto_index COMMAND ${Python3_EXECUTABLE} tests/test_cluster.py --auto-index)

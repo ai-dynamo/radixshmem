@@ -14,9 +14,16 @@ import radixshmem
 from radixshmem import Geometry, RadixClient, RadixServer, ServerConfig
 from radixshmem.kv_events import records_to_events
 
-pytestmark = pytest.mark.skipif(not hasattr(radixshmem, "_data"), reason="radixshmem._data not built")
-zmq = pytest.importorskip("zmq")
-msgpack = pytest.importorskip("msgpack")
+try:
+    import msgpack
+    import zmq
+except ModuleNotFoundError:
+    msgpack = zmq = None
+
+pytestmark = [
+    pytest.mark.skipif(not hasattr(radixshmem, "_data"), reason="radixshmem._data not built"),
+    pytest.mark.skipif(zmq is None or msgpack is None, reason="needs pip install radixshmem[kv-events]"),
+]
 
 OK = radixshmem.InsertError.OK
 BLOCK = 4
