@@ -290,11 +290,11 @@ void flush();
 
 `recycle_slots` returns slots to the component's pool; a slot that is already free is ignored. Do not recycle slots the tree holds or that a transfer may still write.
 
-`reset()` empties the node's tree, returning every slot to its pool, and removes the node's routes from the RHT: with Redis the routes of this rank (retried for up to 30 s), with RDMA the shards this rank holds. Each node resets only itself; to clear a cluster, every node calls it. Calls on one node run one at a time, and a call that waited for another one's reset returns without a second reset. Slot ids, results and `FinalizeFn`s obtained before the call are invalid after it.
+`reset()` empties the node's tree, returning every slot to its pool, and removes the node's routes from the RHT: with Redis the routes of this rank (retried for up to 30 s), with RDMA the shards this rank holds. Each node resets only itself; to clear a cluster, every node calls it. Calls on one node run one at a time, and a call that waited for another one's reset returns without a second reset. Slot ids and results obtained before the call are invalid after it. A `FinalizeFn` obtained before it may still be called: it releases nothing on this node and the pins on other nodes as usual ([3.3](#33-query)).
 
 `keep`, when given, points to `NUM_COMPONENT_TYPES` lists, one per component: those slots stay allocated after the reset, for transfers that may still write them. They count in `held_slots` and, like write-back holds, as leaked in the health audit. `release_kept_slots(slots, num, component, generation)` with the `reset_generation()` the reset left returns them to the pool and their held count; after a later reset it does nothing, since that reset freed them. `reset_generation()` counts the resets of the tree. The Python server resets this way (see [5.2](#52-radixshmemradixclient)).
 
-`write_grants()` counts the slots this node granted to other nodes' writes: slots a `remote_allocate` gave a push, until its `remote_insert` or `remote_recycle` arrives, and the landing slots of a `dedup_move`, until the source answers. While either count is above zero, `reset()` returns false and changes nothing; with `force` it resets anyway, and a write still on its way may then land in slots that hold new data. Landing slots the source answered LATE for, or did not answer, stay granted until such a forced reset. While a reset runs, new grants are refused: a push gets `MEMPOOL_FULL`, a dedup move no landing slots.
+`write_grants()` counts the slots this node granted to other nodes' writes: slots a `remote_allocate` gave a push, until its `remote_insert` or `remote_recycle` arrives, and the landing slots of a `dedup_move`, until the source answers. While either count is above zero, `reset()` returns false and changes nothing; with `force` it resets anyway, and a write still on its way may then land in slots that hold new data. Landing slots the source answered LATE for, or did not answer, stay granted while held; a later `dedup_move` reclaims them after the 30 s hold and settles their grants, or a forced reset drops them earlier. While a reset runs, new grants are refused: a push gets `MEMPOOL_FULL`, a dedup move no landing slots.
 
 `flush()` waits until the RHT writes of earlier inserts are done, so that other nodes' queries see them. On a single node it does nothing.
 
@@ -304,8 +304,8 @@ Remote operations act on another node's tree through its gRPC endpoint. The firs
 
 - A bad rank (own, negative, out of range) gives `BAD_TARGET`, in `remote_status` for inserts; nothing throws.
 - A rank without a `/peers` entry gives `UNAVAILABLE` without sending. So does a peer marked down after an `UNAVAILABLE` or a timeout, until it registers again or a backoff (1 s, doubling to 30 s) lets one request probe it.
-- A request that reaches a restarted target is refused with `STALE_TARGET`.
-- `TIMEOUT` and `UNAVAILABLE` do not tell whether the target ran the operation: do not assume that slots it may have allocated are free. `RESOURCE_EXHAUSTED` and `STALE_TARGET` mean it did not run. An allocation or query that waited past its deadline on the target is not run; inserts, recycles, releases and dedup requests always run.
+- A request that reaches a restarted target is refused with `STALE_TARGET`, and so is the release of a pin the target took before its last `reset()`.
+- `TIMEOUT` and `UNAVAILABLE` do not tell whether the target ran the operation: do not assume that slots it may have allocated are free. `RESOURCE_EXHAUSTED` and `STALE_TARGET` mean it did not run. An allocation or query that waited past its deadline on the target is not run; inserts, recycles, dedup requests and the release of a pin taken since the target's last reset always run.
 - One operation carries at most `MAX_REMOTE_OP_BLOCKS` (134,217,471) blocks; more is `BAD_REQUEST`.
 
 #### `remote_allocate`
@@ -483,7 +483,7 @@ struct ComponentCheckpoint {
 ```cpp
 class FinalizeFn {
 public:
-    void operator()();               // runs once; later calls do nothing
+    bool operator()();               // runs once (later calls return true); false if a remote pin was not current
     explicit operator bool() const;  // armed
     bool empty() const;
 };
@@ -524,7 +524,7 @@ enum class RemoteStatus : uint16_t {
     INTERNAL           = 7,   // internal error, or the target's handler failed
     UNAVAILABLE        = 8,   // target unreachable, not serving, or marked down
     RESOURCE_EXHAUSTED = 9,   // the target had no thread for it; not run
-    STALE_TARGET       = 10,  // the target restarted; not run
+    STALE_TARGET       = 10,  // the target restarted, or reset since the pin to release; not run
 };
 
 enum class EvictPolicy : uint32_t { LRU = 0 };
