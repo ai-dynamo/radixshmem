@@ -243,8 +243,7 @@ struct ShmHeader {
     int32_t  register_chunk_size;
     uint32_t _rcs_pad;
 
-    // KV-event eviction ring (create-time). Offset 0 = no ring in this region;
-    // every consumer then sees eviction as invisible, as before.
+    // KV-event ring (create-time); offset 0 = none.
     uint64_t kvevent_ring_offset;
     uint32_t kvevent_ring_capacity;
     uint32_t _kvevent_pad;
@@ -358,8 +357,7 @@ struct ShmConfig {
     uint32_t swa_max_blocks   = 0;   // SWA slot-id space (SwaMempool capacity)
     uint32_t mamba_max_slots  = 0;   // Mamba checkpoint slot-id space
 
-    // KV-event eviction ring. 0 disables it entirely (no region cost). Rounded
-    // up to a power of two on create; see kvevent.h.
+    // KV-event ring entries; 0 = none, else rounded up to a power of two.
     uint32_t kvevent_ring_capacity = 0;
 
     // register_chunk_tokens in blocks (cs): node-boundary alignment and RHT

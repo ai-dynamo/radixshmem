@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 #include "kvevent.h"
 #include <atomic>
 #include <cassert>
@@ -8,7 +11,6 @@
 #include <vector>
 using namespace radixshmem;
 
-// Removed hashes of a drain, in order.
 static std::vector<uint64_t> removed(const KvEventRingReader::DrainResult& d) {
     std::vector<uint64_t> out;
     for (const auto& r : d.records)
@@ -40,7 +42,6 @@ int main() {
         auto out = r.drain();
         assert(!out.overflow);
         assert(removed(out) == in);
-        // drained: nothing left
         auto out2 = r.drain();
         assert(removed(out2).empty() && !out2.overflow);
         printf("ok: round-trip 100 hashes across %u-entry ring\n", 64u);
@@ -62,8 +63,7 @@ int main() {
         printf("ok: new reader reads history, seek_to_head skips it\n");
     }
 
-    // 2b) an entry lost in the middle of a drain drops what came before it too:
-    //     the consumer clears first, so `stored x` must not survive a lost `removed x`
+    // 2b) an entry lost mid-drain drops what the drain collected before it
     {
         auto buf = make_region(64);
         KvEventRingWriter w(buf.data());
@@ -81,8 +81,7 @@ int main() {
         printf("ok: mid-drain loss keeps only what follows it\n");
     }
 
-    // 2c) a writer that died between reserving and writing an entry stalls the
-    //     reader for about a second, then the entry counts as lost
+    // 2c) an entry reserved by a dead writer counts as lost after about a second
     {
         auto buf = make_region(64);
         KvEventRingWriter w(buf.data());
@@ -90,7 +89,7 @@ int main() {
         static_cast<KvEventRingHeader*>((void*)buf.data())->head.fetch_add(1);   // reserved, never written
         uint64_t y = 9;
         w.publish(KVEVENT_STORED, &y, 1);
-        auto a = r.drain();   // first sighting at this position starts the clock
+        auto a = r.drain();
         assert(!a.overflow && a.records.empty());
         std::this_thread::sleep_for(std::chrono::milliseconds(1100));
         auto b = r.drain();
@@ -107,7 +106,7 @@ int main() {
         for (int i = 0; i < 200; i++) w.publish(KVEVENT_REMOVED, one.data(), 1);  // 200 entries > 64
         auto out = r.drain();
         assert(out.overflow);
-        assert(removed(out).size() == 64);   // only the surviving lap
+        assert(removed(out).size() == 64);
         printf("ok: lapped consumer reports overflow, keeps %zu\n", removed(out).size());
     }
 
@@ -193,9 +192,7 @@ int main() {
         printf("ok: producer restart flagged as overflow\n");
     }
 
-    // 8) kinds survive the ring: adjacent same-kind entries merge into one
-    //    record, a kind change or a cleared record starts a new one, and only
-    //    removed hashes land in the eviction-only view
+    // 8) same-kind entries merge; a kind change or cleared starts a new record
     {
         auto buf = make_region(64);
         KvEventRingWriter w(buf.data());

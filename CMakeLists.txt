@@ -387,8 +387,7 @@ set(_core_unit_tests
     test_rht_engine
     # PeerBreaker: skip/probe/backoff of an unreachable peer.
     test_peer_breaker
-    # KV-event eviction ring: the ring primitive on a plain buffer, then the
-    # same ring wired into a live tree (what an eviction actually publishes).
+    # KV-event ring: on a plain buffer, then inside a live tree.
     test_kvevent_ring
     test_tree_kvevent
 )

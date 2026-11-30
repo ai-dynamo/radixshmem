@@ -568,10 +568,9 @@ static void test_landing_hold_and_reset() {
     t.recycle_slots_if(gen, s.data(), 8, ComponentType::FULL, true);
     assert(t.held_slots(ComponentType::FULL) == 0);
     std::vector<int32_t> again;
-    assert(t.allocate_slots(8, again, ComponentType::FULL, false) == 8);   // the 8 came back
+    assert(t.allocate_slots(8, again, ComponentType::FULL, false) == 8);
 
-    // A reset returns every slot; the new pool hands them to a new owner, and a
-    // hold or recycle of the old generation must leave that owner alone.
+    // After a reset, a hold or recycle of the old generation leaves the new owner alone.
     t.reset();
     std::vector<int32_t> owner;
     assert(t.allocate_slots(256, owner, ComponentType::FULL, false) == 256);
@@ -579,7 +578,7 @@ static void test_landing_hold_and_reset() {
     assert(t.held_slots(ComponentType::FULL) == 0);
     t.recycle_slots_if(gen, s.data(), 8, ComponentType::FULL, true);
     std::vector<int32_t> none;
-    assert(t.allocate_slots(1, none, ComponentType::FULL, false) == 0);   // still all owned
+    assert(t.allocate_slots(1, none, ComponentType::FULL, false) == 0);
     assert(t.held_slots(ComponentType::FULL) == 0);
     t.destroy();
     TEST_PASS();

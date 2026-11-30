@@ -164,8 +164,6 @@ public:
     PeerFaultCounters* peer_faults() const;
 
     // ==================== KV-event ring ====================
-    // Readers of the region's placement ring (empty when it has none); each
-    // client keeps its own cursor and never blocks writers.
     bool kvevent_enabled() const;
     struct KvEventRecord {
         uint32_t kind;                  // KvEventKind
@@ -173,7 +171,7 @@ public:
     };
     struct KvEventBatch {
         std::vector<KvEventRecord> records;
-        bool overflow = false;          // records were lost; the node's state is unknown
+        bool overflow = false;          // records were lost
     };
     KvEventBatch kvevent_drain(size_t max_hashes = 65536);
 
@@ -299,11 +297,10 @@ private:
     void drop_peer_session(int rank);
     RemoteStatus missing_peer_status(int rank) const;
 
-    // Landing slots of a dedup move that timed out or whose writer ran late:
-    // the source may still write them, so they are recycled only after a delay.
+    // Landing slots a timed-out move's source may still write; recycled after a delay.
     struct HeldLanding {
         std::chrono::steady_clock::time_point until;
-        uint64_t generation = 0;   // a reset in between reinitialised the pools
+        uint64_t generation = 0;   // pool generation when held
         std::vector<int32_t> slots[NUM_COMPONENT_TYPES];
     };
     std::mutex held_landing_mu_;

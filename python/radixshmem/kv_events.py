@@ -1,31 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Node placement stream: the blocks a node's tree stores and drops, published
-from its KV-event ring (one stream per node).
-
-Wire (ZMQ PUB, multipart): ``[topic, seq, payload]``
-
-* ``topic`` -- always ``b""``.
-* ``seq`` -- 8-byte big-endian batch number, +1 per batch from 0. A gap means
-  batches were lost (PUB drops under backpressure, or a slow joiner).
-* ``payload`` -- msgpack map::
-
-      {"v": 1, "cluster_id": str, "node": int, "node_name": str,
-       "incarnation": str, "hash_scheme": str, "block_size": int,
-       "events": [["stored" | "removed", [hash, ...]] | ["cleared", []], ...]}
-
-  ``node`` is the node's cluster rank (0 standalone), ``incarnation`` is the
-  uuid of the node's ``NodeInfo.index_id`` (new whenever the server brings an
-  index up), hashes are signed 64-bit (the same bits the clients inserted). A
-  batch with no events is a heartbeat.
-
-A consumer drops what it knows about a node on a seq gap, a new incarnation or
-``cleared`` (sent on a reset, and when the ring lost records), then relearns from
-later events. There is no snapshot: blocks stored before that and still held are
-not announced again until they are evicted and stored anew. Only FULL blocks are
-reported; a node may have dropped the SWA or Mamba state of a block it still holds.
-"""
+"""Node placement stream from the KV-event ring; wire format in docs/api.md, 5.6."""
 
 from __future__ import annotations
 
@@ -41,17 +17,13 @@ log = logging.getLogger("radixshmem.kv_events")
 KVEVENT_REMOVED, KVEVENT_STORED, KVEVENT_CLEARED = 0, 1, 2
 _KIND_NAMES = {KVEVENT_REMOVED: "removed", KVEVENT_STORED: "stored", KVEVENT_CLEARED: "cleared"}
 WIRE_VERSION = 1
-# Hashes per published batch; the remainder goes out on the next tick.
 MAX_HASHES_PER_BATCH = 65536
-# Batches queued per subscriber (one batch is at most ~600 KiB). A subscriber that
-# falls further behind loses batches and sees a seq gap, instead of the server
-# buffering for it without bound.
+# Batches queued per subscriber; one that falls further behind loses batches.
 SEND_HWM = 256
 
 
 def open_socket(endpoint: str):
-    """The bound PUB socket for ``endpoint``; called when the server starts, so a
-    missing pyzmq/msgpack or a taken port fails there."""
+    """The bound PUB socket; called at server start, so missing deps or a taken port fail there."""
     import msgpack  # noqa: F401
     import zmq
 
@@ -67,8 +39,7 @@ def open_socket(endpoint: str):
 
 
 def records_to_events(records, overflow: bool) -> List[List[Any]]:
-    """Ring records -> wire events. A lost record poisons everything before it,
-    so overflow leads with ``cleared``."""
+    """Ring records -> wire events; an overflow leads with ``cleared``."""
     events: List[List[Any]] = [["cleared", []]] if overflow else []
     for kind, hashes in records:
         name = _KIND_NAMES.get(int(kind))
@@ -80,10 +51,7 @@ def records_to_events(records, overflow: bool) -> List[List[Any]]:
 
 
 class KvEventPublisher:
-    """Drains ``client``'s KV-event ring every ``interval_s`` and publishes
-    each non-empty drain as one batch on ``sock`` (from :func:`open_socket`,
-    not closed here); idle ticks send a heartbeat every ``heartbeat_s`` so a
-    new subscriber learns the incarnation and seq."""
+    """Publishes each drain of ``client``'s KV-event ring as one batch, with idle heartbeats."""
 
     def __init__(self, client, sock, *, incarnation: str, cluster_id: str, node: int,
                  node_name: str, hash_scheme: str, block_size: int,

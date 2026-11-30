@@ -113,8 +113,7 @@ class ServerConfig:
     data_pool_ratio: float = 4.0     # DataPool bytes = full_slots x ratio x (12 | 16 with SWA)
     evict_policy: str = "lru"
     writeback_max_held_ratio: float = 0.05  # background eviction pauses at this in-flight share
-    # ZMQ PUB endpoint of this node's placement stream (radixshmem.kv_events), e.g.
-    # "tcp://*:5600". Setting it also sizes the region's KV-event ring.
+    # ZMQ PUB endpoint of the placement stream, e.g. "tcp://*:5600"; also sizes the KV-event ring.
     kv_events_endpoint: str = ""
     # service
     endpoint: str = ""               # gRPC; "" = unix:///dev/shm/<name>.sock

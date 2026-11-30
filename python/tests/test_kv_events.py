@@ -1,9 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Node placement stream: a real standalone server publishes what its tree
-holds; a ZMQ subscriber sees inserts, evictions and a reset, in order."""
-
 import struct
 import uuid
 
@@ -39,8 +36,6 @@ def signed(h):
 
 @pytest.fixture
 def node(tmp_path):
-    """A ready standalone server publishing on a free tcp port, a client on it,
-    and a subscriber connected before anything is inserted."""
     tag = uuid.uuid4().hex[:8]
     cfg = ServerConfig(name=f"/py_kvev_{tag}", endpoint=f"unix://{tmp_path}/{tag}.sock",
                        data_bytes=16 * 8192, slot_align=64, prefault=False,
@@ -69,7 +64,6 @@ def _next(sub):
 
 
 def _events(sub, want):
-    """Collect events until `want` of them arrived (heartbeats skipped)."""
     out, seqs = [], []
     while len(out) < want:
         seq, msg = _next(sub)
@@ -126,10 +120,8 @@ def test_hash_scheme_is_part_of_the_geometry(tmp_path):
                         endpoint=cfg.endpoint)
         a.wait_ready(30)
         assert a.geometry["hash_scheme"] == "xxh64-v1"
-        # Naming the default explicitly is the same geometry ...
         RadixClient(cfg.name, Geometry(block_size=BLOCK, full_slot_bytes=8192,
                                        hash_scheme="xxh64-v1"), endpoint=cfg.endpoint).close()
-        # ... another scheme is not.
         with pytest.raises(radixshmem.GeometryMismatch, match="hash_scheme"):
             RadixClient(cfg.name, Geometry(block_size=BLOCK, full_slot_bytes=8192,
                                            hash_scheme="sglang-sha256-i64-v1"),

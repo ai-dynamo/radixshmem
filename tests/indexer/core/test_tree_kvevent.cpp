@@ -1,7 +1,5 @@
-// End-to-end for the KV-event ring inside a real RadixShmemTree: inserts must
-// put exactly the added blocks on the ring as stored, LRU eviction exactly the
-// evicted node's blocks as removed, reset a cleared record -- in the order a
-// consumer can act on. test_kvevent_ring.cpp covers the ring; this the wiring.
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
 
 #include "kvevent.h"
 #include "radix_tree.h"
@@ -17,7 +15,6 @@
 
 using namespace radixshmem;
 
-// Removed hashes of a drain, in order.
 static std::vector<uint64_t> removed(const KvEventRingReader::DrainResult& d) {
     std::vector<uint64_t> out;
     for (const auto& r : d.records)
@@ -51,7 +48,7 @@ static void insert_path(RadixShmemTree& t, const std::vector<uint64_t>& h) {
 }
 
 int main() {
-    // ---- 1. A ring-less region publishes nothing, and the reader knows it.
+    // 1. A region without a ring publishes nothing.
     {
         const std::string name = "/kvevent_tree_noring";
         shm_unlink(name.c_str());
@@ -63,7 +60,7 @@ int main() {
         printf("ok: kvevent_ring_capacity=0 leaves no ring\n");
     }
 
-    // ---- 2. Eviction publishes the evicted node's hashes onto the ring.
+    // 2. Eviction publishes the evicted node's hashes.
     {
         const std::string name = "/kvevent_tree_evict";
         shm_unlink(name.c_str());
@@ -78,11 +75,10 @@ int main() {
         auto b = seq(20000, 8);
         insert_path(t, a);
         insert_path(t, b);
-        // Nothing evicted yet: the pool held both paths exactly.
         auto quiet = reader.drain();
         assert(removed(quiet).empty() && !quiet.overflow);
 
-        // Allocating past capacity evicts the LRU path (a, inserted first).
+        // Past capacity: evicts the LRU path, a.
         std::vector<int32_t> slots;
         int got = t.allocate_slots(8, slots);
         assert(got == 8);
@@ -94,15 +90,13 @@ int main() {
         std::set<uint64_t> seen(removed_res.begin(), removed_res.end());
         std::set<uint64_t> want(a.begin(), a.end());
         assert(seen == want);
-        // A drained cursor does not re-report.
         assert(removed(reader.drain()).empty());
         t.recycle_slots(slots.data(), (int)slots.size());
         t.destroy();
         printf("ok: LRU eviction publishes exactly the evicted path's 8 hashes\n");
     }
 
-    // ---- 3. reset() drops the tree and says so: a consumer must forget the
-    //         node, which only an explicit cleared record can tell it.
+    // 3. reset() publishes a cleared record.
     {
         const std::string name = "/kvevent_tree_reset";
         shm_unlink(name.c_str());
@@ -116,12 +110,12 @@ int main() {
         assert(res.records.size() == 2);
         assert(res.records[0].kind == KVEVENT_STORED && res.records[0].hashes.size() == 8);
         assert(res.records[1].kind == KVEVENT_CLEARED && res.records[1].hashes.empty());
-        assert(removed(res).empty());   // a reset is not a per-block eviction
+        assert(removed(res).empty());
         t.destroy();
         printf("ok: reset() publishes one cleared record\n");
     }
 
-    // ---- 4. A second reader attaching late must not replay history.
+    // 4. A late reader does not replay history.
     {
         const std::string name = "/kvevent_tree_late";
         shm_unlink(name.c_str());
@@ -143,9 +137,7 @@ int main() {
         printf("ok: a late attacher sees no pre-attach evictions\n");
     }
 
-    // ---- 5. Insert announces exactly the blocks it added: an extension of a
-    //         stored path names only the new suffix, a duplicate names nothing,
-    //         and the eviction it causes comes first.
+    // 5. Insert publishes only the blocks it added, after the evictions it causes.
     {
         const std::string name = "/kvevent_tree_store";
         shm_unlink(name.c_str());
@@ -163,20 +155,19 @@ int main() {
             assert(r.error == InsertError::OK);
         }
         {
-            std::vector<int32_t> slots;     // same path again: nothing new
+            std::vector<int32_t> slots;
             assert(t.allocate_slots(4, slots) == 4);
             auto r = t.insert(a.data(), 4, slots.data(), 4);
             assert(r.error == InsertError::OK);
         }
         auto res = reader.drain();
         assert(!res.overflow);
-        assert(res.records.size() == 1);    // adjacent stored entries merge
+        assert(res.records.size() == 1);
         assert(res.records[0].kind == KVEVENT_STORED);
         assert(res.records[0].hashes == ab);
 
-        // A fresh 8-block path over a full pool evicts ab first.
         auto c = seq(70000, 8);
-        insert_path(t, seq(80000, 8));      // pool now full (ab + this)
+        insert_path(t, seq(80000, 8));
         reader.drain();
         insert_path(t, c);
         res = reader.drain();

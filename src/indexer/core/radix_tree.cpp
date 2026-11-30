@@ -1085,8 +1085,7 @@ int RadixShmemTree::detach_node(uint32_t node_id, std::vector<int32_t>& out, boo
     // Record (first_hash, node_id) for distributed RHT cleanup (flushed after unlock).
     if (evict_cb_)
         evicted_pending().push_back({head_hash, node_id, (uint32_t)n});
-    // One REMOVED record per node, so a reader never sees half of a node; under
-    // the write lock, so the ring orders it with every other change of the tree.
+    // One REMOVED record per node, under the write lock so the ring keeps the tree's order.
     kvevent_writer_.publish(KVEVENT_REMOVED, data_.get_hashes(node->data_offset), (uint32_t)n);
 
     int32_t* slots = data_.get_slots(node->data_offset, n);
@@ -1840,8 +1839,7 @@ InsertResult RadixShmemTree::insert_impl(const uint64_t* hashes, int n,
     if (result.error == InsertError::OK)
         header()->insert_success.fetch_add(1, std::memory_order_relaxed);
 
-    // After this insert's own evictions and before unlocking, so the ring orders
-    // events as the tree changed.
+    // After this insert's evictions and before unlocking, so the ring keeps the tree's order.
     if (inserted > 0)
         kvevent_writer_.publish(KVEVENT_STORED, hashes + insert_start, (uint32_t)inserted);
     write_unlock();

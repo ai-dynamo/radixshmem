@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 #include "kvevent.h"
 
 #include <algorithm>
@@ -71,8 +74,7 @@ KvEventRingReader::KvEventRingReader(void* base) {
     if (hdr->capacity == 0) return;
     hdr_ = hdr;
     entries_ = reinterpret_cast<KvEventEntry*>(hdr + 1);
-    // From the oldest entry still in the ring: the first drain also returns what
-    // was written before this reader existed (or reports the loss).
+    // Start at the oldest entry still in the ring.
     cursor_ = 0;
 }
 
@@ -112,8 +114,7 @@ KvEventRingReader::DrainResult KvEventRingReader::drain(size_t max_hashes) {
             continue;
         }
         if (seq != want) {
-            // Reserved but not written yet: pick it up next time, unless its writer
-            // died between reserving and writing it.
+            // Reserved but not written yet: retry next time, unless its writer died.
             const auto now = std::chrono::steady_clock::now();
             if (stuck_cursor_ != cursor_) {
                 stuck_cursor_ = cursor_;
@@ -152,8 +153,7 @@ KvEventRingReader::DrainResult KvEventRingReader::drain(size_t max_hashes) {
 }
 
 void KvEventRingReader::lost(DrainResult& out, size_t& total) {
-    // The lost entry follows what this drain collected so far; the consumer
-    // clears its view first, so drop those too and resume after the loss.
+    // The consumer clears its view on a loss, so drop what this drain collected.
     out.overflow = true;
     out.records.clear();
     total = 0;

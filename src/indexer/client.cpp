@@ -966,7 +966,7 @@ void RadixClient::recycle_held_landing() {
     const auto now = std::chrono::steady_clock::now();
     while (!held_landing_.empty() && held_landing_.front().until <= now) {
         HeldLanding& h = held_landing_.front();
-        // A reset since dropped them with the pool (and held_slots with it).
+        // A reset dropped them with the pool.
         for (int k = 0; k < NUM_COMPONENT_TYPES; k++)
             if (!h.slots[k].empty())
                 tree.recycle_slots_if(h.generation, h.slots[k].data(), (int)h.slots[k].size(),
@@ -987,8 +987,6 @@ int RadixClient::dedup_move(int rank, const uint64_t* hashes, int n, int tail_ca
         (void)tree.dec_ref(hashes, n, std::move(held.pin));
         return 0;
     }
-    // The landing slots belong to this generation of the pool; after a reset
-    // they are back in the new pool and may have a new owner.
     const uint64_t gen = tree.reset_generation();
     DedupRequest req;
     req.rank = peer_reg_->my_rank();
@@ -1040,7 +1038,7 @@ int RadixClient::dedup_move(int rank, const uint64_t* hashes, int n, int tail_ca
         for (int k = 0; k < NUM_COMPONENT_TYPES; k++)
             if (!hold.slots[k].empty() &&
                 !tree.hold_slots_if(gen, (uint32_t)hold.slots[k].size(), (ComponentType)k))
-                hold.slots[k].clear();   // a reset just dropped them with the pool
+                hold.slots[k].clear();
         held_landing_.push_back(std::move(hold));
     }
     (void)tree.dec_ref(hashes, n, std::move(held.pin));
