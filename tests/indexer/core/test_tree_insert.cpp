@@ -1037,7 +1037,7 @@ static void test_start_reject_evicted_prefix() {
     // Real matched is now 0 < start=4 (A evicted). Insert must reject wholesale.
     auto ins = client.insert(hb.data(), 8, slots.data(), (int)slots.size(),
                              /*start=*/matched, /*auto_recycle=*/true);
-    assert(ins.error == InsertError::OK);                 // reject is not an error
+    assert(ins.error == InsertError::FULL_PATH_MISSING);  // the caller learns the prefix broke
     assert((int)ins.unused_slots.size() == (int)slots.size());  // all returned
     // auto_recycle returned our 4 slots to a now-empty pool.
     assert(client.mempool_free() == (uint32_t)slots.size());

@@ -123,6 +123,8 @@ public:
 
     WritebackQueue* writeback() { return writeback_.get(); }
     DedupWriteQueue* dedup_writes() { return dedup_writes_.get(); }
+    // What the remote-op service did as a dedup source; zeros without one.
+    DedupStats dedup_stats() const;
 
 private:
     RadixServerConfig cfg_;

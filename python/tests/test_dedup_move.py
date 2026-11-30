@@ -98,13 +98,17 @@ def client_main(role: str, endpoint: str) -> int:
         r.finalize()
         src, deadline = out["source"], time.monotonic() + 20
         while time.monotonic() < deadline and (
-                int(c.remote_query(src, h[:16], False, False).total_hit_length) != 4 or local(h)[0] != 24):
+                int(c.remote_query(src, h[:16], False, False).total_hit_length) != 4 or local(h)[0] != 24
+                or c.dedup_sent + c.dedup_failed == 0):
             time.sleep(0.05)
+        out["dedup_client"] = [c.dedup_sent, c.dedup_freed, c.dedup_failed, c.dedup_dropped]
         for name, hs in (("source_main", h), ("source_side", p["side"]), ("source_long", p["long"])):
             out[name] = int(c.remote_query(src, hs, False, False).total_hit_length)
         out.update(main=local(h), side=local(p["side"]), main8=local(h[:8]))
     elif role == "health":
         out["health"] = int(c.check_health())
+        s = radixshmem.rpc.Stub(endpoint).call("Stats", timeout=5)
+        out.update(grants=s["write_grants"], dedup=s["dedup"])
         out["report"] = c.health_report().describe().strip()
     print("RESULT " + json.dumps(out), flush=True)
     c.close()
@@ -183,10 +187,14 @@ def orchestrate(a) -> int:
         p2p.check(r["main"] == [24, True, True, True], "node1 serves the moved tail with its window and checkpoint")
         p2p.check(r["side"] == [12, True, True, True], "node1 serves the moved short branch")
         p2p.check(r["main8"] == [8, True, True, True], "node1 serves the moved cells of the dropped path")
+        p2p.check(r["dedup_client"] == [1, 24, 0, 0], f"node1 sent one dedup request that freed 24 blocks ({r['dedup_client']})")
 
         print("\n[4] both trees are leak-free")
         for i, h in enumerate(run_clients([("health", endpoints[0]), ("health", endpoints[1])])):
             p2p.check(h["health"] == 0, f"node{i} check_health == 0 ({h['report']})")
+            p2p.check(h["grants"] == {"push": 0, "move": 0}, f"node{i} has no slot granted to another node's write")
+            served = [1, 0, 24, 12, 0, 0] if i == 0 else [0] * 6
+            p2p.check(list(h["dedup"].values()) == served, f"node{i} dedup counts {h['dedup']}")
         print("\nPASS")
         return 0
     except Exception as exc:  # noqa: BLE001

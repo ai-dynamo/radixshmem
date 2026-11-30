@@ -323,6 +323,56 @@ int run_split_remote_process(const radixshmem::RadixClientConfig& cc0,
     }
 }
 
+// Reset pin: rank 1 pins a prefix on rank 0; rank 0 resets, takes the same hashes again and
+// pins them itself. Releasing rank 1's pin must leave the new tree's refs as they are and say so.
+int run_reset_pin_process(const radixshmem::RadixClientConfig& cc0,
+                          const radixshmem::RadixClientConfig& cc1) {
+    try {
+        std::vector<int64_t> t(16);
+        std::iota(t.begin(), t.end(), int64_t{7300});
+        auto h = radixshmem::RadixClient::compute_hashes(t.data(), 16, kBlockSize);
+        radixshmem::RadixClient w(cc0), r(cc1);
+        if (!w.is_distributed() || !r.is_distributed()) return 81;
+        insert_auto(w, h.data(), 16);
+        w.flush();
+        auto old_q = r.query(h.data(), 16, radixshmem::COMPONENT_MASK_FULL, /*local_only=*/false,
+                             /*lock=*/true);
+        if (old_q.common_hit != 16 || remote_src(old_q) != 0) return 82;
+        w.reset();
+        insert_auto(w, h.data(), 16);
+        auto new_q = w.query(h.data(), 16, radixshmem::COMPONENT_MASK_FULL, /*local_only=*/true,
+                             /*lock=*/true);
+        if (new_q.common_hit != 16) return 83;
+        radixshmem::HealthReport before, after;
+        w.check_health(&before);
+        const bool stale_current = old_q.finalize();
+        w.check_health(&after);
+        if (before.ref_total == 0 || after.ref_total != before.ref_total) {
+            fprintf(stderr, "[reset_pin] stale release changed refs %lld -> %lld\n",
+                    (long long)before.ref_total, (long long)after.ref_total);
+            return 84;
+        }
+        w.flush();
+        auto cur_q = r.query(h.data(), 16, radixshmem::COMPONENT_MASK_FULL, /*local_only=*/false,
+                             /*lock=*/true);
+        const bool cur_hit = cur_q.common_hit == 16 && remote_src(cur_q) == 0;
+        const bool current = cur_q.finalize();
+        if (stale_current || !cur_hit || !current) {
+            fprintf(stderr, "[reset_pin] current: stale pin %d, new pin %d (hit %d)\n",
+                    (int)stale_current, (int)current, (int)cur_hit);
+            return 87;
+        }
+        new_q.finalize();
+        w.check_health(&after);
+        if (after.ref_total != 0) return 85;
+        fprintf(stderr, "[reset_pin] OK a pin from before the reset releases nothing\n");
+        return 0;
+    } catch (const std::exception& e) {
+        fprintf(stderr, "[reset_pin] exception: %s\n", e.what());
+        return 86;
+    }
+}
+
 // RHT-aligned probe: writer inserts a long cs-aligned prefix on rank 0; reader
 // on rank 1 queries it back in full via RDMA remote walk.
 int run_rht_aligned_probe_process(const radixshmem::RadixClientConfig& cc0,
@@ -528,6 +578,7 @@ int client_main(const std::string& cs, const std::string& node,
     if (cs == "mchunk")       return run_multichunk_finalize_process(cc0);
     if (cs == "rht_probe")    return run_rht_aligned_probe_process(cc0, cc1);
     if (cs == "split_remote") return run_split_remote_process(cc0, cc1);
+    if (cs == "reset_pin")    return run_reset_pin_process(cc0, cc1);
     fprintf(stderr, "[client] unknown case '%s'\n", cs.c_str());
     return 90;
 }
@@ -602,6 +653,7 @@ int main(int argc, char** argv) {
         {"mchunk",          0},
         {"rht_probe",       0},
         {"split_remote",    0},
+        {"reset_pin",       0},
     };
 
     int failures = 0;

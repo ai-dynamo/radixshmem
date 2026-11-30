@@ -74,9 +74,23 @@ int Mempool::recycle(const int32_t* ids, int num) {
     return freed;
 }
 
-void Mempool::reset() {
-    if (!header_) return;
-    init(header_, free_stack_, used_bitmap_, header_->total_blocks);
+int Mempool::reset(const int32_t* keep, int num) {
+    if (!header_) return 0;
+    const uint32_t total = header_->total_blocks;
+    init(header_, free_stack_, used_bitmap_, total);
+    int kept = 0;
+    for (int i = 0; keep && i < num; i++) {
+        const int32_t id = keep[i];
+        if (id < 0 || (uint32_t)id >= total || is_used(id)) continue;
+        mark_used(id);
+        kept++;
+    }
+    if (kept == 0) return 0;
+    uint32_t top = 0;
+    for (uint32_t id = 0; id < total; id++)
+        if (!is_used(id)) free_stack_[top++] = id;
+    header_->stack_top = top;
+    return kept;
 }
 
 uint32_t Mempool::num_free() const {

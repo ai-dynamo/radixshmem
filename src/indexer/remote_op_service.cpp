@@ -55,6 +55,17 @@ RemoteOpService::RemoteOpService(LocalTreeConnector& tree, RadixClient& client,
     dedup_off_ = e != nullptr && std::string(e) == "1";
 }
 
+DedupStats RemoteOpService::dedup_stats() const {
+    DedupStats s;
+    s.requests = dedup_counts_.requests.load(std::memory_order_relaxed);
+    s.kept = dedup_counts_.kept.load(std::memory_order_relaxed);
+    s.freed_blocks = dedup_counts_.freed_blocks.load(std::memory_order_relaxed);
+    s.moved_blocks = dedup_counts_.moved_blocks.load(std::memory_order_relaxed);
+    s.write_failed = dedup_counts_.write_failed.load(std::memory_order_relaxed);
+    s.write_late = dedup_counts_.write_late.load(std::memory_order_relaxed);
+    return s;
+}
+
 AllocateReply RemoteOpService::allocate(int n, Deadline deadline,
                                         ComponentType component) {
     // Allocate without hashes or dedup; insert consumes only the unmatched tail.
@@ -66,13 +77,33 @@ AllocateReply RemoteOpService::allocate(int n, Deadline deadline,
     if (n == 0) return out;
     std::lock_guard<std::mutex> g(insert_mu_);
     if (expired(deadline)) { out.status = RemoteStatus::TIMEOUT; return out; }
-    int got = tree_.allocate_slots(n, out.slots, component);
+    const uint64_t gen = tree_.tree().reset_generation();
+    int got = tree_.tree().allocate_slots(n, out.slots, component, true, 0, gen);
     if (got < n) {
         tree_.recycle_slots(out.slots.data(), got, component);
+        tree_.tree().release_grants(0, (uint32_t)std::max(got, 0), gen);
         out.slots.clear();
         out.error = InsertError::MEMPOOL_FULL;
+        return out;
     }
+    note_grants(component, out.slots, gen);
     return out;
+}
+
+void RemoteOpService::note_grants(ComponentType component, const std::vector<int32_t>& slots,
+                                  uint64_t gen) {
+    std::lock_guard<std::mutex> g(grants_mu_);
+    if (gen != push_grants_gen_) {
+        for (auto& s : push_grants_) s.clear();
+        push_grants_gen_ = gen;
+    }
+    push_grants_[(int)component].insert(slots.begin(), slots.end());
+}
+
+void RemoteOpService::settle_grants(ComponentType component, const int32_t* slots, int n) {
+    uint32_t ended = 0;
+    for (int i = 0; i < n; i++) ended += (uint32_t)push_grants_[(int)component].erase(slots[i]);
+    tree_.tree().release_grants(0, ended, push_grants_gen_);
 }
 
 AllocateComponentsReply RemoteOpService::allocate_components(
@@ -95,17 +126,26 @@ AllocateComponentsReply RemoteOpService::allocate_components(
     if (components.empty()) return out;
     std::lock_guard<std::mutex> g(insert_mu_);
     if (expired(deadline)) { out.status = RemoteStatus::TIMEOUT; return out; }
+    const uint64_t gen = tree_.tree().reset_generation();
     out.slots.resize(components.size());
     for (size_t i = 0; i < components.size(); i++) {
         const ComponentCount& c = components[i];
-        if (c.n == 0 || tree_.allocate_slots(c.n, out.slots[i], c.component) == c.n) continue;
-        for (size_t j = 0; j <= i; j++)
+        if (c.n == 0 ||
+            tree_.tree().allocate_slots(c.n, out.slots[i], c.component, true, 0, gen) == c.n)
+            continue;
+        uint32_t got = 0;
+        for (size_t j = 0; j <= i; j++) {
             tree_.recycle_slots(out.slots[j].data(), (int)out.slots[j].size(),
                                 components[j].component);
+            got += (uint32_t)out.slots[j].size();
+        }
+        tree_.tree().release_grants(0, got, gen);
         out.slots.clear();
         out.error = InsertError::MEMPOOL_FULL;
         return out;
     }
+    for (size_t i = 0; i < components.size(); i++)
+        note_grants(components[i].component, out.slots[i], gen);
     return out;
 }
 
@@ -145,7 +185,10 @@ InsertResult RemoteOpService::insert(const uint64_t* hashes, int n, int start,
     if (length == 0) return out;
     std::lock_guard<std::mutex> g(insert_mu_);
     // auto_recycle: the target recycles the surplus; else the initiator does.
-    return client_.insert(hashes, n, slots, length, start, auto_recycle, component);
+    out = client_.insert(hashes, n, slots, length, start, auto_recycle, component);
+    std::lock_guard<std::mutex> gg(grants_mu_);
+    settle_grants(component, slots, length);
+    return out;
 }
 
 InsertPathResult RemoteOpService::insert_path(const uint64_t* hashes, int n, int start,
@@ -172,6 +215,10 @@ InsertPathResult RemoteOpService::insert_path(const uint64_t* hashes, int n, int
         out.runs[i] = client_.insert(hashes, runs[i].end, runs[i].slots.data(),
                                      (int)runs[i].slots.size(), 0, auto_recycle,
                                      runs[i].component);
+    std::lock_guard<std::mutex> gg(grants_mu_);
+    settle_grants(ComponentType::FULL, full_slots, length);
+    for (const ComponentRun& r : runs)
+        settle_grants(r.component, r.slots.data(), (int)r.slots.size());
     return out;
 }
 
@@ -179,7 +226,11 @@ RemoteStatus RemoteOpService::recycle(const int32_t* slots, int num_slots,
                                       ComponentType component) {
     if (!valid_count(num_slots) || (num_slots > 0 && !slots) || !valid_component(component))
         return RemoteStatus::BAD_REQUEST;
-    if (num_slots > 0) tree_.recycle_slots(slots, num_slots, component);
+    if (num_slots == 0) return RemoteStatus::OK;
+    // Settled before a concurrent allocate can note a slot this returns to the pool.
+    std::lock_guard<std::mutex> g(grants_mu_);
+    tree_.recycle_slots(slots, num_slots, component);
+    settle_grants(component, slots, num_slots);
     return RemoteStatus::OK;
 }
 
@@ -188,6 +239,8 @@ RemoteStatus RemoteOpService::unlock(const uint64_t* hashes, int n, PinRecord&& 
         pin.full.start > pin.full.end || pin.swa.start > pin.swa.end)
         return RemoteStatus::BAD_REQUEST;
     if (pin.empty()) return RemoteStatus::OK;
+    if (pin.generation != 0 && pin.generation != tree_.tree().reset_generation() + 1)
+        return RemoteStatus::STALE_TARGET;   // released nothing; its slots may hold new data
     return tree_.tree().dec_ref(hashes, n, std::move(pin)) ? RemoteStatus::OK
                                                            : RemoteStatus::BAD_REQUEST;
 }
@@ -203,9 +256,16 @@ DedupReply RemoteOpService::dedup_prefix(const uint64_t* hashes, int n,
     }
     for (int k = 0; k < NUM_COMPONENT_TYPES; k++) out.unused[k] = req.landing[k];
     if (dedup_off_ || n == 0) return out;
+    dedup_counts_.requests.fetch_add(1, std::memory_order_relaxed);
+    auto count = [&](int freed) {
+        if (freed > 0)
+            dedup_counts_.freed_blocks.fetch_add((uint64_t)freed, std::memory_order_relaxed);
+        else dedup_counts_.kept.fetch_add(1, std::memory_order_relaxed);
+    };
     if (landing == 0 || writer_ == nullptr || !writer_->active() || req.rank < 0) {
         std::lock_guard<std::mutex> g(insert_mu_);
         out.freed = tree_.tree().dedup_prefix(hashes, n);
+        count(out.freed);
         return out;
     }
     uint32_t budget[NUM_COMPONENT_TYPES];
@@ -213,8 +273,10 @@ DedupReply RemoteOpService::dedup_prefix(const uint64_t* hashes, int n,
     DedupPlan plan;
     {
         std::lock_guard<std::mutex> g(insert_mu_);
-        if (!tree_.tree().plan_dedup(hashes, n, req.tail_cap, req.branch_cap, budget, plan))
+        if (!tree_.tree().plan_dedup(hashes, n, req.tail_cap, req.branch_cap, budget, plan)) {
+            count(0);
             return out;
+        }
     }
     std::vector<int32_t> local[NUM_COMPONENT_TYPES], remote[NUM_COMPONENT_TYPES];
     auto land = [&](int k, int32_t& slot) {
@@ -237,6 +299,9 @@ DedupReply RemoteOpService::dedup_prefix(const uint64_t* hashes, int n,
                                            deadline - std::chrono::system_clock::now()).count() -
                                            DEDUP_WRITE_MARGIN_MS);
         r = ms > 0 ? writer_->write(req.rank, local, remote, (int)ms) : DedupWriter::FAILED;
+        if (r != DedupWriter::OK)
+            (r == DedupWriter::LATE ? dedup_counts_.write_late : dedup_counts_.write_failed)
+                .fetch_add(1, std::memory_order_relaxed);
     }
     std::lock_guard<std::mutex> g(insert_mu_);
     // A caller that gives up adopts nothing: past its deadline the copy stays here.
@@ -245,15 +310,22 @@ DedupReply RemoteOpService::dedup_prefix(const uint64_t* hashes, int n,
                                  std::chrono::milliseconds(DEDUP_REPLY_MARGIN_MS) < deadline;
     const int freed = tree_.tree().finish_dedup(plan, r == DedupWriter::OK && in_time);
     out.freed = std::max(freed, 0);
-    if (r == DedupWriter::OK && freed >= 0)
+    count(out.freed);
+    if (r == DedupWriter::OK && freed >= 0) {
+        for (const MovedPath& p : plan.moved)
+            dedup_counts_.moved_blocks.fetch_add(p.full.size(), std::memory_order_relaxed);
         out.moved = std::move(plan.moved);
-    else if (r != DedupWriter::LATE)
+    } else if (r != DedupWriter::LATE)
         for (int k = 0; k < NUM_COMPONENT_TYPES; k++)
             out.unused[k].insert(out.unused[k].end(), remote[k].begin(), remote[k].end());
     return out;
 }
 
 // ==================== RadixServer remote-op endpoint ====================
+
+DedupStats RadixServer::dedup_stats() const {
+    return rc_service_ ? rc_service_->dedup_stats() : DedupStats{};
+}
 
 void RadixServer::rc_spawn() {
     if (!rc_server_) return;

@@ -82,6 +82,7 @@ message Pin {
   uint32 swa_end = 4;
   uint32 mamba_end = 5;   // 0 = none
   repeated fixed64 tail = 6;
+  uint64 generation = 7;  // 1 + the target's reset_generation when pinned; 0 = unknown
 }
 message Checkpoint {
   int32 slot = 1;

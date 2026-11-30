@@ -19,6 +19,7 @@ inline void pin_to_pb(const PinRecord& in, ::radixshmem::remoteops::v1::Pin* out
     out->set_swa_end(in.swa.end);
     out->set_mamba_end(in.mamba_end > 0 ? (uint32_t)in.mamba_end : 0);
     out->mutable_tail()->Add(in.tail.begin(), in.tail.end());
+    out->set_generation(in.generation);
 }
 
 inline PinRecord pin_from_pb(const ::radixshmem::remoteops::v1::Pin& in) {
@@ -27,6 +28,7 @@ inline PinRecord pin_from_pb(const ::radixshmem::remoteops::v1::Pin& in) {
     out.swa = {in.swa_start(), in.swa_end()};
     if (in.mamba_end() > 0) out.mamba_end = (int32_t)in.mamba_end();
     out.tail.assign(in.tail().begin(), in.tail().end());
+    out.generation = in.generation();
     return out;
 }
 

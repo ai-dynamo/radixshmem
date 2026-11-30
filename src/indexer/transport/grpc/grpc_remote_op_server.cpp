@@ -46,6 +46,9 @@ grpc::Status to_grpc_status(RemoteStatus st) {
     if (st == RemoteStatus::TIMEOUT)
         return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED,
                             "remote-op: deadline passed before the op ran");
+    if (st == RemoteStatus::STALE_TARGET)
+        return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION,
+                            "remote-op: the pin was taken before a reset");
     return grpc::Status(grpc::StatusCode::INTERNAL,
                         "remote-op: status " + std::to_string((int)st));
 }

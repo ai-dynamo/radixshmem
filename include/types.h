@@ -263,6 +263,9 @@ struct ShmHeader {
     std::atomic<uint32_t> held_slots[NUM_COMPONENT_TYPES];
     uint32_t _held_pad;
     std::atomic<uint64_t> reset_generation;
+    // Slots other nodes may still write into: [0] granted to pushes, [1] landing of dedup moves.
+    std::atomic<uint32_t> write_grants[2];
+    std::atomic<uint32_t> resetting;   // set by begin_reset() until reset(): no new grants
 
     alignas(64) std::atomic<int64_t> rdma_write_flag{0};
     char _rwf_pad[56];
@@ -327,7 +330,7 @@ enum class InsertError : uint32_t {
     MEMPOOL_FULL   = 4,   // out of slots; insert may be partial (unlanded slots in unused_slots)
     REMOTE_FAILED  = 5,   // remote_insert only: transport error / bad target / request rejected
     BAD_REQUEST       = 6,   // component publish: component disabled / bad window shape
-    FULL_PATH_MISSING = 7,   // component publish: [0, n) Full path incomplete
+    FULL_PATH_MISSING = 7,   // Full path incomplete: [0, start) for a FULL insert, [0, n) for a component publish
 };
 
 enum class EvictPolicy : uint32_t {
@@ -435,6 +438,16 @@ struct DedupReply {
     std::vector<MovedPath> moved;                       // slots are landing slots
     // Landing slots nothing was written to; the others not in `moved` may still be.
     std::vector<int32_t> unused[NUM_COMPONENT_TYPES];
+};
+
+// The DedupPrefix requests a node served as the source.
+struct DedupStats {
+    uint64_t requests = 0;
+    uint64_t kept = 0;           // dropped nothing
+    uint64_t freed_blocks = 0;   // FULL blocks dropped
+    uint64_t moved_blocks = 0;   // FULL blocks written to the requester
+    uint64_t write_failed = 0;
+    uint64_t write_late = 0;
 };
 
 struct InsertResult {
