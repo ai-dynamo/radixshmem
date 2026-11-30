@@ -55,6 +55,17 @@ RemoteOpService::RemoteOpService(LocalTreeConnector& tree, RadixClient& client,
     dedup_off_ = e != nullptr && std::string(e) == "1";
 }
 
+DedupStats RemoteOpService::dedup_stats() const {
+    DedupStats s;
+    s.requests = dedup_counts_.requests.load(std::memory_order_relaxed);
+    s.kept = dedup_counts_.kept.load(std::memory_order_relaxed);
+    s.freed_blocks = dedup_counts_.freed_blocks.load(std::memory_order_relaxed);
+    s.moved_blocks = dedup_counts_.moved_blocks.load(std::memory_order_relaxed);
+    s.write_failed = dedup_counts_.write_failed.load(std::memory_order_relaxed);
+    s.write_late = dedup_counts_.write_late.load(std::memory_order_relaxed);
+    return s;
+}
+
 AllocateReply RemoteOpService::allocate(int n, Deadline deadline,
                                         ComponentType component) {
     // Allocate without hashes or dedup; insert consumes only the unmatched tail.
@@ -243,9 +254,16 @@ DedupReply RemoteOpService::dedup_prefix(const uint64_t* hashes, int n,
     }
     for (int k = 0; k < NUM_COMPONENT_TYPES; k++) out.unused[k] = req.landing[k];
     if (dedup_off_ || n == 0) return out;
+    dedup_counts_.requests.fetch_add(1, std::memory_order_relaxed);
+    auto count = [&](int freed) {
+        if (freed > 0)
+            dedup_counts_.freed_blocks.fetch_add((uint64_t)freed, std::memory_order_relaxed);
+        else dedup_counts_.kept.fetch_add(1, std::memory_order_relaxed);
+    };
     if (landing == 0 || writer_ == nullptr || !writer_->active() || req.rank < 0) {
         std::lock_guard<std::mutex> g(insert_mu_);
         out.freed = tree_.tree().dedup_prefix(hashes, n);
+        count(out.freed);
         return out;
     }
     uint32_t budget[NUM_COMPONENT_TYPES];
@@ -253,8 +271,10 @@ DedupReply RemoteOpService::dedup_prefix(const uint64_t* hashes, int n,
     DedupPlan plan;
     {
         std::lock_guard<std::mutex> g(insert_mu_);
-        if (!tree_.tree().plan_dedup(hashes, n, req.tail_cap, req.branch_cap, budget, plan))
+        if (!tree_.tree().plan_dedup(hashes, n, req.tail_cap, req.branch_cap, budget, plan)) {
+            count(0);
             return out;
+        }
     }
     std::vector<int32_t> local[NUM_COMPONENT_TYPES], remote[NUM_COMPONENT_TYPES];
     auto land = [&](int k, int32_t& slot) {
@@ -277,6 +297,9 @@ DedupReply RemoteOpService::dedup_prefix(const uint64_t* hashes, int n,
                                            deadline - std::chrono::system_clock::now()).count() -
                                            DEDUP_WRITE_MARGIN_MS);
         r = ms > 0 ? writer_->write(req.rank, local, remote, (int)ms) : DedupWriter::FAILED;
+        if (r != DedupWriter::OK)
+            (r == DedupWriter::LATE ? dedup_counts_.write_late : dedup_counts_.write_failed)
+                .fetch_add(1, std::memory_order_relaxed);
     }
     std::lock_guard<std::mutex> g(insert_mu_);
     // A caller that gives up adopts nothing: past its deadline the copy stays here.
@@ -285,15 +308,22 @@ DedupReply RemoteOpService::dedup_prefix(const uint64_t* hashes, int n,
                                  std::chrono::milliseconds(DEDUP_REPLY_MARGIN_MS) < deadline;
     const int freed = tree_.tree().finish_dedup(plan, r == DedupWriter::OK && in_time);
     out.freed = std::max(freed, 0);
-    if (r == DedupWriter::OK && freed >= 0)
+    count(out.freed);
+    if (r == DedupWriter::OK && freed >= 0) {
+        for (const MovedPath& p : plan.moved)
+            dedup_counts_.moved_blocks.fetch_add(p.full.size(), std::memory_order_relaxed);
         out.moved = std::move(plan.moved);
-    else if (r != DedupWriter::LATE)
+    } else if (r != DedupWriter::LATE)
         for (int k = 0; k < NUM_COMPONENT_TYPES; k++)
             out.unused[k].insert(out.unused[k].end(), remote[k].begin(), remote[k].end());
     return out;
 }
 
 // ==================== RadixServer remote-op endpoint ====================
+
+DedupStats RadixServer::dedup_stats() const {
+    return rc_service_ ? rc_service_->dedup_stats() : DedupStats{};
+}
 
 void RadixServer::rc_spawn() {
     if (!rc_server_) return;

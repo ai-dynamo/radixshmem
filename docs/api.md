@@ -557,7 +557,7 @@ The server goes from `starting` to `waiting` (no geometry yet), `configuring` an
 | `wait_ready(timeout_s)` | Blocks until `ready`. `TimeoutError` while waiting or configuring, `RuntimeError` after a failed configuration. |
 | `describe()` | The `NodeInfo` ([5.2](#52-radixshmemradixclient)). |
 | `nodes()` | Every live server of the cluster as a dict (`node_name`, `role`, `rank`, `mode`, `data_plane`, `endpoint`), ranked nodes first. |
-| `stats()` | A dict of counters: transfers, jobs, the index and its pools, and `writeback` when write-back runs. |
+| `stats()` | A dict of counters: transfers, jobs, the index and its pools, `dedup`, `write_grants` (`push`, `move`; [3.4](#34-slots-reset-and-flush)), and `writeback` when write-back runs. `dedup` counts the requests this node served as a dedup source: `requests`, `kept` (dropped nothing), `freed_blocks` and `moved_blocks` (FULL blocks dropped and written to the requester), `write_failed` and `write_late`. |
 | `close()` | Stops the server. |
 | `mode`, `geometry`, `endpoint`, `index`, `writeback_handler` | Properties; `index` is the `_core.RadixServer`. |
 
@@ -589,7 +589,7 @@ Other attributes are those of `index`: `client.query(...)`, `client.insert(...)`
 pull_async(hashes, mask=COMPONENT_MASK_FULL, *, lock=True, timeout_ms=30000, block=True) -> PullJob
 ```
 
-Queries the cluster, has the server copy the remote part into local slots, and publishes them in the local tree. `PullJob.wait(timeout=None)` returns `PullResult(common_hit, full_slots, swa_start, swa_slots, mamba_slot, remote_blocks, remote_bytes, source_rank, finalize)`, with local slots for `[0, common_hit)`. A failed transfer completes the job with the local hit; `wait()` does not raise for it. With `lock` the hit stays pinned until `finalize()`. At `max_outstanding` jobs the call blocks, or with `block=False` completes the job at once with the local hit. `PullJob.local_hit` and `planned_hit` are set when the call returns. `PullJob.cancel()` gives up the result; the transfer still completes and is published. After a pull that landed its planned hit, the client asks the nodes it read from to drop their copies (`dedup_move`, sent in the background; the dedup variables are in [1.4](#14-environment-variables)). Clients of a decode server send none.
+Queries the cluster, has the server copy the remote part into local slots, and publishes them in the local tree. `PullJob.wait(timeout=None)` returns `PullResult(common_hit, full_slots, swa_start, swa_slots, mamba_slot, remote_blocks, remote_bytes, source_rank, finalize)`, with local slots for `[0, common_hit)`. A failed transfer completes the job with the local hit; `wait()` does not raise for it. With `lock` the hit stays pinned until `finalize()`. At `max_outstanding` jobs the call blocks, or with `block=False` completes the job at once with the local hit. `PullJob.local_hit` and `planned_hit` are set when the call returns. `PullJob.cancel()` gives up the result; the transfer still completes and is published. After a pull that landed its planned hit, the client asks the nodes it read from to drop their copies (`dedup_move`, sent in the background; the dedup variables are in [1.4](#14-environment-variables)). Clients of a decode server send none. `dedup_sent`, `dedup_freed` (blocks the sources dropped), `dedup_failed` and `dedup_dropped` (requests not queued because 1024 were waiting) count them.
 
 ```python
 push_async(rank, hashes, full_slots, swa=(), mamba=(), *, valid=None, timeout_ms=30000, block=True) -> PushJob
@@ -649,7 +649,7 @@ The C++ classes, with these differences:
 - `remote_allocate(rank, n, component=FULL)`, `remote_allocate_components(rank, [(component, n), ...])`, `remote_insert(rank, hashes, start, length, slots, auto_recycle=True, component=FULL)`, `remote_insert_path(rank, hashes, start, full_slots, [(component, end, slots), ...], auto_recycle=True)`, `remote_recycle(rank, slots, component=FULL)`, `remote_query(rank, hashes, lock=False, update_meta=True)`, `remote_dedup_prefix(rank, hashes)` (a `DedupReply` with `status` and `freed`), `dedup_move(rank, hashes, tail_cap, branch_cap, landing)`.
 - `InsertResult` has `error`, `remote_status` and `unused_slots`.
 - `check_health()` and `health_report()` on both classes; `HealthFlag` is an arithmetic enum (`int(HealthFlag.FULL_SLOT_LEAK)`). `peer_fault_counts()` returns a dict, `dump_tree(max_nodes=0, max_blocks=0)` a dict of numpy arrays.
-- `RadixServer` adds `pop_writeback`, `complete_writeback`, `drop_writeback`, `set_writeback_active`, `writeback_stats` and `reset_generation` for the write-back queue.
+- `RadixServer` adds `pop_writeback`, `complete_writeback`, `drop_writeback`, `set_writeback_active`, `writeback_stats` and `reset_generation` for the write-back queue, and `dedup_stats()`.
 - `RadixClient.reset(keep=None, force=False)` takes `keep` as up to `NUM_COMPONENT_TYPES` slot lists and returns whether it reset; `write_grants()`; `reset_generation()`; `release_kept_slots(slots, component, generation)`.
 - `compute_hashes(token_ids, tokens_per_block)`, also as `radixshmem.compute_hashes`.
 - `EtcdKv(registry)`: `put`, `create` (put if absent), `get`, `get_prefix`, `count`, `delete`, `grant_lease`, `keep_alive`, `keep_alive_stop`, `revoke`.
