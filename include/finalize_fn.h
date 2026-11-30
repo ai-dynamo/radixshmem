@@ -11,23 +11,26 @@ namespace radixshmem {
 class FinalizeFn {
 public:
     FinalizeFn() = default;
-    explicit FinalizeFn(std::function<void()> fn) : fn_(std::move(fn)) {}
+    explicit FinalizeFn(std::function<bool()> fn) : fn_(std::move(fn)) {}
 
     FinalizeFn(FinalizeFn&&) noexcept = default;
     FinalizeFn& operator=(FinalizeFn&&) noexcept = default;
 
-    void operator()() {
-        if (used_ || !fn_) return;
+    // False if a remote pin it released was not current: its node reset or restarted since the
+    // pin, or did not answer, so what was read under the pin may have been overwritten.
+    bool operator()() {
+        if (used_ || !fn_) return true;
         used_ = true;
-        fn_();
+        const bool current = fn_();
         fn_ = nullptr;
+        return current;
     }
 
     bool empty() const { return !fn_ || used_; }
     explicit operator bool() const { return !empty(); }
 
 private:
-    std::function<void()> fn_;
+    std::function<bool()> fn_;
     bool used_ = false;
 };
 

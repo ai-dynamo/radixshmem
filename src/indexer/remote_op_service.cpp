@@ -239,6 +239,8 @@ RemoteStatus RemoteOpService::unlock(const uint64_t* hashes, int n, PinRecord&& 
         pin.full.start > pin.full.end || pin.swa.start > pin.swa.end)
         return RemoteStatus::BAD_REQUEST;
     if (pin.empty()) return RemoteStatus::OK;
+    if (pin.generation != 0 && pin.generation != tree_.tree().reset_generation() + 1)
+        return RemoteStatus::STALE_TARGET;   // released nothing; its slots may hold new data
     return tree_.tree().dec_ref(hashes, n, std::move(pin)) ? RemoteStatus::OK
                                                            : RemoteStatus::BAD_REQUEST;
 }

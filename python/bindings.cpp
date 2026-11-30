@@ -295,7 +295,7 @@ PYBIND11_MODULE(_core, m) {
     py::class_<FinalizeFn>(m, "FinalizeFn")
         .def("__call__", [](FinalizeFn& f) {
             py::gil_scoped_release rel;
-            f();
+            return f();
         })
         .def("__bool__", [](const FinalizeFn& f) { return (bool)f; })
         .def("empty", &FinalizeFn::empty);

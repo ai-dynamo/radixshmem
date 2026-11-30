@@ -260,7 +260,7 @@ private:
     // Pin release, reachable only through a query(lock=true) finalize:
     // one PinRecord on the local tree / on peer pin.source_rank.
     void dec_ref(const uint64_t* hashes, int n, PinRecord pin);
-    void dec_ref_remote(const uint64_t* hashes, int n, PinRecord pin);
+    bool dec_ref_remote(const uint64_t* hashes, int n, PinRecord pin);
 
     // ---- Cluster bring-up + teardown ----
     RadixClientConfig cfg_;            // set on the distributed ctors

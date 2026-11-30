@@ -30,7 +30,7 @@ class GrpcPeerIndex final : public PeerIndexBackend {
 
     QueryReply query(int rank, const uint64_t* hashes, int n, const RemoteQuery& q,
                      const std::vector<RemoteHit>& hints) override;
-    void unlock(const uint64_t* hashes, int n, PinRecord&& pin) override;
+    bool unlock(const uint64_t* hashes, int n, PinRecord&& pin) override;
     bool preconnect(int rank) override;
     void peer_changed(const PeerEntry& e) override;
     void peer_left(int rank) override;

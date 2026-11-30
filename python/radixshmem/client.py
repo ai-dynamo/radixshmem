@@ -735,7 +735,10 @@ class RadixClient:
         ok = {ComponentType(k): rep[0] for (_, k, _, _), rep in zip(job._items, replies)}
         late = {ComponentType(k) for (_, k, _, _), rep in zip(job._items, replies) if rep[3] == XFER_IN_FLIGHT}
         self.transfer_failures += sum(not v for v in ok.values())
-        job._q.finalize()   # unpinned parent absorbs the promoted leaf; an evicted prefix fails the insert (slots auto-recycled)
+        # Unpinned parent absorbs the promoted leaf; an evicted prefix fails the insert (slots auto-recycled).
+        # False: the source reset or restarted since its pin, so what was read may be new data.
+        if not job._q.finalize():
+            ok = dict.fromkeys(ok, False)
         if job._gen is not None and int(self._index.reset_generation()) != job._gen:
             # A reset freed the staged slots or keeps them for a read still in flight: they are not ours.
             self._finish(job, 0)

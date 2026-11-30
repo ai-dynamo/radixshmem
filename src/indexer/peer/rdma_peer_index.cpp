@@ -234,27 +234,28 @@ QueryReply RdmaPeerIndex::query(int remote, const uint64_t* hashes, int n,
     return out;
 }
 
-void RdmaPeerIndex::unlock(const uint64_t* hashes, int n, PinRecord&& pin) {
+bool RdmaPeerIndex::unlock(const uint64_t* hashes, int n, PinRecord&& pin) {
     const int remote = pin.source_rank;
-    if (remote < 0 || remote >= peers_.world_size()) return;
+    if (remote < 0 || remote >= peers_.world_size()) return false;
     std::lock_guard<std::mutex> wg(walk_mu_);
     std::shared_lock<std::shared_mutex> lk(peers_.mutex());
-    if (remote >= (int)slots_.size()) return;
+    if (remote >= (int)slots_.size()) return false;
     auto& slot = slots_[remote];
     // The run that took the pin is gone (with its pins) once the slot reaches another.
-    if (!slot.ep || slot.instance != pin.source_instance) return;
+    if (!slot.ep || slot.instance != pin.source_instance) return false;
     if (breaker_->gate(remote) == PeerBreaker::Gate::SKIP) {
         breaker_->skipped(remote, PeerBreaker::Op::RELEASE);
-        return;
+        return false;
     }
     RdmaRemoteWalker walker(*slot.ep, tx_->buf(), tx_->buf_lkey(),
                             RdmaTransportClient::BUF_SIZE);
     auto t0 = std::chrono::steady_clock::now();
     try {
-        (void)walker.dec_ref_components_remote(slot.info, hashes, n, std::move(pin));
+        return walker.dec_ref_components_remote(slot.info, hashes, n, std::move(pin));
     } catch (const std::exception& e) {
         lk.unlock();
         fault(remote, "remote release", e, t0);
+        return false;
     }
 }
 

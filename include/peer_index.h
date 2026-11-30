@@ -38,7 +38,8 @@ public:
                              const std::vector<RemoteHit>& hints) = 0;
     // Drops a pin of query(lock). Not idempotent, so a release that may have
     // reached the peer is never sent again: a peer that does not answer keeps it.
-    virtual void unlock(const uint64_t* hashes, int n, PinRecord&& pin) = 0;
+    // True only if the peer released it in the run and reset generation that took it.
+    virtual bool unlock(const uint64_t* hashes, int n, PinRecord&& pin) = 0;
 
     // Opens the way to `rank` before its first query; false if it failed.
     virtual bool preconnect(int rank) = 0;

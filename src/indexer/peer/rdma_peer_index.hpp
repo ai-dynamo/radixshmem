@@ -36,7 +36,7 @@ class RdmaPeerIndex final : public PeerIndexBackend {
 
     QueryReply query(int rank, const uint64_t* hashes, int n, const RemoteQuery& q,
                      const std::vector<RemoteHit>& hints) override;
-    void unlock(const uint64_t* hashes, int n, PinRecord&& pin) override;
+    bool unlock(const uint64_t* hashes, int n, PinRecord&& pin) override;
     // Opens the XRC endpoint now instead of on the first walk; DC needs none.
     bool preconnect(int rank) override;
     void peer_changed(const PeerEntry& e) override;
