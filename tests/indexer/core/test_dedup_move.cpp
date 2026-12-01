@@ -145,7 +145,7 @@ static void adopt_all(RadixShmemTree& a, const std::vector<uint64_t>& req,
                       const std::vector<MovedPath>& moved, std::vector<int32_t> unused[3]) {
     for (const MovedPath& p : moved) {
         std::vector<uint64_t> path = cat(req, p.base, p.hashes);
-        a.adopt(path.data(), (int)path.size(), p, unused);
+        a.adopt(path.data(), (int)path.size(), p, unused, a.reset_generation());
     }
     for (int k = 0; k < NUM_COMPONENT_TYPES; k++)
         if (!unused[k].empty())
@@ -492,6 +492,39 @@ static void test_adopt_edges() {
     TEST_PASS();
 }
 
+static void test_adopt_after_reset() {
+    TEST_BEGIN("adopt places nothing when the tree was reset after the landing slots were taken");
+    auto b = fresh("/tdm_b10", true), a = fresh("/tdm_a10", true);
+    auto P = seq(0x1000, 8);
+    auto tail = cat(P, 8, seq(0x5000, 4));
+    put(b, tail);
+    put_aux(b, tail, 12, ComponentType::MAMBA, 1);
+    put(a, P);
+    DedupPlan plan;
+    assert(b.plan_dedup(P.data(), 8, 256, 16, BIG, plan));
+    assert(b.finish_dedup(plan, true) == 12);
+    land(a, plan.moved);
+    const uint64_t gen = a.reset_generation();
+    a.reset();
+    put(a, P);
+    std::vector<int32_t> unused[3];
+    for (const MovedPath& p : plan.moved) {
+        std::vector<uint64_t> path = cat(P, p.base, p.hashes);
+        assert(a.adopt(path.data(), (int)path.size(), p, unused, gen).error == InsertError::RESET);
+    }
+    assert(match(a, tail) == 8 && unused[0].size() == 4 && unused[2].size() == 1);
+    expect_healthy(a);
+
+    for (auto& u : unused) u.clear();
+    land(a, plan.moved);
+    adopt_all(a, P, plan.moved, unused);
+    assert(match(a, tail) == 12 && unused[0].empty() && unused[2].empty());
+    expect_healthy(a);
+    a.destroy();
+    b.destroy();
+    TEST_PASS();
+}
+
 static void test_slot_lru_by_ts() {
     TEST_BEGIN("SlotLru::insert_by_ts: by time, into an empty list, past the step limit at the head");
     std::vector<SlotLruEntry> e(16);
@@ -520,6 +553,33 @@ static void test_landing_pools() {
     assert(t.allocate_slots(8, s, ComponentType::SWA, false) == 0 && s.empty());
     assert(t.allocate_slots(1000, s, ComponentType::FULL, false) == 256 && s.size() == 256);
     t.recycle_slots(s.data(), (int)s.size());
+    t.destroy();
+    TEST_PASS();
+}
+
+static void test_landing_hold_and_reset() {
+    TEST_BEGIN("held landing slots: recycled in their generation, never after a reset");
+    auto t = fresh("/tdm_hold");
+    std::vector<int32_t> s;
+    assert(t.allocate_slots(256, s, ComponentType::FULL, false) == 256);
+    const uint64_t gen = t.reset_generation();
+    assert(t.hold_slots_if(gen, 8, ComponentType::FULL));
+    assert(t.held_slots(ComponentType::FULL) == 8);
+    t.recycle_slots_if(gen, s.data(), 8, ComponentType::FULL, true);
+    assert(t.held_slots(ComponentType::FULL) == 0);
+    std::vector<int32_t> again;
+    assert(t.allocate_slots(8, again, ComponentType::FULL, false) == 8);
+
+    // After a reset, a hold or recycle of the old generation leaves the new owner alone.
+    t.reset();
+    std::vector<int32_t> owner;
+    assert(t.allocate_slots(256, owner, ComponentType::FULL, false) == 256);
+    assert(!t.hold_slots_if(gen, 8, ComponentType::FULL));
+    assert(t.held_slots(ComponentType::FULL) == 0);
+    t.recycle_slots_if(gen, s.data(), 8, ComponentType::FULL, true);
+    std::vector<int32_t> none;
+    assert(t.allocate_slots(1, none, ComponentType::FULL, false) == 0);
+    assert(t.held_slots(ComponentType::FULL) == 0);
     t.destroy();
     TEST_PASS();
 }
@@ -568,8 +628,10 @@ int main() {
     test_cells_edges();
     test_finish_sees_changes();
     test_adopt_edges();
+    test_adopt_after_reset();
     test_slot_lru_by_ts();
     test_landing_pools();
+    test_landing_hold_and_reset();
     test_write_queue();
     return 0;
 }

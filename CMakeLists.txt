@@ -46,6 +46,7 @@ set(_radixshmem_sources
     src/indexer/core/mempool.cpp
     src/indexer/core/radix_tree.cpp
     src/indexer/core/dedup_move.cpp
+    src/indexer/core/kvevent.cpp
     # component match semantics (Full/SWA/Mamba), shared by local + RDMA walkers
     src/indexer/component/component_set.cpp
     src/indexer/component/swa_component.cpp
@@ -386,6 +387,9 @@ set(_core_unit_tests
     test_rht_engine
     # PeerBreaker: skip/probe/backoff of an unreachable peer.
     test_peer_breaker
+    # KV-event ring: on a plain buffer, then inside a live tree.
+    test_kvevent_ring
+    test_tree_kvevent
 )
 foreach(_t ${_core_unit_tests})
     add_executable(${_t} tests/indexer/core/${_t}.cpp)
@@ -686,6 +690,7 @@ endforeach()
 
 # ---------- radixshmem._core: the pybind11 extension module (index and data plane) ----------
 option(BUILD_PYTHON_MODULES "Build the radixshmem._core pybind11 extension" ON)
+option(RADIXSHMEM_REQUIRE_KV_EVENTS "Fail the configuration when test_kv_events cannot run" OFF)
 if(BUILD_PYTHON_MODULES)
     find_package(Python3 COMPONENTS Interpreter Development.Module QUIET)
     if(Python3_FOUND)
@@ -750,6 +755,18 @@ if(BUILD_PYTHON_MODULES)
                          COMMAND ${Python3_EXECUTABLE} -c "print('SKIP: pytest not installed'); raise SystemExit(77)")
             endif()
         endforeach()
+        execute_process(COMMAND ${Python3_EXECUTABLE} -c "import zmq, msgpack"
+            RESULT_VARIABLE _kv_events_rc OUTPUT_QUIET ERROR_QUIET)
+        if(_pytest_rc EQUAL 0 AND _kv_events_rc EQUAL 0)
+            add_test(NAME py_test_kv_events
+                     COMMAND ${Python3_EXECUTABLE} -m pytest -q tests/test_kv_events.py)
+        elseif(RADIXSHMEM_REQUIRE_KV_EVENTS)
+            message(FATAL_ERROR "RADIXSHMEM_REQUIRE_KV_EVENTS: test_kv_events needs pytest, pyzmq and "
+                                "msgpack (pip install pytest radixshmem[kv-events])")
+        else()
+            add_test(NAME py_test_kv_events
+                     COMMAND ${Python3_EXECUTABLE} -c "print('SKIP: test_kv_events needs pytest, pyzmq and msgpack (pip install pytest radixshmem[kv-events])'); raise SystemExit(77)")
+        endif()
         add_test(NAME py_test_cluster COMMAND ${Python3_EXECUTABLE} tests/test_cluster.py)
         # No RADIXSHMEM_INDEX_DEV: the servers discover the index device from the control address.
         add_test(NAME py_test_cluster_auto_index COMMAND ${Python3_EXECUTABLE} tests/test_cluster.py --auto-index)
@@ -773,7 +790,7 @@ if(BUILD_PYTHON_MODULES)
                          --flush-after-insert)
         foreach(_t py_test_geometry py_test_server_rpc py_test_radixshmem py_test_geometry_registry
                    py_test_writeback py_test_monitor py_test_transfer_jobs py_test_slot_transfer
-                   py_test_cluster py_test_cluster_auto_index py_test_p2p_pull
+                   py_test_kv_events py_test_cluster py_test_cluster_auto_index py_test_p2p_pull
                    py_test_dedup_move
                    py_test_writeback_pull
                    py_test_push py_agentic_stress_1node py_agentic_stress_2node py_agentic_stress_3node_threads)
