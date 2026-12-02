@@ -173,20 +173,23 @@ static void move_slots(int from, int to, int slots) {
     if (std::system(cmd.c_str()) != 0) fprintf(stderr, "  %s failed\n", cmd.c_str());
 }
 
-// Waits until every master's replica is online and has applied all it was sent.
-static bool replicas_synced() {
-    for (int i = 0; i < kMasters; i++) {
-        std::string cmd = g_cli + " -p " + std::to_string(g_port[i]) + " info replication";
-        std::string out;
-        if (FILE* f = popen(cmd.c_str(), "r")) {
-            char buf[512];
-            while (fgets(buf, sizeof(buf), f)) out += buf;
-            pclose(f);
-        }
-        size_t m = out.find("master_repl_offset:"), r = out.find("state=online,offset=");
-        if (m == std::string::npos || r == std::string::npos) return false;
-        if (std::stoll(out.substr(m + 19)) != std::stoll(out.substr(r + 20))) return false;
+// Whether master i's replica is online and has applied all it was sent.
+static bool replica_synced(int i) {
+    std::string cmd = g_cli + " -p " + std::to_string(g_port[i]) + " info replication";
+    std::string out;
+    if (FILE* f = popen(cmd.c_str(), "r")) {
+        char buf[512];
+        while (fgets(buf, sizeof(buf), f)) out += buf;
+        pclose(f);
     }
+    size_t m = out.find("master_repl_offset:"), r = out.find("state=online,offset=");
+    return m != std::string::npos && r != std::string::npos &&
+           std::stoll(out.substr(m + 19)) == std::stoll(out.substr(r + 20));
+}
+
+static bool replicas_synced() {
+    for (int i = 0; i < kMasters; i++)
+        if (!replica_synced(i)) return false;
     return true;
 }
 
@@ -530,6 +533,38 @@ static void test_failover() {
     TEST_PASS();
 }
 
+static void test_unacked_writes() {
+    TEST_BEGIN("writes a killed master never answered land after its failover");
+    PeerFaultCounters c{};
+    const std::string prefix = prefix_of("unacked");
+    auto rht = filled(g_seeds, "unacked", &c);   // the writer is connected to every master
+    std::vector<RhtInsertEntry> e(500);
+    std::vector<uint64_t> keys(e.size());
+    uint64_t at = 1u << 20;
+    for (size_t i = 0; i < e.size(); i++) {
+        at = index_in_slots(prefix, 12000, 16000, at + 1);   // master 2's slots
+        e[i] = {key_of(at), 1, (uint32_t)i, 4};
+        keys[i] = e[i].key;
+    }
+    for (int i = 0; i < 300 && !replica_synced(2); i++) pause_for(0.1);
+    signal_masters(SIGSTOP, 2, 1);
+    rht->insert_batch(e.data(), (int)e.size());   // sent, never answered
+    ::kill(g_pid[2], SIGKILL);
+    ::waitpid(g_pid[2], nullptr, 0);
+    g_pid[2] = 0;
+    std::vector<std::vector<RHTValue>> res(e.size());
+    size_t found = 0;
+    for (int t = 0; t < 200 && found < e.size(); t++) {
+        pause_for(0.1);
+        rht->flush();
+        rht->lookup_batch(keys.data(), (int)keys.size(), res.data());
+        found = std::count_if(res.begin(), res.end(), [](const auto& r) { return r.size() == 1; });
+    }
+    assert(found == e.size());
+    assert(c.rht_writes.load() == 0);
+    TEST_PASS();
+}
+
 int main() {
     printf("=== test_rht_redis_faults ===\n\n");
     const char* bin = std::getenv("RADIXSHMEM_TEST_REDIS_BIN");
@@ -561,6 +596,7 @@ int main() {
     test_reset_held_remove();
     test_master_restart();
     test_failover();
+    test_unacked_writes();
     stop_cluster();
     return tests_report();
 }

@@ -472,6 +472,22 @@ private:
     std::thread thread_;
 };
 
+// A route write; held while its master cannot take it.
+struct Held {
+    bool insert;
+    int32_t node_id;
+    uint32_t tree_node_id, num_blocks;
+};
+
+// A pipelined command. A route write keeps what it wrote, to be held again if
+// its reply never comes.
+struct Cmd {
+    Op op = Op::RHT_LOOKUP;   // set once sent without waiting
+    bool route = false;
+    uint64_t key = 0;
+    Held w{};
+};
+
 // A master's connection, this batch's commands and the replies its async
 // writes still owe.
 struct Node {
@@ -479,8 +495,9 @@ struct Node {
     uint32_t gen = 0;
     bool in_batch = false;   // in touched_: this batch has commands on c
     std::vector<int> tags;
+    std::vector<Cmd> cmds;   // parallel to tags
     size_t next = 0;
-    std::deque<Op> owed;
+    std::deque<Cmd> owed;
 };
 
 // n commands of op that got no successful reply from master m (-1: none).
@@ -552,6 +569,13 @@ public:
         return l;
     }
 
+    // Route writes that got no reply.
+    std::vector<std::pair<uint64_t, Held>> take_unanswered() {
+        std::vector<std::pair<uint64_t, Held>> u;
+        u.swap(unanswered_);
+        return u;
+    }
+
     // Master m is up and connected. A connection that already carries
     // commands of this batch is kept.
     bool usable(int m, Op op) {
@@ -573,7 +597,8 @@ public:
         return true;
     }
 
-    void append(int m, int argc, const char** argv, const size_t* lens, int tag) {
+    void append(int m, int argc, const char** argv, const size_t* lens, int tag,
+                const Cmd& cmd = {}) {
         Node& n = nodes_[m];
         if (!n.in_batch) {
             n.in_batch = true;
@@ -581,6 +606,7 @@ public:
         }
         redisAppendCommandArgv(n.c, argc, argv, lens);
         n.tags.push_back(tag);
+        n.cmds.push_back(cmd);
     }
 
     // Sends this batch; with wait its replies go to on_reply, else they are
@@ -594,8 +620,7 @@ public:
                 Node& n = nodes_[m];
                 n.in_batch = false;
                 if (!n.c) {
-                    lose(m, op, n.tags.size());
-                    n.tags.clear();
+                    drop_batch(m, op);
                     continue;
                 }
                 int done = 0;
@@ -605,8 +630,12 @@ public:
                 } else if (wait) {
                     live.push_back(m);
                 } else {
-                    n.owed.insert(n.owed.end(), n.tags.size(), op);
+                    for (Cmd& x : n.cmds) {
+                        x.op = op;
+                        n.owed.push_back(x);
+                    }
                     n.tags.clear();
+                    n.cmds.clear();
                     absorb(m, op);
                     if (n.c && n.owed.size() > kMaxOwed) backlog.push_back(m);
                 }
@@ -643,16 +672,29 @@ private:
         return nodes_[m];
     }
 
-    // Drops m's connection; the commands it still owes replies to are lost.
+    // Drops m's connection with the commands that still owe their replies.
     void close(int m, Op op) {
         Node& n = nodes_[m];
-        for (Op o : n.owed) lose(m, o, 1);
-        if (n.next < n.tags.size()) lose(m, op, n.tags.size() - n.next);
+        for (const Cmd& x : n.owed) unanswered(m, x.op, x, true);
         n.owed.clear();
-        n.tags.clear();
-        n.next = 0;
+        drop_batch(m, op);
         redisFree(n.c);
         n.c = nullptr;
+    }
+
+    void drop_batch(int m, Op op) {
+        Node& n = nodes_[m];
+        for (size_t i = n.next; i < n.cmds.size(); i++) unanswered(m, op, n.cmds[i], true);
+        n.tags.clear();
+        n.cmds.clear();
+        n.next = 0;
+    }
+
+    // A command without a good reply: a route write goes back to the caller
+    // when `again`, anything else is lost.
+    void unanswered(int m, Op op, const Cmd& x, bool again) {
+        if (x.route && again) unanswered_.push_back({x.key, x.w});
+        else lose(m, op, 1);
     }
 
     void fail(int m, const char* what, Op op) {
@@ -669,7 +711,7 @@ private:
         pollfd p{n.c->fd, POLLIN | POLLRDHUP, 0};
         if (::poll(&p, 1, 0) <= 0 || !(p.revents & (POLLRDHUP | POLLHUP | POLLERR))) return false;
         while (!n.owed.empty() && redisBufferRead(n.c) == REDIS_OK &&
-               consume(m, n.owed.front(), nullptr) == 0) {}
+               consume(m, n.owed.front().op, nullptr) == 0) {}
         return true;
     }
 
@@ -697,19 +739,21 @@ private:
             replies_++;
             errors_ += err;
             if (err) last_error_.assign(r->str, r->len);
-            if (err && (!std::strncmp(r->str, "MOVED", 5) || !std::strncmp(r->str, "ASK", 3)))
-                view_.mark_stale();
+            bool moved = err && (!std::strncmp(r->str, "MOVED", 5) ||
+                                 !std::strncmp(r->str, "ASK", 3));
+            if (moved) view_.mark_stale();
             if (!n.owed.empty()) {
-                if (err) lose(m, n.owed.front(), 1);
+                if (err) unanswered(m, n.owed.front().op, n.owed.front(), moved);
                 n.owed.pop_front();
             } else {
                 if (!err && on_reply) on_reply(n.tags[n.next], r);
-                if (err) lose(m, op, 1);
+                if (err) unanswered(m, op, n.cmds[n.next], moved);
                 n.next++;
             }
             freeReplyObject(r);
         }
         n.tags.clear();
+        n.cmds.clear();
         n.next = 0;
         return 1;
     }
@@ -750,6 +794,7 @@ private:
     const int timeout_ms_;
     const bool patient_;
     std::vector<Lost> lost_;
+    std::vector<std::pair<uint64_t, Held>> unanswered_;
     std::string last_error_;
     std::string key_;
     std::shared_ptr<const ClusterView::SlotMap> slots_;
@@ -824,7 +869,7 @@ public:
         writer_.begin();
         replay(writer_);
         writer_.drain();
-        count_lost(writer_);
+        settle(writer_);
     }
 
     // Drops this rank's routes: the listed ones and those of writes still
@@ -834,15 +879,15 @@ public:
     // reset(), true if every route went.
     bool reset_rank(const RhtRemoveEntry* own, int count) {
         std::lock_guard<std::mutex> g(write_mu_);
+        writer_.begin();
+        writer_.drain();
+        settle(writer_);
         std::vector<RhtRemoveEntry> listed;
         if (count >= 0) {
             listed.assign(own, own + count);
             for (const auto& [key, h] : held_) listed.push_back({key, h.node_id, h.tree_node_id});
         }
         held_.clear();
-        writer_.begin();
-        writer_.drain();
-        count_lost(writer_);
         bool clean = count >= 0 ? remove_listed(listed.data(), (int)listed.size())
                                 : scan_remove(std::to_string(my_rank_));
         writer_.take_lost();
@@ -855,7 +900,7 @@ public:
         std::lock_guard<std::mutex> g(write_mu_);
         writer_.begin();
         writer_.drain();
-        count_lost(writer_);
+        settle(writer_);
         bool clean = scan_remove("");
         writer_.take_lost();
         if (!clean) gave_up("clear");
@@ -889,12 +934,6 @@ public:
     }
 
 private:
-    // A write that a down master could not take, sent once the key's owner is up.
-    struct Held {
-        bool insert;
-        int32_t node_id;
-        uint32_t tree_node_id, num_blocks;
-    };
     static constexpr size_t kMaxHeld = 200000;
 
     // The master to write key to, or -1 when it is down or unknown.
@@ -918,10 +957,10 @@ private:
                 continue;
             }
             if (!held_.empty()) held_.erase(e[i].key);
-            append(w, m, h);
+            append(w, m, e[i].key, h);
         }
         w.send(op, false, nullptr);
-        count_lost(w);
+        settle(w);
     }
 
     static void append_hgetall(Conn& c, int m, int tag) {
@@ -930,23 +969,24 @@ private:
         c.append(m, 2, argv, lens, tag);
     }
 
-    // Appends the write to the key whose name owner() or writable() left in w.
-    void append(Conn& w, int m, const Held& h) {
+    // Appends the write to key, whose name owner() or writable() left in w.
+    void append(Conn& w, int m, uint64_t key, const Held& h) {
         std::string field = std::to_string(h.node_id);
+        const Cmd cmd{Op::RHT_WRITE, true, key, h};
         if (h.insert) {
             char val[8];
             put_u32(val, h.tree_node_id);
             put_u32(val + 4, h.num_blocks);
             const char* argv[] = {"HSET", w.key().data(), field.c_str(), val};
             const size_t lens[] = {4, w.key().size(), field.size(), sizeof(val)};
-            w.append(m, 4, argv, lens, 0);
+            w.append(m, 4, argv, lens, 0, cmd);
         } else {
             char tnid[4];
             put_u32(tnid, h.tree_node_id);
             const char* argv[] = {"EVAL", kRemoveScript, "1", w.key().data(), field.c_str(), tnid};
             const size_t lens[] = {4, std::strlen(kRemoveScript), 1, w.key().size(),
                                    field.size(), sizeof(tnid)};
-            w.append(m, 6, argv, lens, 0);
+            w.append(m, 6, argv, lens, 0, cmd);
         }
     }
 
@@ -963,12 +1003,24 @@ private:
         for (const Lost& l : c.take_lost()) breaker_.skipped(l.m, l.op, l.n);
     }
 
-    // Sends the held writes whose master is up, once a master is back or the
-    // slot map changed. The tree decides whether each still holds: an insert
-    // goes out only while its node is live, a remove only while it is not, so
-    // the rank's processes agree in whatever order they send theirs.
+    // Holds the writes that got no reply again, unless a newer write of the key
+    // is held, and sends them with the next write.
+    void settle(Conn& w) {
+        for (const auto& [key, h] : w.take_unanswered()) {
+            if (held_.count(key)) continue;
+            hold(w, key, h, h.insert ? Op::RHT_WRITE : Op::RHT_REMOVE);
+            replay_now_ = true;
+        }
+        count_lost(w);
+    }
+
+    // Sends the held writes whose master is up, once a master is back, the slot
+    // map changed or a write got no reply. The tree decides whether each still
+    // holds: an insert goes out only while its node is live, a remove only while
+    // it is not, so the rank's processes agree in whatever order they send theirs.
     void replay(Conn& w) {
-        if (held_.empty() || view_.epoch() == replayed_) return;
+        if (held_.empty() || (!replay_now_ && view_.epoch() == replayed_)) return;
+        replay_now_ = false;
         replayed_ = view_.epoch();
         bool any = false;
         for (auto it = held_.begin(); it != held_.end();) {
@@ -979,7 +1031,7 @@ private:
                 continue;
             }
             if (!cfg_.live || cfg_.live(it->first, h.tree_node_id) == h.insert) {
-                append(w, m, h);
+                append(w, m, it->first, h);
                 any = true;
             }
             it = held_.erase(it);
@@ -1192,6 +1244,7 @@ private:
     Conn writer_;
     std::unordered_map<uint64_t, Held> held_;   // under write_mu_
     uint64_t replayed_ = 0;
+    bool replay_now_ = false;
     std::mutex pool_mu_;
     std::vector<std::unique_ptr<Conn>> idle_;
     std::thread republisher_;
