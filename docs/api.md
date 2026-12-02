@@ -110,7 +110,7 @@ The RHT (radix hash table) maps a prefix to the nodes that hold it; a query that
 | `RADIXSHMEM_RHT_BACKEND` | `redis` | `redis`: routes in a Redis Cluster ([deployment](redis_deployment.md)). `rdma`: in shards on holder ranks, accessed with one-sided RDMA. |
 | `RADIXSHMEM_REDIS_ADDRS` | | redis, required: `host:port,...` of nodes of the Redis Cluster. |
 | `RADIXSHMEM_REDIS_PASSWORD` | | redis: `AUTH` password. Every server and client process needs it; it is not stored in etcd. |
-| `RADIXSHMEM_REDIS_TIMEOUT_MS` | `50` | redis: deadline of one batch of lookups. A master that misses it is skipped, and writes to it are held, until it answers again. |
+| `RADIXSHMEM_REDIS_TIMEOUT_MS` | `50` | redis: deadline of one batch of lookups. Lookups of a master that misses it go to its replica until it answers a PING within the deadline; writes to a master that does not answer at all are held until it does. Writes and connects wait at least 50 ms. |
 | `RADIXSHMEM_RHT_SHARDS` | `0` | rdma: number of shards, `0` = one per node. Bootstrap waits for that many nodes. |
 | `RADIXSHMEM_RHT_SHARD_HOLDERS` | ranks `0` to shards − 1 | rdma: ranks that hold the shards, e.g. `0,2,4,6`. |
 | `RADIXSHMEM_RHT_SLOTS` | `4` | rdma: slots per bucket: 1, 2, 4 or 8. |

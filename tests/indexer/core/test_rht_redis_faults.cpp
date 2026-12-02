@@ -148,7 +148,7 @@ static void stop_cluster() {
     if (std::system(("rm -rf " + g_dir).c_str()) != 0) fprintf(stderr, "  rm -rf %s failed\n", g_dir.c_str());
 }
 
-static void signal_masters(int sig, int first, int count) {
+static void signal_nodes(int sig, int first, int count) {
     for (int i = first; i < first + count; i++)
         if (g_pid[i] > 0) ::kill(g_pid[i], sig);
 }
@@ -173,15 +173,42 @@ static void move_slots(int from, int to, int slots) {
     if (std::system(cmd.c_str()) != 0) fprintf(stderr, "  %s failed\n", cmd.c_str());
 }
 
-// Whether master i's replica is online and has applied all it was sent.
-static bool replica_synced(int i) {
-    std::string cmd = g_cli + " -p " + std::to_string(g_port[i]) + " info replication";
+static std::string cli(int node, const std::string& args) {
+    std::string cmd = g_cli + " -p " + std::to_string(g_port[node]) + " " + args;
     std::string out;
     if (FILE* f = popen(cmd.c_str(), "r")) {
         char buf[512];
         while (fgets(buf, sizeof(buf), f)) out += buf;
         pclose(f);
     }
+    return out;
+}
+
+static std::string replication(int i) { return cli(i, "info replication"); }
+
+// Whether CLUSTER SLOTS lists every node; a replica shows up once it synced.
+static bool all_listed() {
+    const std::string out = cli(0, "cluster slots");
+    for (int i = 0; i < kNodes; i++)
+        if (out.find("\n" + std::to_string(g_port[i]) + "\n") == std::string::npos) return false;
+    return true;
+}
+
+// Node index of master i's replica, or -1.
+static int replica_of(int i) {
+    const std::string out = replication(i);
+    size_t p = out.find("slave0:");
+    p = p == std::string::npos ? p : out.find(",port=", p);
+    if (p == std::string::npos) return -1;
+    const int port = std::atoi(out.c_str() + p + 6);
+    for (int n = 0; n < kNodes; n++)
+        if (g_port[n] == port) return n;
+    return -1;
+}
+
+// Whether master i's replica is online and has applied all it was sent.
+static bool replica_synced(int i) {
+    const std::string out = replication(i);
     size_t m = out.find("master_repl_offset:"), r = out.find("state=online,offset=");
     return m != std::string::npos && r != std::string::npos &&
            std::stoll(out.substr(m + 19)) == std::stoll(out.substr(r + 20));
@@ -225,8 +252,9 @@ static uint64_t index_in_slots(const std::string& prefix, int lo, int hi, uint64
 
 static std::unique_ptr<RhtBackend> filled(const std::string& seeds, const char* tag,
                                           PeerFaultCounters* faults,
-                                          std::function<bool(uint64_t, uint32_t)> live = {}) {
-    auto rht = make_redis_rht({seeds, prefix_of(tag), 50, std::move(live)}, 1, faults);
+                                          std::function<bool(uint64_t, uint32_t)> live = {},
+                                          int timeout_ms = 50) {
+    auto rht = make_redis_rht({seeds, prefix_of(tag), timeout_ms, std::move(live)}, 1, faults);
     std::vector<RhtInsertEntry> e(kKeys);
     for (int i = 0; i < kKeys; i++) e[i] = {key_of(i), 1, (uint32_t)i, 4};
     rht->insert_batch(e.data(), kKeys);
@@ -292,19 +320,61 @@ static double found_share(const std::vector<Call>& calls, double from, double to
 static void pause_for(double s) { std::this_thread::sleep_for(std::chrono::duration<double>(s)); }
 
 static void test_hung_master() {
-    TEST_BEGIN("a hung master costs one deadline, is skipped, then comes back");
+    TEST_BEGIN("a hung master costs one deadline; its replica answers until it is back");
     PeerFaultCounters c{};
     auto rht = filled(g_seeds, "master", &c);
     auto calls = probe(*rht, 5.0, [] {
         pause_for(1.0);
-        signal_masters(SIGSTOP, 1, 1);
+        signal_nodes(SIGSTOP, 1, 1);
         pause_for(1.5);
-        signal_masters(SIGCONT, 1, 1);
+        signal_nodes(SIGCONT, 1, 1);
     });
     assert(slowest_ms(calls) < 250);
-    assert(found_share(calls, 1.3, 2.4) < 0.9);
-    assert(found_share(calls, 4.5, 5.0) == 1.0);
+    assert(found_share(calls, 0.0, 5.0) == 1.0);
     assert(c.down_events.load() == 1);
+    TEST_PASS();
+}
+
+static void test_slow_master_reads() {
+    TEST_BEGIN("lookups a master is too slow for go to its replica; writes are not held");
+    PeerFaultCounters c{};
+    auto rht = filled(g_seeds, "slowread", &c, {}, 15);
+    auto calls = probe(*rht, 3.0, [] {
+        for (int i = 0; i < 5; i++) {   // longer than the 15 ms deadline, shorter than writes wait
+            pause_for(0.4);
+            signal_nodes(SIGSTOP, 1, 1);
+            pause_for(0.03);
+            signal_nodes(SIGCONT, 1, 1);
+        }
+    });
+    assert(found_share(calls, 0.0, 3.0) == 1.0);
+    assert(c.down_events.load() == 0 && c.rht_writes.load() == 0);
+    TEST_PASS();
+}
+
+static void test_replica_comes_back() {
+    TEST_BEGIN("a replica that was down is probed and read again");
+    PeerFaultCounters c{};
+    auto rht = filled(g_seeds, "replica", &c);
+    const int r = replica_of(1);
+    assert(r >= 0);
+    probe(*rht, 1.5, [r] {   // shorter than the node timeout: it stays in CLUSTER SLOTS
+        pause_for(0.2);
+        signal_nodes(SIGSTOP, 1, 1);
+        signal_nodes(SIGSTOP, r, 1);
+        pause_for(1.0);
+        signal_nodes(SIGCONT, r, 1);
+        signal_nodes(SIGCONT, 1, 1);
+    });
+    assert(c.down_events.load() >= 2);
+    pause_for(2.0);
+    auto calls = probe(*rht, 1.5, [] {
+        pause_for(0.2);
+        signal_nodes(SIGSTOP, 1, 1);
+        pause_for(1.0);
+        signal_nodes(SIGCONT, 1, 1);
+    });
+    assert(found_share(calls, 0.0, 1.5) == 1.0);
     TEST_PASS();
 }
 
@@ -314,9 +384,9 @@ static void test_hung_cluster() {
     auto rht = filled(g_seeds + ",10.255.255.1:" + std::to_string(g_port[0]), "cluster", &c);
     auto calls = probe(*rht, 5.0, [] {
         pause_for(1.0);
-        signal_masters(SIGSTOP, 0, kMasters);
+        signal_nodes(SIGSTOP, 0, kNodes);
         pause_for(1.5);
-        signal_masters(SIGCONT, 0, kMasters);
+        signal_nodes(SIGCONT, 0, kNodes);
     });
     assert(slowest_ms(calls) < 250);
     assert(found_share(calls, 1.3, 2.4) == 0.0);
@@ -401,10 +471,10 @@ static void test_slow_master_write() {
     const int n = 3 * 16384;
     std::vector<RhtRemoveEntry> own(n);
     for (int i = 0; i < n; i++) own[i] = {key_of(i), 0, (uint32_t)i};
-    signal_masters(SIGSTOP, 1, 1);
+    signal_nodes(SIGSTOP, 1, 1);
     std::thread resume([] {
         pause_for(1.5);
-        signal_masters(SIGCONT, 1, 1);
+        signal_nodes(SIGCONT, 1, 1);
     });
     rht->reset(own.data(), n);   // ~5 MB per master per chunk: the stopped one cannot take it
     resume.join();
@@ -420,14 +490,15 @@ static void test_reset_held_remove() {
     RhtInsertEntry e{k, 1, 7, 4};
     rht->insert_batch(&e, 1);
     rht->flush();
-    signal_masters(SIGSTOP, 1, 1);
+    signal_nodes(SIGSTOP, 1, 1);
     std::vector<RHTValue> res;
-    rht->lookup_batch(&k, 1, &res);   // times out: the master is marked down
+    rht->lookup_batch(&k, 1, &res);   // times out; a PING then marks the master down
+    pause_for(0.5);
     RhtRemoveEntry d{k, 1, 7};
     rht->remove_batch(&d, 1);         // held
     std::thread resume([] {
         pause_for(1.0);
-        signal_masters(SIGCONT, 1, 1);
+        signal_nodes(SIGCONT, 1, 1);
     });
     rht->reset(nullptr, 0);
     resume.join();
@@ -472,7 +543,8 @@ static void test_master_restart() {
     for (int t = 0; t < 150; t++) {
         pause_for(0.1);
         rht->lookup_batch(keys.data(), kKeys, res.data());
-        if (routes_of(1) == kKeys) break;
+        // A lookup the replica answered still sees rank 2's routes there.
+        if (routes_of(1) == kKeys && routes_of(2) == kKeys - restarted) break;
     }
     assert(routes_of(1) == kKeys);
     assert(restarted > 0 && routes_of(2) == kKeys - restarted);
@@ -480,7 +552,7 @@ static void test_master_restart() {
 }
 
 static void test_failover() {
-    TEST_BEGIN("a killed master's replica takes over; writes held meanwhile land after");
+    TEST_BEGIN("a killed master's replica answers lookups and takes over; held writes land after");
     PeerFaultCounters c{};
     // Keys of the master killed below (it starts with slots 5461-10922): one whose
     // node the tree drops while the master is gone, one whose node comes back, and
@@ -491,17 +563,19 @@ static void test_failover() {
     const uint64_t late = key_of(index_in_slots(prefix_of("failover"), 6000, 10000, ir + 1));
     PeerFaultCounters c2{};
     std::unique_ptr<RhtBackend> newcomer;
+    // A resyncing replica can neither take over nor be read.
+    for (int i = 0; i < 300 && !(replicas_synced() && all_listed()); i++) pause_for(0.1);
     auto rht = filled(g_seeds, "failover", &c,
                       [evicted](uint64_t k, uint32_t) { return k != evicted; });
     RhtInsertEntry r{reborn, 1, 7, 4};
     rht->insert_batch(&r, 1);
     rht->flush();
-    for (int i = 0; i < 300 && !replicas_synced(); i++) pause_for(0.1);   // a resyncing replica cannot take over
+    for (int i = 0; i < 300 && !replicas_synced(); i++) pause_for(0.1);
     std::vector<RhtInsertEntry> fresh(kKeys);
     for (int i = 0; i < kKeys; i++) fresh[i] = {key_of(kKeys + i), 1, (uint32_t)i, 4};
     auto calls = probe(*rht, 14.0, [&] {
         pause_for(1.0);
-        signal_masters(SIGKILL, 1, 1);
+        signal_nodes(SIGKILL, 1, 1);
         pause_for(0.5);
         RhtInsertEntry e{evicted, 1, 8, 4};
         RhtRemoveEntry d{reborn, 1, 7};
@@ -515,8 +589,7 @@ static void test_failover() {
     rht->flush();
     newcomer->flush();
     assert(slowest_ms(calls) < 250);
-    assert(found_share(calls, 1.3, 5.0) < 0.9);
-    assert(found_share(calls, 12.5, 14.0) == 1.0);
+    assert(found_share(calls, 0.0, 14.0) == 1.0);
     std::vector<uint64_t> keys(2 * kKeys + 2);
     std::vector<std::vector<RHTValue>> res(2 * kKeys + 2);
     for (int i = 0; i < 2 * kKeys; i++) keys[i] = key_of(i);
@@ -547,7 +620,7 @@ static void test_unacked_writes() {
         keys[i] = e[i].key;
     }
     for (int i = 0; i < 300 && !replica_synced(2); i++) pause_for(0.1);
-    signal_masters(SIGSTOP, 2, 1);
+    signal_nodes(SIGSTOP, 2, 1);
     rht->insert_batch(e.data(), (int)e.size());   // sent, never answered
     ::kill(g_pid[2], SIGKILL);
     ::waitpid(g_pid[2], nullptr, 0);
@@ -587,7 +660,10 @@ int main() {
         stop_cluster();
         return 1;
     }
+    for (int t = 0; t < 300 && !(replicas_synced() && all_listed()); t++) pause_for(0.1);
     test_hung_master();
+    test_slow_master_reads();
+    test_replica_comes_back();
     test_hung_cluster();
     test_unread_replies();
     test_reset_after_move();
