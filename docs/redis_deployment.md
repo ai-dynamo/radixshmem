@@ -38,6 +38,8 @@ Also disable transparent huge pages on n1–n6:
 echo never > /sys/kernel/mm/transparent_hugepage/enabled
 ```
 
+With hundreds of radixshmem nodes, also raise `tcp-backlog` and `net.core.somaxconn` to 4096 or more: when a master fails, the lookup connections of every process reconnect to its replica at once.
+
 ## 2. Start redis-server with systemd
 
 `/etc/systemd/system/redis-7001.service`:
@@ -46,12 +48,14 @@ echo never > /sys/kernel/mm/transparent_hugepage/enabled
 [Service]
 ExecStart=/usr/local/bin/redis-server /etc/redis/7001.conf
 Restart=on-failure
-RestartSec=5
+RestartSec=15
 LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target
 ```
+
+`RestartSec` must be longer than a failover, which takes about 9 s with `cluster-node-timeout 5000` (allow 2 × node timeout + 5 s). Persistence is off, so a master restarted sooner comes back empty and still a master; its replica then resyncs from it and loses its copy too. Restarted after the failover, it rejoins as the replica of the node that took over.
 
 Then on n1–n6:
 
@@ -85,7 +89,7 @@ RADIXSHMEM_REDIS_TIMEOUT_MS=50
 
 Several radixshmem clusters can share one Redis Cluster as long as their `cluster_id`s differ: a new radixshmem cluster deletes every key under its prefix, `rsh:<cluster_id>:`.
 
-Start the Redis Cluster first: rank 0 fails to start unless a node in `RADIXSHMEM_REDIS_ADDRS` reports `cluster_state:ok`. A master that restarts comes back empty, since persistence is off; the radix-servers notice its new `run_id` within a second and send their routes in its slots again.
+Start the Redis Cluster first: rank 0 fails to start unless a node in `RADIXSHMEM_REDIS_ADDRS` reports `cluster_state:ok`. When a master fails, its replica takes over. Until then, and while a master is slower than `RADIXSHMEM_REDIS_TIMEOUT_MS`, lookups read its replica instead (this relies on `replica-serve-stale-data yes`, the default); writes to a master that does not answer are held until it or its replica takes them. A master that comes back while it still owns its slots, because its replica is gone too or it restarted before the failover, is empty; the radix-servers notice its new `run_id` within a second and send their routes in its slots again.
 
 ## 5. Fault testing
 

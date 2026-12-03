@@ -158,8 +158,9 @@ private:
     bool had_ = false;
 };
 
-// Connected and authenticated, or null with the reason in err.
-redisContext* open_conn(const Endpoint& ep, int timeout_ms, std::string& err) {
+// Connected and authenticated, or null with the reason in err. A readonly
+// connection reads replicas too.
+redisContext* open_conn(const Endpoint& ep, int timeout_ms, bool readonly, std::string& err) {
     SigpipeBlock pipe;
     redisContext* c = redisConnectWithTimeout(ep.host.c_str(), ep.port, tv_ms(timeout_ms));
     if (!c || c->err) {
@@ -170,44 +171,56 @@ redisContext* open_conn(const Endpoint& ep, int timeout_ms, std::string& err) {
     redisSetTimeout(c, tv_ms(timeout_ms));
     int one = 1;
     setsockopt(c->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    const char* pw = std::getenv("RADIXSHMEM_REDIS_PASSWORD");
-    if (pw && *pw) {
-        redisReply* r = (redisReply*)redisCommand(c, "AUTH %s", pw);
-        bool ok = r && r->type == REDIS_REPLY_STATUS;
-        if (!ok) err = reply_error(r, c->err ? c->errstr : "AUTH failed");
+    auto ok = [&](void* reply, const char* what) {
+        redisReply* r = (redisReply*)reply;
+        bool good = r && r->type == REDIS_REPLY_STATUS;
+        if (!good) err = reply_error(r, c->err ? c->errstr : what);
         if (r) freeReplyObject(r);
-        if (!ok) {
-            redisFree(c);
-            return nullptr;
-        }
+        return good;
+    };
+    const char* pw = std::getenv("RADIXSHMEM_REDIS_PASSWORD");
+    if ((pw && *pw && !ok(redisCommand(c, "AUTH %s", pw), "AUTH failed")) ||
+        (readonly && !ok(redisCommand(c, "READONLY"), "READONLY failed"))) {
+        redisFree(c);
+        return nullptr;
     }
     return c;
 }
 
-constexpr int kMaxMasters = 4096;    // endpoint ids are never reused
+constexpr int kMaxServers = 4096;    // endpoint ids are never reused
 constexpr size_t kMaxOwed = 16384;   // async replies a connection may leave unread
+constexpr int kMinWaitMs = 50;       // writes and connects wait at least this long
 
-struct Master {
+struct Server {
     Endpoint ep;
     std::atomic<bool> down{false};
-    std::atomic<uint32_t> gen{0};    // bumped each time the master goes down
+    std::atomic<uint32_t> gen{0};    // bumped each time the server goes down
+    std::atomic<bool> slow{false};   // a lookup failed on it: read its replicas
     std::string run_id;              // last seen; maintenance thread only
+    int slow_backoff_ms = 0;         // maintenance thread only; 0: PING it now
+    Clock::time_point slow_next{};
 };
 
-// Masters, slot owners and health, shared by every connection of one RedisRht.
-// A maintenance thread refreshes the slot map, probes the masters that are
-// down and, given `restarted`, watches for masters that restarted; requests
+// Slot owners and each master's replicas, from one CLUSTER SLOTS.
+struct Topology {
+    std::vector<int16_t> owner = std::vector<int16_t>(16384, -1);
+    std::vector<std::vector<int16_t>> replicas;   // by master id
+};
+
+// Servers, slot owners and health, shared by every connection of one RedisRht.
+// A maintenance thread refreshes the topology, probes the servers that are down
+// or slow and, given `restarted`, watches for masters that restarted; requests
 // only read.
 class ClusterView {
 public:
-    using SlotMap = std::vector<int16_t>;
     using Restarted = std::function<void(const std::vector<int>& slots)>;
 
     ClusterView(const RedisRhtConfig& cfg, PeerBreaker& breaker, std::string who,
                 Restarted restarted = {})
         : seeds_(parse_seeds(cfg.seeds)), timeout_ms_(std::max(cfg.timeout_ms, 200)),
-          breaker_(breaker), who_(std::move(who)), restarted_(std::move(restarted)),
-          masters_(new Master[kMaxMasters]), slots_(std::make_shared<SlotMap>(16384, -1)) {
+          read_ms_(cfg.timeout_ms), breaker_(breaker), who_(std::move(who)),
+          restarted_(std::move(restarted)), servers_(new Server[kMaxServers]),
+          topo_(std::make_shared<Topology>()) {
         stale_ = !refresh();
         thread_ = std::thread([this] { run(); });
     }
@@ -226,33 +239,43 @@ public:
     ClusterView(const ClusterView&) = delete;
     ClusterView& operator=(const ClusterView&) = delete;
 
-    std::shared_ptr<const SlotMap> slots() const {
+    std::shared_ptr<const Topology> topology() const {
         std::lock_guard<std::mutex> g(mu_);
-        return slots_;
+        return topo_;
     }
 
-    const Endpoint& endpoint(int id) const { return masters_[id].ep; }
+    const Endpoint& endpoint(int id) const { return servers_[id].ep; }
     // Why the last slot-map load failed, or "" after a success.
     std::string load_error() const {
         std::lock_guard<std::mutex> g(mu_);
         return load_error_;
     }
     uint64_t version() const { return version_.load(std::memory_order_acquire); }
-    // Bumped when the slot map changes or a down master answers again.
+    // Bumped when the slot owners change or a down server answers again.
     uint64_t epoch() const {
         return version_.load(std::memory_order_acquire) + ups_.load(std::memory_order_acquire);
     }
-    bool down(int id) const { return masters_[id].down.load(std::memory_order_acquire); }
-    uint32_t generation(int id) const { return masters_[id].gen.load(std::memory_order_acquire); }
+    bool down(int id) const { return servers_[id].down.load(std::memory_order_acquire); }
+    bool slow(int id) const { return servers_[id].slow.load(std::memory_order_acquire); }
+    uint32_t generation(int id) const { return servers_[id].gen.load(std::memory_order_acquire); }
 
-    // A request failed on master id: the first failure marks it down; only
+    // A request failed on server id: the first failure marks it down; only
     // failed probes lengthen the backoff.
     void failed(int id, const char* what, const std::string& err, double secs) {
-        if (!masters_[id].down.exchange(true, std::memory_order_acq_rel)) {
-            masters_[id].gen.fetch_add(1, std::memory_order_acq_rel);
+        if (!servers_[id].down.exchange(true, std::memory_order_acq_rel)) {
+            servers_[id].gen.fetch_add(1, std::memory_order_acq_rel);
             breaker_.failed(id, what, err.c_str(), secs);
         }
         mark_stale();   // a failover moves the slots
+    }
+
+    // A lookup failed on server id: lookups go to its replicas until a PING,
+    // sent at once with a reload of the replica lists, finds it down or
+    // answering within their deadline.
+    void slow_reads(int id) {
+        if (servers_[id].slow.exchange(true, std::memory_order_acq_rel)) return;
+        stale_ = true;
+        cv_.notify_one();
     }
 
     void mark_stale() {
@@ -260,29 +283,34 @@ public:
     }
 
     // No master that owns slots is down.
-    bool settled() const { return down_serving().empty(); }
+    bool settled() const { return down_serving(false).empty(); }
 
 private:
     void run() {
         auto next_refresh = Clock::now(), next_watch = Clock::now();
+        auto next_reload = Clock::now() + std::chrono::seconds(30);
         int backoff_ms = 200;
         std::unique_lock<std::mutex> lk(mu_);
         while (!stop_) {
             cv_.wait_for(lk, std::chrono::milliseconds(100));
             if (stop_) break;
             lk.unlock();
-            std::vector<int> down = down_serving();
-            // While a master that owns slots is down, look for its failover every second.
-            if ((stale_.load() || !down.empty()) && Clock::now() >= next_refresh) {
+            std::vector<int> down = down_serving(false);
+            // While a master that owns slots is down, look for its failover every
+            // second; reload every 30 s anyway to keep the replica lists current.
+            auto now = Clock::now();
+            if ((stale_.load() || !down.empty() || now >= next_reload) && now >= next_refresh) {
                 stale_ = false;
                 bool ok = refresh();
                 if (!ok) stale_ = true;
-                if (ok) down = down_serving();
+                if (ok) down = down_serving(false);
                 backoff_ms = !ok ? std::min(backoff_ms * 2, 5000) : down.empty() ? 200 : 1000;
                 next_refresh = Clock::now() + std::chrono::milliseconds(backoff_ms);
+                next_reload = Clock::now() + std::chrono::seconds(30);
             }
-            for (int id : down)
+            for (int id : down_serving(true))
                 if (breaker_.gate(id) == PeerBreaker::Gate::PROBE) probe(id);
+            check_slow();
             if (restarted_ && Clock::now() >= next_watch) {
                 watch();
                 next_watch = Clock::now() + std::chrono::seconds(1);
@@ -291,20 +319,20 @@ private:
         }
     }
 
-    // Loads the slot map from the first node that answers: masters that are
-    // up, then the seeds.
+    // Loads the topology from the first server that answers: those that are
+    // up and not slow, then the seeds.
     bool refresh() {
         SigpipeBlock pipe;
         std::vector<Endpoint> cand;
         int n = count_.load(std::memory_order_acquire);
         for (int id = 0; id < n; id++)
-            if (!down(id)) cand.push_back(masters_[id].ep);
+            if (!down(id) && !slow(id)) cand.push_back(servers_[id].ep);
         for (const Endpoint& s : seeds_)
             if (std::find(cand.begin(), cand.end(), s) == cand.end()) cand.push_back(s);
         std::string why = "no seed";
         for (const Endpoint& ep : cand) {
             std::string err;
-            redisContext* c = open_conn(ep, timeout_ms_, err);
+            redisContext* c = open_conn(ep, timeout_ms_, false, err);
             if (!c) {
                 why = ep.str() + ": " + err;
                 continue;
@@ -313,24 +341,26 @@ private:
             bool ok = r && r->type == REDIS_REPLY_ARRAY && r->elements > 0;
             if (!ok) why = ep.str() + ": " + reply_error(r, c->err ? c->errstr : "no slots served");
             if (ok) {
-                auto map = std::make_shared<SlotMap>(16384, -1);
+                auto t = std::make_shared<Topology>();
                 for (size_t i = 0; i < r->elements; i++) {
                     redisReply* e = r->element[i];
                     if (e->type != REDIS_REPLY_ARRAY || e->elements < 3) continue;
-                    redisReply* a = e->element[2];
-                    if (a->type != REDIS_REPLY_ARRAY || a->elements < 2 ||
-                        a->element[0]->type != REDIS_REPLY_STRING || !a->element[0]->len)
-                        continue;
-                    int id = id_of({std::string(a->element[0]->str, a->element[0]->len),
-                                    (int)a->element[1]->integer});
+                    int id = server_of(e->element[2]);
                     if (id < 0) continue;
                     long long lo = std::max(0LL, e->element[0]->integer);
                     long long hi = std::min(16383LL, e->element[1]->integer);
-                    for (long long s = lo; s <= hi; s++) (*map)[s] = (int16_t)id;
+                    for (long long s = lo; s <= hi; s++) t->owner[s] = (int16_t)id;
+                    if ((int)t->replicas.size() <= id) t->replicas.resize(id + 1);
+                    std::vector<int16_t>& reps = t->replicas[id];
+                    for (size_t j = 3; j < e->elements; j++) {
+                        int rid = server_of(e->element[j]);
+                        if (rid >= 0 && std::find(reps.begin(), reps.end(), rid) == reps.end())
+                            reps.push_back((int16_t)rid);
+                    }
                 }
                 std::lock_guard<std::mutex> g(mu_);
-                if (*map != *slots_) version_.fetch_add(1, std::memory_order_acq_rel);
-                slots_ = std::move(map);
+                if (t->owner != topo_->owner) version_.fetch_add(1, std::memory_order_acq_rel);
+                topo_ = std::move(t);
             }
             if (r) freeReplyObject(r);
             redisFree(c);
@@ -343,6 +373,15 @@ private:
         return false;
     }
 
+    // The id of the server in a CLUSTER SLOTS entry [ip, port, ...], or -1.
+    int server_of(const redisReply* a) {
+        if (a->type != REDIS_REPLY_ARRAY || a->elements < 2 ||
+            a->element[0]->type != REDIS_REPLY_STRING || !a->element[0]->len)
+            return -1;
+        return id_of({std::string(a->element[0]->str, a->element[0]->len),
+                      (int)a->element[1]->integer});
+    }
+
     // Reports each new reason the slot map cannot be loaded.
     void loaded(const std::string& why) {
         std::lock_guard<std::mutex> g(mu_);
@@ -351,60 +390,101 @@ private:
         load_error_ = why;
     }
 
-    // Masters that are down and still own slots.
-    std::vector<int> down_serving() const {
+    // Servers that are down and own slots, with `replicas` also those listed as
+    // replicas of a master that does.
+    std::vector<int> down_serving(bool replicas) const {
         int n = count_.load(std::memory_order_acquire);
         std::vector<int> ids;
         for (int id = 0; id < n; id++)
             if (down(id)) ids.push_back(id);
         if (ids.empty()) return ids;
-        const std::shared_ptr<const SlotMap> map = slots();
-        std::vector<char> serving(kMaxMasters, 0);
-        for (int16_t m : *map) if (m >= 0 && m < kMaxMasters) serving[m] = 1;
-        ids.erase(std::remove_if(ids.begin(), ids.end(), [&](int id) { return !serving[id]; }),
+        const std::shared_ptr<const Topology> t = topology();
+        std::vector<char> listed(kMaxServers, 0);
+        for (int16_t m : t->owner)
+            if (m >= 0) listed[m] = 1;
+        for (size_t m = 0; replicas && m < t->replicas.size(); m++)
+            if (listed[m] == 1)
+                for (int16_t r : t->replicas[m]) listed[r] = 2;
+        ids.erase(std::remove_if(ids.begin(), ids.end(), [&](int id) { return !listed[id]; }),
                   ids.end());
         return ids;
     }
 
-    void probe(int id) {
+    // Seconds a PING over a new connection took, or -1 with the reason in err.
+    double ping(int id, std::string& err) {
         SigpipeBlock pipe;
         auto t0 = Clock::now();
+        redisContext* c = open_conn(servers_[id].ep, timeout_ms_, false, err);
+        if (!c) return -1;
+        redisReply* r = (redisReply*)redisCommand(c, "PING");
+        bool ok = r && r->type == REDIS_REPLY_STATUS;
+        if (!ok) err = reply_error(r, c->err ? c->errstr : "PING failed");
+        if (r) freeReplyObject(r);
+        redisFree(c);
+        return ok ? secs_since(t0) : -1;
+    }
+
+    void probe(int id) {
+        auto t0 = Clock::now();
         std::string err;
-        bool ok = false;
-        if (redisContext* c = open_conn(masters_[id].ep, timeout_ms_, err)) {
-            redisReply* r = (redisReply*)redisCommand(c, "PING");
-            ok = r && r->type == REDIS_REPLY_STATUS;
-            if (!ok) err = reply_error(r, c->err ? c->errstr : "PING failed");
-            if (r) freeReplyObject(r);
-            redisFree(c);
-        }
-        if (!ok) {
+        if (ping(id, err) < 0) {
             breaker_.failed(id, "probe", err.c_str(), secs_since(t0));
             return;
         }
         breaker_.succeeded(id);
-        masters_[id].down.store(false, std::memory_order_release);
+        servers_[id].down.store(false, std::memory_order_release);
         ups_.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    // PINGs the servers lookups failed on: one that does not answer is down, one
+    // that answers within the lookup deadline is read again.
+    void check_slow() {
+        int n = count_.load(std::memory_order_acquire);
+        for (int id = 0; id < n; id++) {
+            Server& s = servers_[id];
+            if (!slow(id) || down(id) || (s.slow_backoff_ms && Clock::now() < s.slow_next))
+                continue;
+            auto t0 = Clock::now();
+            std::string err;
+            double secs = ping(id, err);
+            if (secs < 0) {
+                failed(id, "probe", err, secs_since(t0));
+            } else if (secs * 1000 < read_ms_) {
+                if (s.slow_backoff_ms)
+                    fprintf(stderr, "%s: %s answers within the %d ms lookup deadline again\n",
+                            who_.c_str(), s.ep.str().c_str(), read_ms_);
+                s.slow_backoff_ms = 0;
+                s.slow.store(false, std::memory_order_release);
+            } else {
+                if (!s.slow_backoff_ms)
+                    fprintf(stderr, "%s: %s took %.0f ms to answer a PING, over the %d ms lookup "
+                            "deadline; reading its replicas\n", who_.c_str(), s.ep.str().c_str(),
+                            secs * 1000, read_ms_);
+                s.slow_backoff_ms = std::min(std::max(s.slow_backoff_ms * 2, 200), 2000);
+                s.slow_next = Clock::now() + std::chrono::milliseconds(s.slow_backoff_ms);
+            }
+        }
     }
 
     // A master that answers with a new run_id restarted, without persistence
     // empty; once it takes writes again its slots go to restarted_.
     void watch() {
-        const std::shared_ptr<const SlotMap> map = slots();
+        const std::shared_ptr<const Topology> t = topology();
         std::vector<std::vector<int>> owned(count_.load(std::memory_order_acquire));
         for (int s = 0; s < 16384; s++)
-            if ((*map)[s] >= 0 && (*map)[s] < (int)owned.size()) owned[(*map)[s]].push_back(s);
+            if (t->owner[s] >= 0 && t->owner[s] < (int)owned.size())
+                owned[t->owner[s]].push_back(s);
         if (watch_.size() < owned.size()) watch_.resize(owned.size(), nullptr);
         for (int id = 0; id < (int)owned.size(); id++) {
             if (owned[id].empty() || down(id)) continue;
             std::string run_id;
             bool master = false, writable = false;
             if (!run_id_of(id, run_id, master, writable)) continue;
-            std::string& last = masters_[id].run_id;
+            std::string& last = servers_[id].run_id;
             if (run_id == last || (!last.empty() && master && !writable)) continue;
             if (!last.empty() && master) {
                 fprintf(stderr, "%s: %s restarted; sending the routes in its %zu slots again\n",
-                        who_.c_str(), masters_[id].ep.str().c_str(), owned[id].size());
+                        who_.c_str(), servers_[id].ep.str().c_str(), owned[id].size());
                 restarted_(owned[id]);
             }
             last = run_id;
@@ -417,7 +497,7 @@ private:
         SigpipeBlock pipe;
         redisContext*& c = watch_[id];
         std::string err;
-        if (!c && !(c = open_conn(masters_[id].ep, timeout_ms_, err))) return false;
+        if (!c && !(c = open_conn(servers_[id].ep, timeout_ms_, false, err))) return false;
         redisAppendCommand(c, "INFO server");
         redisAppendCommand(c, "ROLE");
         redisAppendCommand(c, "CLUSTER INFO");
@@ -441,13 +521,13 @@ private:
         return !run_id.empty();
     }
 
-    // Only the maintenance thread (and the constructor before it) adds masters.
+    // Only the maintenance thread (and the constructor before it) adds servers.
     int id_of(const Endpoint& ep) {
         int n = count_.load(std::memory_order_relaxed);
         for (int i = 0; i < n; i++)
-            if (masters_[i].ep == ep) return i;
-        if (n == kMaxMasters) return -1;
-        masters_[n].ep = ep;
+            if (servers_[i].ep == ep) return i;
+        if (n == kMaxServers) return -1;
+        servers_[n].ep = ep;
         breaker_.name(n, ep.str());
         count_.store(n + 1, std::memory_order_release);
         return n;
@@ -455,52 +535,73 @@ private:
 
     const std::vector<Endpoint> seeds_;
     const int timeout_ms_;   // background connects and commands
+    const int read_ms_;      // the lookup deadline
     PeerBreaker& breaker_;
     const std::string who_;
     const Restarted restarted_;
-    std::unique_ptr<Master[]> masters_;
+    std::unique_ptr<Server[]> servers_;
     std::atomic<int> count_{0};
     mutable std::mutex mu_;
     std::condition_variable cv_;
-    std::shared_ptr<const SlotMap> slots_;
+    std::shared_ptr<const Topology> topo_;
     std::string load_error_;
     std::atomic<uint64_t> version_{0};   // bumped when slot owners change
-    std::atomic<uint64_t> ups_{0};       // probes that found a master up
+    std::atomic<uint64_t> ups_{0};       // probes that found a server up
     std::atomic<bool> stale_{false};
     bool stop_ = false;
-    std::vector<redisContext*> watch_;   // by master id; maintenance thread only
+    std::vector<redisContext*> watch_;   // by server id; maintenance thread only
     std::thread thread_;
 };
 
-// A master's connection, this batch's commands and the replies its async
+// A route write; held while its master cannot take it.
+struct Held {
+    bool insert;
+    int32_t node_id;
+    uint32_t tree_node_id, num_blocks;
+};
+
+// A pipelined command. A route write keeps what it wrote, to be held again if
+// its reply never comes.
+struct Cmd {
+    Op op = Op::RHT_LOOKUP;   // set once sent without waiting
+    bool route = false;
+    uint64_t key = 0;
+    Held w{};
+};
+
+// A server's connection, this batch's commands and the replies its async
 // writes still owe.
 struct Node {
     redisContext* c = nullptr;
     uint32_t gen = 0;
     bool in_batch = false;   // in touched_: this batch has commands on c
     std::vector<int> tags;
+    std::vector<Cmd> cmds;   // parallel to tags
     size_t next = 0;
-    std::deque<Op> owed;
+    std::deque<Cmd> owed;
 };
 
-// n commands of op that got no successful reply from master m (-1: none).
+// n commands of op that got no successful reply from server m (-1: none).
 struct Lost {
     int m;
     Op op;
     uint64_t n;
 };
 
-// One caller's connections: one pipeline per master per batch, every master's
-// replies read under one deadline. A patient Conn (the writer) waits as long
-// as replies keep coming, so a busy master is not taken for a dead one.
+// One caller's connections: one pipeline per server per batch, every server's
+// replies read under one deadline. The writer waits as long as replies keep
+// coming, so a busy master is not taken for a dead one. A lookup Conn (reads)
+// also reads replicas, and a server it fails on is only marked slow.
 // Not thread-safe.
 class Conn {
 public:
     using OnReply = std::function<void(int tag, redisReply* r)>;
 
-    Conn(ClusterView& view, const RedisRhtConfig& cfg, bool patient)
-        : view_(view), timeout_ms_(cfg.timeout_ms), patient_(patient),
-          key_(cfg.key_prefix + std::string(16, '0')), slots_(view.slots()) {}
+    Conn(ClusterView& view, const RedisRhtConfig& cfg, bool reads)
+        : view_(view), reads_(reads),
+          timeout_ms_(reads ? cfg.timeout_ms : std::max(cfg.timeout_ms, kMinWaitMs)),
+          connect_ms_(std::max(cfg.timeout_ms, kMinWaitMs)),
+          key_(cfg.key_prefix + std::string(16, '0')), topo_(view.topology()) {}
 
     ~Conn() {
         for (Node& n : nodes_)
@@ -510,28 +611,34 @@ public:
     Conn(const Conn&) = delete;
     Conn& operator=(const Conn&) = delete;
 
-    // Takes the current slot map for the next batch.
-    void begin() { slots_ = view_.slots(); }
+    // Takes the current topology for the next batch.
+    void begin() { topo_ = view_.topology(); }
 
     const std::string& key() const { return key_; }
 
-    // The master serving k, whose Redis key is left in key(), or -1 with the
-    // op lost.
+    // The server to read k from, whose Redis key is left in key(): its master,
+    // or while that is down or slow the first replica that is neither. -1 with
+    // the lookup lost if none is reachable.
     int route(uint64_t k, Op op) {
         int m = owner(k);
+        auto ready = [&](int s) { return !view_.slow(s) && usable(s, op); };
         if (m < 0) view_.mark_stale();
-        if (m >= 0 && usable(m, op)) return m;
+        if (m >= 0 && ready(m)) return m;
+        if (m >= 0 && m < (int)topo_->replicas.size())
+            for (int r : topo_->replicas[m])
+                if (ready(r)) return r;
         lose(m, op, 1);
         return -1;
     }
 
-    // The master serving k in this batch's map, or -1; counts nothing.
+    // The master serving k in this batch's topology, or -1; counts nothing.
     int owner(uint64_t k) {
         put_hex16(&key_[key_.size() - 16], k);
-        return (*slots_)[key_slot(key_.data(), key_.size())];
+        return topo_->owner[key_slot(key_.data(), key_.size())];
     }
 
     bool down(int m) const { return view_.down(m); }
+    bool slow(int m) const { return view_.slow(m); }
 
     // Error replies read so far, and the last one.
     uint64_t errors() const { return errors_; }
@@ -552,7 +659,14 @@ public:
         return l;
     }
 
-    // Master m is up and connected. A connection that already carries
+    // Route writes that got no reply.
+    std::vector<std::pair<uint64_t, Held>> take_unanswered() {
+        std::vector<std::pair<uint64_t, Held>> u;
+        u.swap(unanswered_);
+        return u;
+    }
+
+    // Server m is up and connected. A connection that already carries
     // commands of this batch is kept.
     bool usable(int m, Op op) {
         if (view_.down(m)) return false;
@@ -563,9 +677,12 @@ public:
         if (!n.c) {
             auto t0 = Clock::now();
             std::string err;
-            n.c = open_conn(view_.endpoint(m), timeout_ms_, err);
+            n.c = open_conn(view_.endpoint(m), connect_ms_, reads_, err);
             if (!n.c) {
-                view_.failed(m, "connect", err, secs_since(t0));
+                if (reads_)
+                    view_.slow_reads(m);
+                else
+                    view_.failed(m, "connect", err, secs_since(t0));
                 return false;
             }
             n.gen = gen;
@@ -573,7 +690,8 @@ public:
         return true;
     }
 
-    void append(int m, int argc, const char** argv, const size_t* lens, int tag) {
+    void append(int m, int argc, const char** argv, const size_t* lens, int tag,
+                const Cmd& cmd = {}) {
         Node& n = nodes_[m];
         if (!n.in_batch) {
             n.in_batch = true;
@@ -581,6 +699,7 @@ public:
         }
         redisAppendCommandArgv(n.c, argc, argv, lens);
         n.tags.push_back(tag);
+        n.cmds.push_back(cmd);
     }
 
     // Sends this batch; with wait its replies go to on_reply, else they are
@@ -594,8 +713,7 @@ public:
                 Node& n = nodes_[m];
                 n.in_batch = false;
                 if (!n.c) {
-                    lose(m, op, n.tags.size());
-                    n.tags.clear();
+                    drop_batch(m, op);
                     continue;
                 }
                 int done = 0;
@@ -605,8 +723,12 @@ public:
                 } else if (wait) {
                     live.push_back(m);
                 } else {
-                    n.owed.insert(n.owed.end(), n.tags.size(), op);
+                    for (Cmd& x : n.cmds) {
+                        x.op = op;
+                        n.owed.push_back(x);
+                    }
                     n.tags.clear();
+                    n.cmds.clear();
                     absorb(m, op);
                     if (n.c && n.owed.size() > kMaxOwed) backlog.push_back(m);
                 }
@@ -630,7 +752,7 @@ public:
     }
 
     std::vector<int> masters() const {
-        std::vector<int> v(slots_->begin(), slots_->end());
+        std::vector<int> v(topo_->owner.begin(), topo_->owner.end());
         std::sort(v.begin(), v.end());
         v.erase(std::unique(v.begin(), v.end()), v.end());
         v.erase(std::remove(v.begin(), v.end(), -1), v.end());
@@ -643,23 +765,39 @@ private:
         return nodes_[m];
     }
 
-    // Drops m's connection; the commands it still owes replies to are lost.
+    // Drops m's connection with the commands that still owe their replies.
     void close(int m, Op op) {
         Node& n = nodes_[m];
-        for (Op o : n.owed) lose(m, o, 1);
-        if (n.next < n.tags.size()) lose(m, op, n.tags.size() - n.next);
+        for (const Cmd& x : n.owed) unanswered(m, x.op, x, true);
         n.owed.clear();
-        n.tags.clear();
-        n.next = 0;
+        drop_batch(m, op);
         redisFree(n.c);
         n.c = nullptr;
+    }
+
+    void drop_batch(int m, Op op) {
+        Node& n = nodes_[m];
+        for (size_t i = n.next; i < n.cmds.size(); i++) unanswered(m, op, n.cmds[i], true);
+        n.tags.clear();
+        n.cmds.clear();
+        n.next = 0;
+    }
+
+    // A command without a good reply: a route write goes back to the caller
+    // when `again`, anything else is lost.
+    void unanswered(int m, Op op, const Cmd& x, bool again) {
+        if (x.route && again) unanswered_.push_back({x.key, x.w});
+        else lose(m, op, 1);
     }
 
     void fail(int m, const char* what, Op op) {
         Node& n = nodes_[m];
         std::string err = n.c && n.c->err ? n.c->errstr : what;
         if (n.c) close(m, op);
-        view_.failed(m, what, err, secs_since(t0_));
+        if (reads_)
+            view_.slow_reads(m);
+        else
+            view_.failed(m, what, err, secs_since(t0_));
     }
 
     // The server closed m's connection (a restart, its idle timeout, CLIENT
@@ -669,7 +807,7 @@ private:
         pollfd p{n.c->fd, POLLIN | POLLRDHUP, 0};
         if (::poll(&p, 1, 0) <= 0 || !(p.revents & (POLLRDHUP | POLLHUP | POLLERR))) return false;
         while (!n.owed.empty() && redisBufferRead(n.c) == REDIS_OK &&
-               consume(m, n.owed.front(), nullptr) == 0) {}
+               consume(m, n.owed.front().op, nullptr) == 0) {}
         return true;
     }
 
@@ -697,19 +835,21 @@ private:
             replies_++;
             errors_ += err;
             if (err) last_error_.assign(r->str, r->len);
-            if (err && (!std::strncmp(r->str, "MOVED", 5) || !std::strncmp(r->str, "ASK", 3)))
-                view_.mark_stale();
+            bool moved = err && (!std::strncmp(r->str, "MOVED", 5) ||
+                                 !std::strncmp(r->str, "ASK", 3));
+            if (moved) view_.mark_stale();
             if (!n.owed.empty()) {
-                if (err) lose(m, n.owed.front(), 1);
+                if (err) unanswered(m, n.owed.front().op, n.owed.front(), moved);
                 n.owed.pop_front();
             } else {
                 if (!err && on_reply) on_reply(n.tags[n.next], r);
-                if (err) lose(m, op, 1);
+                if (err) unanswered(m, op, n.cmds[n.next], moved);
                 n.next++;
             }
             freeReplyObject(r);
         }
         n.tags.clear();
+        n.cmds.clear();
         n.next = 0;
         return 1;
     }
@@ -724,7 +864,7 @@ private:
                        live.end());
             if (live.empty()) return;
             auto now = Clock::now();
-            if (patient_ && replies_ != seen) {
+            if (!reads_ && replies_ != seen) {
                 seen = replies_;
                 deadline = now + std::chrono::milliseconds(timeout_ms_);
             }
@@ -747,13 +887,15 @@ private:
     }
 
     ClusterView& view_;
-    const int timeout_ms_;
-    const bool patient_;
+    const bool reads_;
+    const int timeout_ms_;   // reply deadline
+    const int connect_ms_;
     std::vector<Lost> lost_;
+    std::vector<std::pair<uint64_t, Held>> unanswered_;
     std::string last_error_;
     std::string key_;
-    std::shared_ptr<const ClusterView::SlotMap> slots_;
-    std::deque<Node> nodes_;   // by master id; references stay valid
+    std::shared_ptr<const Topology> topo_;
+    std::deque<Node> nodes_;   // by server id; references stay valid
     std::vector<int> touched_;
     uint64_t replies_ = 0, errors_ = 0;
     Clock::time_point t0_{};
@@ -771,7 +913,7 @@ public:
           view_(cfg, breaker_, who_,
                 cfg.routes ? ClusterView::Restarted([this](const std::vector<int>& s) { lost(s); })
                            : ClusterView::Restarted()),
-          writer_(view_, cfg, true) {
+          writer_(view_, cfg, false) {
         if (cfg_.routes) republisher_ = std::thread([this] { republish_loop(); });
     }
 
@@ -800,12 +942,10 @@ public:
                       std::vector<RHTValue>* results) override {
         std::unique_ptr<Conn> c = acquire();
         c->begin();
-        for (int i = 0; i < count; i++) {
-            results[i].clear();
-            int m = c->route(keys[i], Op::RHT_LOOKUP);
-            if (m >= 0) append_hgetall(*c, m, i);
-        }
-        c->send(Op::RHT_LOOKUP, true, [&](int i, redisReply* r) {
+        std::vector<int> at(count);
+        std::vector<char> got(count, 0);
+        auto on_reply = [&](int i, redisReply* r) {
+            got[i] = 1;
             if (r->type != REDIS_REPLY_ARRAY) return;
             for (size_t j = 0; j + 1 < r->elements; j += 2) {
                 redisReply* f = r->element[j];
@@ -814,7 +954,27 @@ public:
                     continue;
                 results[i].push_back({std::atoi(f->str), get_u32(v->str), get_u32(v->str + 4)});
             }
-        });
+        };
+        for (int i = 0; i < count; i++) {
+            results[i].clear();
+            if ((at[i] = c->route(keys[i], Op::RHT_LOOKUP)) >= 0) append_hgetall(*c, at[i], i);
+        }
+        c->send(Op::RHT_LOOKUP, true, on_reply);
+        // The lookups of a server that failed in this batch go to the next one once.
+        bool again = false;
+        for (int i = 0; i < count; i++) {
+            if (got[i] || at[i] < 0 || !(c->down(at[i]) || c->slow(at[i]))) continue;
+            int s = c->route(keys[i], Op::RHT_LOOKUP);
+            if (s >= 0 && s != at[i]) {
+                append_hgetall(*c, s, i);
+                again = true;
+            }
+            at[i] = s;
+        }
+        if (again) c->send(Op::RHT_LOOKUP, true, on_reply);
+        c->take_lost();   // counted per lookup instead, after the retry
+        for (int i = 0; i < count; i++)
+            if (!got[i]) c->lose(at[i] >= 0 ? at[i] : c->owner(keys[i]), Op::RHT_LOOKUP, 1);
         count_lost(*c);
         release(std::move(c));
     }
@@ -824,7 +984,7 @@ public:
         writer_.begin();
         replay(writer_);
         writer_.drain();
-        count_lost(writer_);
+        settle(writer_);
     }
 
     // Drops this rank's routes: the listed ones and those of writes still
@@ -834,15 +994,15 @@ public:
     // reset(), true if every route went.
     bool reset_rank(const RhtRemoveEntry* own, int count) {
         std::lock_guard<std::mutex> g(write_mu_);
+        writer_.begin();
+        writer_.drain();
+        settle(writer_);
         std::vector<RhtRemoveEntry> listed;
         if (count >= 0) {
             listed.assign(own, own + count);
             for (const auto& [key, h] : held_) listed.push_back({key, h.node_id, h.tree_node_id});
         }
         held_.clear();
-        writer_.begin();
-        writer_.drain();
-        count_lost(writer_);
         bool clean = count >= 0 ? remove_listed(listed.data(), (int)listed.size())
                                 : scan_remove(std::to_string(my_rank_));
         writer_.take_lost();
@@ -855,7 +1015,7 @@ public:
         std::lock_guard<std::mutex> g(write_mu_);
         writer_.begin();
         writer_.drain();
-        count_lost(writer_);
+        settle(writer_);
         bool clean = scan_remove("");
         writer_.take_lost();
         if (!clean) gave_up("clear");
@@ -889,12 +1049,6 @@ public:
     }
 
 private:
-    // A write that a down master could not take, sent once the key's owner is up.
-    struct Held {
-        bool insert;
-        int32_t node_id;
-        uint32_t tree_node_id, num_blocks;
-    };
     static constexpr size_t kMaxHeld = 200000;
 
     // The master to write key to, or -1 when it is down or unknown.
@@ -918,10 +1072,10 @@ private:
                 continue;
             }
             if (!held_.empty()) held_.erase(e[i].key);
-            append(w, m, h);
+            append(w, m, e[i].key, h);
         }
         w.send(op, false, nullptr);
-        count_lost(w);
+        settle(w);
     }
 
     static void append_hgetall(Conn& c, int m, int tag) {
@@ -930,23 +1084,24 @@ private:
         c.append(m, 2, argv, lens, tag);
     }
 
-    // Appends the write to the key whose name owner() or writable() left in w.
-    void append(Conn& w, int m, const Held& h) {
+    // Appends the write to key, whose name owner() or writable() left in w.
+    void append(Conn& w, int m, uint64_t key, const Held& h) {
         std::string field = std::to_string(h.node_id);
+        const Cmd cmd{Op::RHT_WRITE, true, key, h};
         if (h.insert) {
             char val[8];
             put_u32(val, h.tree_node_id);
             put_u32(val + 4, h.num_blocks);
             const char* argv[] = {"HSET", w.key().data(), field.c_str(), val};
             const size_t lens[] = {4, w.key().size(), field.size(), sizeof(val)};
-            w.append(m, 4, argv, lens, 0);
+            w.append(m, 4, argv, lens, 0, cmd);
         } else {
             char tnid[4];
             put_u32(tnid, h.tree_node_id);
             const char* argv[] = {"EVAL", kRemoveScript, "1", w.key().data(), field.c_str(), tnid};
             const size_t lens[] = {4, std::strlen(kRemoveScript), 1, w.key().size(),
                                    field.size(), sizeof(tnid)};
-            w.append(m, 6, argv, lens, 0);
+            w.append(m, 6, argv, lens, 0, cmd);
         }
     }
 
@@ -963,12 +1118,24 @@ private:
         for (const Lost& l : c.take_lost()) breaker_.skipped(l.m, l.op, l.n);
     }
 
-    // Sends the held writes whose master is up, once a master is back or the
-    // slot map changed. The tree decides whether each still holds: an insert
-    // goes out only while its node is live, a remove only while it is not, so
-    // the rank's processes agree in whatever order they send theirs.
+    // Holds the writes that got no reply again, unless a newer write of the key
+    // is held, and sends them with the next write.
+    void settle(Conn& w) {
+        for (const auto& [key, h] : w.take_unanswered()) {
+            if (held_.count(key)) continue;
+            hold(w, key, h, h.insert ? Op::RHT_WRITE : Op::RHT_REMOVE);
+            replay_now_ = true;
+        }
+        count_lost(w);
+    }
+
+    // Sends the held writes whose master is up, once a master is back, the slot
+    // map changed or a write got no reply. The tree decides whether each still
+    // holds: an insert goes out only while its node is live, a remove only while
+    // it is not, so the rank's processes agree in whatever order they send theirs.
     void replay(Conn& w) {
-        if (held_.empty() || view_.epoch() == replayed_) return;
+        if (held_.empty() || (!replay_now_ && view_.epoch() == replayed_)) return;
+        replay_now_ = false;
         replayed_ = view_.epoch();
         bool any = false;
         for (auto it = held_.begin(); it != held_.end();) {
@@ -979,7 +1146,7 @@ private:
                 continue;
             }
             if (!cfg_.live || cfg_.live(it->first, h.tree_node_id) == h.insert) {
-                append(w, m, h);
+                append(w, m, it->first, h);
                 any = true;
             }
             it = held_.erase(it);
@@ -1170,7 +1337,7 @@ private:
                 return c;
             }
         }
-        return std::make_unique<Conn>(view_, cfg_, false);
+        return std::make_unique<Conn>(view_, cfg_, true);
     }
 
     void release(std::unique_ptr<Conn> c) {
@@ -1192,6 +1359,7 @@ private:
     Conn writer_;
     std::unordered_map<uint64_t, Held> held_;   // under write_mu_
     uint64_t replayed_ = 0;
+    bool replay_now_ = false;
     std::mutex pool_mu_;
     std::vector<std::unique_ptr<Conn>> idle_;
     std::thread republisher_;
@@ -1215,6 +1383,9 @@ void warn_config(redisContext* c, const Endpoint& ep) {
     if (get("cluster-require-full-coverage") == "yes")
         fprintf(stderr, "[Redis RHT] %s: cluster-require-full-coverage yes; one failed "
                 "master stops every lookup\n", ep.str().c_str());
+    if (get("replica-serve-stale-data") == "no")
+        fprintf(stderr, "[Redis RHT] %s: replica-serve-stale-data no; replicas refuse lookups "
+                "while their master is down\n", ep.str().c_str());
 }
 
 } // namespace
@@ -1247,7 +1418,7 @@ std::string redis_rht_check(const RedisRhtConfig& cfg) {
     std::string why;
     for (const Endpoint& ep : seeds) {
         std::string err;
-        redisContext* c = open_conn(ep, std::max(cfg.timeout_ms, 1000), err);
+        redisContext* c = open_conn(ep, std::max(cfg.timeout_ms, 1000), false, err);
         if (!c) {
             why += ep.str() + ": " + err + "; ";
             continue;
