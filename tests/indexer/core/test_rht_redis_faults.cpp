@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cerrno>
 #include <chrono>
@@ -638,6 +639,121 @@ static void test_unacked_writes() {
     TEST_PASS();
 }
 
+// Keys whose Redis keys fall in master 0's starting slots, 0-5460.
+static std::vector<uint64_t> keys_of_master0(const std::string& prefix, int n) {
+    std::vector<uint64_t> keys(n);
+    uint64_t at = 1u << 20;
+    for (auto& k : keys) k = key_of(at = index_in_slots(prefix, 0, 5460, at + 1));
+    return keys;
+}
+
+// Four callers look up `keys` 8 at a time for secs seconds while `faults` runs;
+// the keys asked and found.
+static std::pair<long, long> look_up(RhtBackend& rht, const std::vector<uint64_t>& keys, double secs,
+                                     const std::function<void()>& faults) {
+    auto t0 = Clock::now();
+    std::atomic<long> asked{0}, found{0};
+    std::vector<std::thread> ts;
+    for (int t = 0; t < 4; t++)
+        ts.emplace_back([&, t] {
+            std::vector<uint64_t> k(8);
+            std::vector<std::vector<RHTValue>> res(8);
+            for (size_t i = t * 97; std::chrono::duration<double>(Clock::now() - t0).count() < secs;) {
+                for (auto& x : k) x = keys[i++ % keys.size()];
+                rht.lookup_batch(k.data(), 8, res.data());
+                asked += 8;
+                for (auto& r : res) found += !r.empty();
+            }
+        });
+    faults();
+    for (auto& t : ts) t.join();
+    return {asked.load(), found.load()};
+}
+
+static void stop_briefly(int node, int times, double every, double stop) {
+    for (int i = 0; i < times; i++) {
+        pause_for(every);
+        signal_nodes(SIGSTOP, node, 1);
+        pause_for(stop);
+        signal_nodes(SIGCONT, node, 1);
+    }
+}
+
+static void test_slow_master_alone() {
+    TEST_BEGIN("a master that is only slow is read while its replica cannot be");
+    for (int i = 0; i < 300 && !replica_synced(0); i++) pause_for(0.1);
+    const int r = replica_of(0);
+    assert(r >= 0);
+    PeerFaultCounters c{};
+    const std::string prefix = prefix_of("alone");
+    const std::vector<uint64_t> keys = keys_of_master0(prefix, 500);
+    auto rht = make_redis_rht({g_seeds, prefix, 15}, 1, &c);
+    std::vector<RhtInsertEntry> e(keys.size());
+    for (size_t i = 0; i < keys.size(); i++) e[i] = {keys[i], 1, (uint32_t)i, 4};
+    rht->insert_batch(e.data(), (int)e.size());
+    rht->flush();
+    signal_nodes(SIGSTOP, r, 1);
+    auto [asked, found] = look_up(*rht, keys, 4.0, [] { stop_briefly(0, 8, 0.4, 0.03); });
+    signal_nodes(SIGCONT, r, 1);
+    printf("  found %ld of %ld\n", found, asked);
+    assert(found >= asked * 0.8);
+    TEST_PASS();
+}
+
+static void test_resyncing_replica() {
+    TEST_BEGIN("a replica that rejoins after a failover is read only once it has synced");
+    for (int i = 0; i < 300 && !replica_synced(0); i++) pause_for(0.1);
+    const int r = replica_of(0);
+    assert(r >= 0);
+    PeerFaultCounters c{};
+    const std::string prefix = prefix_of("resync");
+    const std::vector<uint64_t> keys = keys_of_master0(prefix, 2000);
+    auto rht = make_redis_rht({g_seeds, prefix, 15}, 1, &c);
+    signal_nodes(SIGSTOP, 0, 1);
+    for (int i = 0; i < 200 && cli(r, "role").rfind("master", 0) != 0; i++) pause_for(0.1);
+    assert(cli(r, "role").rfind("master", 0) == 0);
+    // Written while node 0 hangs, more than r's backlog keeps: node 0 needs a full sync.
+    cli(r, "config set repl-backlog-size 16384");
+    std::vector<RhtInsertEntry> e(keys.size());
+    for (size_t i = 0; i < keys.size(); i++) e[i] = {keys[i], 1, (uint32_t)i, 4};
+    rht->insert_batch(e.data(), (int)e.size());
+    std::vector<std::vector<RHTValue>> res(keys.size());
+    long found = 0;
+    for (int t = 0; t < 200 && found < (long)keys.size(); t++) {
+        rht->flush();
+        rht->lookup_batch(keys.data(), (int)keys.size(), res.data());
+        found = std::count_if(res.begin(), res.end(), [](const auto& x) { return !x.empty(); });
+        if (found < (long)keys.size()) pause_for(0.1);
+    }
+    assert(found == (long)keys.size());
+    // Node 0 comes back as r's replica without these routes and waits out
+    // repl-diskless-sync-delay before its sync starts; r is too slow now and then.
+    const uint64_t lost0 = c.rht_lookups.load();
+    bool listed = false, behind = false;
+    signal_nodes(SIGCONT, 0, 1);
+    auto [asked, got] = look_up(*rht, keys, 4.0, [&] {
+        pause_for(1.0);
+        listed = cli(r, "cluster slots").find("\n" + std::to_string(g_port[0]) + "\n") != std::string::npos;
+        behind = replication(0).find("master_link_status:down") != std::string::npos;
+        stop_briefly(r, 8, 0.3, 0.03);
+    });
+    const long lost = (long)(c.rht_lookups.load() - lost0);
+    printf("  node 0 listed %d, behind %d; found %ld of %ld, %ld lost\n", listed, behind, got, asked, lost);
+    assert(listed && behind);
+    assert(asked - got == lost);
+    // Synced, node 0 answers while r hangs.
+    for (int i = 0; i < 300 && !replica_synced(r); i++) pause_for(0.1);
+    pause_for(1.5);
+    auto [asked2, got2] = look_up(*rht, keys, 1.5, [r] {
+        pause_for(0.2);
+        signal_nodes(SIGSTOP, r, 1);
+        pause_for(1.0);
+        signal_nodes(SIGCONT, r, 1);
+    });
+    assert(got2 == asked2);
+    TEST_PASS();
+}
+
 int main() {
     printf("=== test_rht_redis_faults ===\n\n");
     const char* bin = std::getenv("RADIXSHMEM_TEST_REDIS_BIN");
@@ -673,6 +789,8 @@ int main() {
     test_master_restart();
     test_failover();
     test_unacked_writes();
+    test_slow_master_alone();
+    test_resyncing_replica();   // leaves node 0 a replica
     stop_cluster();
     return tests_report();
 }

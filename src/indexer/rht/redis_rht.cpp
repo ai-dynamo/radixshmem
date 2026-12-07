@@ -196,7 +196,9 @@ struct Server {
     std::atomic<bool> down{false};
     std::atomic<uint32_t> gen{0};    // bumped each time the server goes down
     std::atomic<bool> slow{false};   // a lookup failed on it: read its replicas
+    std::atomic<bool> synced{false}; // a replica seen in sync since it was listed or restarted
     std::string run_id;              // last seen; maintenance thread only
+    std::string repl_run_id;         // as of the last sync check; maintenance thread only
     int slow_backoff_ms = 0;         // maintenance thread only; 0: PING it now
     Clock::time_point slow_next{};
 };
@@ -257,6 +259,7 @@ public:
     }
     bool down(int id) const { return servers_[id].down.load(std::memory_order_acquire); }
     bool slow(int id) const { return servers_[id].slow.load(std::memory_order_acquire); }
+    bool synced(int id) const { return servers_[id].synced.load(std::memory_order_acquire); }
     uint32_t generation(int id) const { return servers_[id].gen.load(std::memory_order_acquire); }
 
     // A request failed on server id: the first failure marks it down; only
@@ -269,8 +272,8 @@ public:
         mark_stale();   // a failover moves the slots
     }
 
-    // A lookup failed on server id: lookups go to its replicas until a PING,
-    // sent at once with a reload of the replica lists, finds it down or
+    // A lookup failed on server id: lookups go to its replicas in sync until a
+    // PING, sent at once with a reload of the replica lists, finds it down or
     // answering within their deadline.
     void slow_reads(int id) {
         if (servers_[id].slow.exchange(true, std::memory_order_acq_rel)) return;
@@ -287,7 +290,7 @@ public:
 
 private:
     void run() {
-        auto next_refresh = Clock::now(), next_watch = Clock::now();
+        auto next_refresh = Clock::now(), next_watch = Clock::now(), next_sync = Clock::now();
         auto next_reload = Clock::now() + std::chrono::seconds(30);
         int backoff_ms = 200;
         std::unique_lock<std::mutex> lk(mu_);
@@ -311,6 +314,11 @@ private:
             for (int id : down_serving(true))
                 if (breaker_.gate(id) == PeerBreaker::Gate::PROBE) probe(id);
             check_slow();
+            if (relisted_ || Clock::now() >= next_sync) {
+                relisted_ = false;
+                check_replicas();
+                next_sync = Clock::now() + std::chrono::seconds(1);
+            }
             if (restarted_ && Clock::now() >= next_watch) {
                 watch();
                 next_watch = Clock::now() + std::chrono::seconds(1);
@@ -358,6 +366,16 @@ private:
                             reps.push_back((int16_t)rid);
                     }
                 }
+                // A replica listed anew may still be waiting for its sync.
+                const std::shared_ptr<const Topology> old = topology();
+                for (size_t m = 0; m < t->replicas.size(); m++)
+                    for (int16_t rid : t->replicas[m])
+                        if (m >= old->replicas.size() ||
+                            std::find(old->replicas[m].begin(), old->replicas[m].end(), rid) ==
+                                old->replicas[m].end()) {
+                            servers_[rid].synced.store(false, std::memory_order_release);
+                            relisted_ = true;
+                        }
                 std::lock_guard<std::mutex> g(mu_);
                 if (t->owner != topo_->owner) version_.fetch_add(1, std::memory_order_acq_rel);
                 topo_ = std::move(t);
@@ -521,6 +539,55 @@ private:
         return !run_id.empty();
     }
 
+    // A replica is read once INFO shows its link to the master up. From when it
+    // is listed anew, restarts or starts a full sync it serves the data it had
+    // until that link is up again; a link merely down, as when the master died,
+    // leaves it read.
+    void check_replicas() {
+        const std::shared_ptr<const Topology> t = topology();
+        int n = count_.load(std::memory_order_acquire);
+        if ((int)watch_.size() < n) watch_.resize(n, nullptr);
+        for (const std::vector<int16_t>& reps : t->replicas)
+            for (int16_t id : reps) {
+                std::string run_id;
+                bool link_up = false, syncing = false;
+                if (down(id) || !replication_of(id, run_id, link_up, syncing)) continue;
+                Server& s = servers_[id];
+                bool synced = s.synced.load(std::memory_order_acquire) && run_id == s.repl_run_id;
+                s.repl_run_id = run_id;
+                if (syncing) synced = false;
+                else if (link_up) synced = true;
+                s.synced.store(synced, std::memory_order_release);
+            }
+    }
+
+    // Server id's run_id and replication link state, over its watch
+    // connection; false if it did not answer.
+    bool replication_of(int id, std::string& run_id, bool& link_up, bool& syncing) {
+        SigpipeBlock pipe;
+        redisContext*& c = watch_[id];
+        std::string err;
+        if (!c && !(c = open_conn(servers_[id].ep, timeout_ms_, false, err))) return false;
+        redisAppendCommand(c, "INFO server");
+        redisAppendCommand(c, "INFO replication");
+        redisReply* r[2] = {};
+        bool read = true;
+        for (redisReply*& x : r) read = read && redisGetReply(c, (void**)&x) == REDIS_OK;
+        if (read && r[0]->type == REDIS_REPLY_STRING && r[1]->type == REDIS_REPLY_STRING) {
+            if (const char* p = std::strstr(r[0]->str, "run_id:"))
+                run_id.assign(p + 7, std::strcspn(p + 7, "\r\n"));
+            link_up = std::strstr(r[1]->str, "master_link_status:up");
+            syncing = std::strstr(r[1]->str, "master_sync_in_progress:1");
+        }
+        for (redisReply* x : r)
+            if (x) freeReplyObject(x);
+        if (!read) {
+            redisFree(c);
+            c = nullptr;
+        }
+        return !run_id.empty();
+    }
+
     // Only the maintenance thread (and the constructor before it) adds servers.
     int id_of(const Endpoint& ep) {
         int n = count_.load(std::memory_order_relaxed);
@@ -548,6 +615,7 @@ private:
     std::atomic<uint64_t> version_{0};   // bumped when slot owners change
     std::atomic<uint64_t> ups_{0};       // probes that found a server up
     std::atomic<bool> stale_{false};
+    bool relisted_ = false;   // a refresh listed a replica anew; maintenance thread only
     bool stop_ = false;
     std::vector<redisContext*> watch_;   // by server id; maintenance thread only
     std::thread thread_;
@@ -617,16 +685,22 @@ public:
     const std::string& key() const { return key_; }
 
     // The server to read k from, whose Redis key is left in key(): its master,
-    // or while that is down or slow the first replica that is neither. -1 with
-    // the lookup lost if none is reachable.
+    // or while that is down or slow the first replica in sync that is neither,
+    // else the master if it is only slow. -1 with the lookup lost if none is
+    // reachable.
     int route(uint64_t k, Op op) {
         int m = owner(k);
-        auto ready = [&](int s) { return !view_.slow(s) && usable(s, op); };
-        if (m < 0) view_.mark_stale();
-        if (m >= 0 && ready(m)) return m;
-        if (m >= 0 && m < (int)topo_->replicas.size())
+        if (m < 0) {
+            view_.mark_stale();
+            lose(m, op, 1);
+            return -1;
+        }
+        const bool slow = view_.slow(m);
+        if (!slow && usable(m, op)) return m;
+        if (m < (int)topo_->replicas.size())
             for (int r : topo_->replicas[m])
-                if (ready(r)) return r;
+                if (view_.synced(r) && !view_.slow(r) && usable(r, op)) return r;
+        if (slow && usable(m, op)) return m;
         lose(m, op, 1);
         return -1;
     }
