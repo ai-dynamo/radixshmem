@@ -390,7 +390,7 @@ static void test_hung_cluster() {
         signal_nodes(SIGCONT, 0, kNodes);
     });
     assert(slowest_ms(calls) < 250);
-    assert(found_share(calls, 1.3, 2.4) == 0.0);
+    assert(found_share(calls, 1.3, 2.3) == 0.0);   // a lookup waits up to two deadlines
     assert(found_share(calls, 4.5, 5.0) == 1.0);
     TEST_PASS();
 }
@@ -640,9 +640,9 @@ static void test_unacked_writes() {
 }
 
 // Keys whose Redis keys fall in master 0's starting slots, 0-5460.
-static std::vector<uint64_t> keys_of_master0(const std::string& prefix, int n) {
+static std::vector<uint64_t> keys_of_master0(const std::string& prefix, int n, uint64_t from = 1u << 20) {
     std::vector<uint64_t> keys(n);
-    uint64_t at = 1u << 20;
+    uint64_t at = from;
     for (auto& k : keys) k = key_of(at = index_in_slots(prefix, 0, 5460, at + 1));
     return keys;
 }
@@ -700,20 +700,32 @@ static void test_slow_master_alone() {
     TEST_PASS();
 }
 
+static void insert_all(RhtBackend& rht, const std::vector<uint64_t>& keys) {
+    std::vector<RhtInsertEntry> e(keys.size());
+    for (size_t i = 0; i < keys.size(); i++) e[i] = {keys[i], 1, (uint32_t)i, 4};
+    rht.insert_batch(e.data(), (int)e.size());
+    rht.flush();
+}
+
 static void test_resyncing_replica() {
-    TEST_BEGIN("a replica that rejoins after a failover is read only once it has synced");
+    TEST_BEGIN("a replica that rejoins after a failover is read only once it has synced, or its master is down");
     for (int i = 0; i < 300 && !replica_synced(0); i++) pause_for(0.1);
     const int r = replica_of(0);
     assert(r >= 0);
     PeerFaultCounters c{};
     const std::string prefix = prefix_of("resync");
     const std::vector<uint64_t> keys = keys_of_master0(prefix, 2000);
+    const std::vector<uint64_t> old = keys_of_master0(prefix, 500, 1u << 30);   // node 0 keeps these
     auto rht = make_redis_rht({g_seeds, prefix, 15}, 1, &c);
+    insert_all(*rht, old);
+    for (int i = 0; i < 300 && !replica_synced(0); i++) pause_for(0.1);
     signal_nodes(SIGSTOP, 0, 1);
     for (int i = 0; i < 200 && cli(r, "role").rfind("master", 0) != 0; i++) pause_for(0.1);
     assert(cli(r, "role").rfind("master", 0) == 0);
-    // Written while node 0 hangs, more than r's backlog keeps: node 0 needs a full sync.
+    // Written while node 0 hangs, more than r's backlog keeps: node 0 needs a
+    // full sync, which then waits 10 s.
     cli(r, "config set repl-backlog-size 16384");
+    cli(r, "config set repl-diskless-sync-delay 10");
     std::vector<RhtInsertEntry> e(keys.size());
     for (size_t i = 0; i < keys.size(); i++) e[i] = {keys[i], 1, (uint32_t)i, 4};
     rht->insert_batch(e.data(), (int)e.size());
@@ -726,21 +738,31 @@ static void test_resyncing_replica() {
         if (found < (long)keys.size()) pause_for(0.1);
     }
     assert(found == (long)keys.size());
-    // Node 0 comes back as r's replica without these routes and waits out
-    // repl-diskless-sync-delay before its sync starts; r is too slow now and then.
+    // Node 0 comes back as r's replica without these routes and waits for its
+    // sync; r is too slow now and then, and then hangs.
     const uint64_t lost0 = c.rht_lookups.load();
     bool listed = false, behind = false;
     signal_nodes(SIGCONT, 0, 1);
-    auto [asked, got] = look_up(*rht, keys, 4.0, [&] {
+    auto [asked, got] = look_up(*rht, keys, 3.0, [&] {
         pause_for(1.0);
         listed = cli(r, "cluster slots").find("\n" + std::to_string(g_port[0]) + "\n") != std::string::npos;
         behind = replication(0).find("master_link_status:down") != std::string::npos;
-        stop_briefly(r, 8, 0.3, 0.03);
+        stop_briefly(r, 6, 0.3, 0.03);
     });
     const long lost = (long)(c.rht_lookups.load() - lost0);
-    printf("  node 0 listed %d, behind %d; found %ld of %ld, %ld lost\n", listed, behind, got, asked, lost);
+    // With r down, node 0 answers with what it has.
+    auto [asked_old, got_old] = look_up(*rht, old, 2.0, [&] {
+        pause_for(0.2);
+        signal_nodes(SIGSTOP, r, 1);
+        pause_for(1.5);
+        behind = behind && replication(0).find("master_link_status:down") != std::string::npos;
+        signal_nodes(SIGCONT, r, 1);
+    });
+    printf("  node 0 listed %d, behind %d; found %ld of %ld, %ld lost; with r down %ld of %ld\n", listed,
+           behind, got, asked, lost, got_old, asked_old);
     assert(listed && behind);
     assert(asked - got == lost);
+    assert(got_old >= asked_old / 2);
     // Synced, node 0 answers while r hangs.
     for (int i = 0; i < 300 && !replica_synced(r); i++) pause_for(0.1);
     pause_for(1.5);
@@ -751,6 +773,35 @@ static void test_resyncing_replica() {
         signal_nodes(SIGCONT, r, 1);
     });
     assert(got2 == asked2);
+    cli(r, "config set repl-diskless-sync-delay 5");
+    TEST_PASS();
+}
+
+static void test_slow_replica_of_down_master() {
+    TEST_BEGIN("while a master is down, its replica in sync is read even when it is slow");
+    const std::string info = replication(0);   // node 0 is a replica since the test above
+    const size_t p = info.find("master_port:");
+    assert(p != std::string::npos);
+    int m = -1;
+    for (int n = 0; n < kNodes; n++)
+        if (g_port[n] == std::atoi(info.c_str() + p + 12)) m = n;
+    assert(m >= 0);
+    PeerFaultCounters c{};
+    const std::string prefix = prefix_of("slowreplica");
+    const std::vector<uint64_t> keys = keys_of_master0(prefix, 500);
+    auto rht = make_redis_rht({g_seeds, prefix, 15}, 1, &c);
+    insert_all(*rht, keys);
+    for (int i = 0; i < 300 && !replica_synced(m); i++) pause_for(0.1);
+    pause_for(1.5);
+    auto [asked, found] = look_up(*rht, keys, 3.5, [m] {
+        pause_for(0.3);
+        signal_nodes(SIGSTOP, m, 1);
+        pause_for(0.5);
+        stop_briefly(0, 6, 0.3, 0.03);
+        signal_nodes(SIGCONT, m, 1);
+    });
+    printf("  found %ld of %ld\n", found, asked);
+    assert(found >= asked * 0.8);
     TEST_PASS();
 }
 
@@ -791,6 +842,7 @@ int main() {
     test_unacked_writes();
     test_slow_master_alone();
     test_resyncing_replica();   // leaves node 0 a replica
+    test_slow_replica_of_down_master();
     stop_cluster();
     return tests_report();
 }

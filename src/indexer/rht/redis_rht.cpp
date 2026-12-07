@@ -642,6 +642,7 @@ struct Cmd {
 struct Node {
     redisContext* c = nullptr;
     uint32_t gen = 0;
+    uint64_t failed_in = 0;  // the lookup batch it last failed in
     bool in_batch = false;   // in touched_: this batch has commands on c
     std::vector<int> tags;
     std::vector<Cmd> cmds;   // parallel to tags
@@ -680,14 +681,18 @@ public:
     Conn& operator=(const Conn&) = delete;
 
     // Takes the current topology for the next batch.
-    void begin() { topo_ = view_.topology(); }
+    void begin() {
+        topo_ = view_.topology();
+        batch_++;
+    }
 
     const std::string& key() const { return key_; }
 
     // The server to read k from, whose Redis key is left in key(): its master,
     // or while that is down or slow the first replica in sync that is neither,
-    // else the master if it is only slow. -1 with the lookup lost if none is
-    // reachable.
+    // else the master if it is only slow, else a replica in sync but slow.
+    // With the master down, last a replica that is behind (a miss there costs
+    // no more than a lost lookup). -1 with the lookup lost if none is reachable.
     int route(uint64_t k, Op op) {
         int m = owner(k);
         if (m < 0) {
@@ -695,12 +700,17 @@ public:
             lose(m, op, 1);
             return -1;
         }
+        static const std::vector<int16_t> none;
+        const std::vector<int16_t>& reps = m < (int)topo_->replicas.size() ? topo_->replicas[m] : none;
         const bool slow = view_.slow(m);
         if (!slow && usable(m, op)) return m;
-        if (m < (int)topo_->replicas.size())
-            for (int r : topo_->replicas[m])
-                if (view_.synced(r) && !view_.slow(r) && usable(r, op)) return r;
+        for (int r : reps)
+            if (view_.synced(r) && !view_.slow(r) && usable(r, op)) return r;
         if (slow && usable(m, op)) return m;
+        for (int r : reps)
+            if (view_.synced(r) && usable(r, op)) return r;
+        for (int r : reps)
+            if (view_.down(m) && !view_.slow(r) && usable(r, op)) return r;
         lose(m, op, 1);
         return -1;
     }
@@ -741,11 +751,13 @@ public:
     }
 
     // Server m is up and connected. A connection that already carries
-    // commands of this batch is kept.
+    // commands of this batch is kept; lookups do not try a server again in the
+    // batch it failed in.
     bool usable(int m, Op op) {
         if (view_.down(m)) return false;
         Node& n = node(m);
         if (n.c && n.in_batch) return true;
+        if (reads_ && n.failed_in == batch_) return false;
         uint32_t gen = view_.generation(m);
         if (n.c && (n.gen != gen || hung_up(m)) && n.c) close(m, op);   // stale or closed by the server
         if (!n.c) {
@@ -753,10 +765,12 @@ public:
             std::string err;
             n.c = open_conn(view_.endpoint(m), connect_ms_, reads_, err);
             if (!n.c) {
-                if (reads_)
+                if (reads_) {
+                    n.failed_in = batch_;
                     view_.slow_reads(m);
-                else
+                } else {
                     view_.failed(m, "connect", err, secs_since(t0));
+                }
                 return false;
             }
             n.gen = gen;
@@ -868,10 +882,12 @@ private:
         Node& n = nodes_[m];
         std::string err = n.c && n.c->err ? n.c->errstr : what;
         if (n.c) close(m, op);
-        if (reads_)
+        if (reads_) {
+            n.failed_in = batch_;
             view_.slow_reads(m);
-        else
+        } else {
             view_.failed(m, what, err, secs_since(t0_));
+        }
     }
 
     // The server closed m's connection (a restart, its idle timeout, CLIENT
@@ -971,7 +987,7 @@ private:
     std::shared_ptr<const Topology> topo_;
     std::deque<Node> nodes_;   // by server id; references stay valid
     std::vector<int> touched_;
-    uint64_t replies_ = 0, errors_ = 0;
+    uint64_t replies_ = 0, errors_ = 0, batch_ = 0;
     Clock::time_point t0_{};
 };
 
