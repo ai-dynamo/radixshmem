@@ -52,8 +52,9 @@ def item(op=XFER_WRITE):
     return 1, int(FULL), [5, 6], [10, 11], op
 
 
-def run(jobs, plans):
-    srv = RadixServer(ServerConfig(name="/py_tj"))
+def run(jobs, plans, srv=None):
+    if srv is None:
+        srv = RadixServer(ServerConfig(name="/py_tj"))
     srv._xfer = FakeXfer(plans)
     for ticket, job in enumerate(jobs, start=1):
         job.ticket, job.segs = ticket, ["seg"] * len(job.items)
@@ -86,6 +87,117 @@ def test_a_transfer_is_in_flight_exactly_while_the_engine_keeps_it():
         srv._xfer.handles[h][1] = OK
     srv._reap()
     assert srv._zombies == []
+
+
+class Generation:
+    def __init__(self):
+        self.n = 1
+
+    def reset_generation(self):
+        return self.n
+
+
+def adopting(job):
+    job.adopt = True
+    srv = RadixServer(ServerConfig(name="/py_tj_adopt"))
+    srv._index, srv._iclient = Generation(), StubIndex()
+    srv._iclient.gen = srv._index
+    return srv
+
+
+def test_a_released_zombie_returns_the_slots_it_was_reading_into():
+    S, EBUSY, OK = _data.XferState, _data.XFER_EBUSY, _data.XFER_OK
+    job = _Job([item(XFER_READ) for _ in range(3)], time.monotonic() + 0.3)
+    srv = run([job], [(S.FAILED, EBUSY), (S.PENDING, EBUSY), (S.FAILED, OK)], adopting(job))
+    assert [r[3] for r in job.replies] == [XFER_IN_FLIGHT, XFER_IN_FLIGHT, str(S.FAILED)]
+    srv._reap()
+    assert srv._iclient.log == [] and sorted(srv._zombies) == [1, 2]
+    srv._xfer.handles[2][1] = OK
+    srv._reap()
+    assert srv._iclient.log == [("local recycle", FULL, [10, 11])] and srv._zombies == [1]
+    srv._xfer.handles[1][1] = _data.XFER_ENOENT
+    srv._reap()
+    assert srv._iclient.log == [("local recycle", FULL, [10, 11])] * 2
+    assert srv._zombies == [] and srv._orphans == {}
+
+
+def test_a_zombie_keeps_its_slots_on_backend_errors_and_drops_them_after_a_reset():
+    S, OK = _data.XferState, _data.XFER_OK
+    job = _Job([item(XFER_READ)], time.monotonic() + 5)
+    srv = run([job], [(S.FAILED, _data.XFER_EBACKEND)], adopting(job))
+    assert job.replies[0][3] == XFER_IN_FLIGHT and srv._zombies == [1]
+    srv._index.n += 1
+    srv._xfer.handles[1][1] = OK
+    srv._reap()
+    assert srv._iclient.log == [] and srv._zombies == [] and srv._orphans == {}
+
+
+def test_a_caller_that_keeps_its_slots_gets_nothing_recycled():
+    S, EBUSY, OK = _data.XferState, _data.XFER_EBUSY, _data.XFER_OK
+    job = _Job([item(XFER_READ)], time.monotonic() + 5)
+    srv = adopting(job)
+    job.adopt = False
+    srv = run([job], [(S.FAILED, EBUSY)], srv)
+    srv._xfer.handles[1][1] = OK
+    srv._reap()
+    assert srv._iclient.log == [] and srv._zombies == [] and srv._orphans == {}
+
+
+def test_a_released_zombie_push_leaves_the_reserved_slots_to_the_target():
+    S, EBUSY, OK = _data.XferState, _data.XFER_EBUSY, _data.XFER_OK
+    job = _Job([item(XFER_WRITE)], time.monotonic() + 5)
+    srv = run([job], [(S.FAILED, EBUSY)], adopting(job))
+    assert job.replies[0][3] == XFER_IN_FLIGHT and srv._zombies == [1] and srv._orphans == {}
+    srv._xfer.handles[1][1] = OK
+    srv._reap()
+    assert srv._iclient.log == [] and srv._zombies == []
+
+
+class PeerXfer:
+    def __init__(self):
+        self.log = []
+
+    def attach_peer(self, seg, layout):
+        self.log.append(("attach", seg))
+        return _data.XFER_OK, None
+
+    def detach_peer(self, seg):
+        self.log.append(("detach", seg))
+        return _data.XFER_OK
+
+
+def peer_server(instances, published):
+    srv = RadixServer(ServerConfig(name="/py_tj_peer"))
+    srv._index, srv._iclient, srv._xfer = SimpleNamespace(rank=lambda: 0), StubIndex(), PeerXfer()
+    srv._iclient.instances = instances
+    srv._dreg = SimpleNamespace(node_of_rank=lambda rank: f"node{rank}",
+                                lookup=lambda node, gen: SimpleNamespace(segment=published["segment"],
+                                                                         layout=lambda: None))
+    return srv
+
+
+def test_a_restarted_peer_is_opened_anew_for_the_items_of_its_new_run():
+    instances, published = {1: 7}, {"segment": "old"}
+    srv = peer_server(instances, published)
+    assert srv._peer(1, 7) == "old" and srv._peer(1, 7) == "old"
+    instances[1], published["segment"] = 8, "new"
+    with pytest.raises(LookupError):
+        srv._peer(1, 7)   # slots the old run handed out
+    assert srv._peer(1, 8) == "new"
+    assert srv._xfer.log == [("attach", "old"), ("detach", "old"), ("attach", "new")]
+    instances[1] = 0      # it left
+    with pytest.raises(LookupError):
+        srv._peer(1, 8)
+
+
+def test_an_item_that_names_no_run_fails_once_its_peer_restarted():
+    instances, published = {1: 7}, {"segment": "old"}
+    srv = peer_server(instances, published)
+    assert srv._peer(1) == "old"
+    instances[1], published["segment"] = 8, "new"
+    with pytest.raises(LookupError):
+        srv._peer(1)      # its slots may be the old run's
+    assert srv._peer(1) == "new" and srv._xfer.log == [("attach", "old"), ("attach", "new")]
 
 
 def test_teardown_releases_zombies_and_unregisters_the_store():
@@ -124,6 +236,7 @@ class StubIndex:
         self.status, self.full_error, self.run_errors = status, full_error, run_errors or {}
         self.alloc = alloc
         self.log, self.allocs = [], []
+        self.gen, self.instances = None, {}
 
     def remote_query(self, rank, hashes, lock, update_meta):
         return SimpleNamespace(status=0, total_hit_length=self.hit,
@@ -154,6 +267,13 @@ class StubIndex:
 
     def recycle_slots(self, slots, kind):
         self.log.append(("local recycle", kind, [int(x) for x in slots]))
+
+    def recycle_slots_if(self, generation, slots, kind):
+        if self.gen is None or self.gen.reset_generation() == generation:
+            self.recycle_slots(slots, kind)
+
+    def peer_instance(self, rank):
+        return self.instances.get(rank, 0)
 
 
 class StubTransport:
@@ -666,7 +786,8 @@ def test_dedup_writes_report_each_outcome():
     wid_of = {5: 1, 6: 2, 8: 3, 9: 4, 10: 5}
     issued = {}
 
-    def submit(items, timeout_ms):
+    def submit(items, timeout_ms, adopt):
+        assert adopt is False
         wid = wid_of[items[0][2][0]]
         if wid == 3:
             raise RuntimeError("server busy")
@@ -699,7 +820,8 @@ def test_dedup_writes_stop_late_and_off_on_pop_error():
         stop.set()
         return {"done": {}, "unknown": []}
 
-    RadixServer._dedup_write_loop(SimpleNamespace(submit=lambda items, ms: 1, wait_any=wait_any), index, stop)
+    RadixServer._dedup_write_loop(SimpleNamespace(submit=lambda items, ms, adopt: 1, wait_any=wait_any),
+                                  index, stop)
     assert index.done == {1: 2}
 
     broken = WriteQueue([], threading.Event(), fail_pop=True)

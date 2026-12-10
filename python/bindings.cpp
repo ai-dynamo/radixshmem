@@ -343,6 +343,7 @@ PYBIND11_MODULE(_core, m) {
             if (!r.mamba) return py::none();
             return py::make_tuple(r.mamba->source_rank, r.mamba->slot_id);
         })
+        .def_readonly("remote_instance",   &ComponentQueryResult::remote_instance)
         .def_readonly("rdma_read_count",   &ComponentQueryResult::rdma_read_count)
         .def_readonly("rdma_atomic_count", &ComponentQueryResult::rdma_atomic_count)
         .def_property_readonly("finalize",
@@ -698,6 +699,15 @@ PYBIND11_MODULE(_core, m) {
             py::gil_scoped_release rel;
             c.recycle_slots(ptr, len, component);
         }, py::arg("slots"), py::arg("component") = ComponentType::FULL)
+        .def("recycle_slots_if", [](RadixClient& c, uint64_t generation, py::array_t<int32_t> slots,
+                                    ComponentType component) {
+            auto [ptr, len] = npy_1d(slots, "slots");
+            py::gil_scoped_release rel;
+            c.recycle_slots_if(generation, ptr, len, component);
+        }, py::arg("generation"), py::arg("slots"), py::arg("component") = ComponentType::FULL,
+           "recycle_slots, only while the tree's reset generation is still `generation`.")
+        .def("peer_instance", &RadixClient::peer_instance, py::arg("rank"),
+             "The instance id `rank` registered with; 0 while it is down or unknown.")
 
         .def("reset", &RadixClient::reset,
              py::call_guard<py::gil_scoped_release>(),

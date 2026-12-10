@@ -180,6 +180,11 @@ public:
     struct EvictedKey { uint64_t first_hash; uint32_t tree_node_id; };
     void remove_evicted_from_rht(const EvictedKey* entries, int count);
 
+    // recycle_slots while the tree's reset_generation() is still `generation`, checked under its lock.
+    void recycle_slots_if(uint64_t generation, const int32_t* slots, int num, ComponentType component);
+    // The instance id `rank` registered with; 0 while it is down or unknown.
+    uint64_t peer_instance(int rank) const;
+
     // Remote ops are rank-first and stateless from the caller's view: the client
     // opens/reuses one cached session per rank internally. An illegal rank yields
     // BAD_TARGET / REMOTE_FAILED in the op result (never throws).

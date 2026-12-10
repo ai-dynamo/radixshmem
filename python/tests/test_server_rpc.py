@@ -457,6 +457,7 @@ class _Q:
 
     status = 0
     swa_source_rank, swa_slots, mamba = -1, np.empty(0, np.int32), None
+    remote_instance = 0
 
     def __init__(self, local, remote_off, remote_slots, common_hit):
         self.full_fragments = [(0, 0, local), (7, remote_off, remote_slots)]
@@ -676,7 +677,7 @@ def test_server_jobs_complete_timeout_busy_and_expire(cfg):
     srv = up(c, geometry())
     try:
         x = _Xfer(_data)
-        srv._xfer, srv._peers = x, {7: "peer"}
+        srv._xfer, srv._peers = x, {7: ("peer", 0)}
         item = (7, 0, [1, 2], [3, 4])
 
         def collect(tickets, timeout=2.0):
@@ -722,7 +723,7 @@ def test_transfer_log_writes_one_line_per_transfer_that_moved_data(cfg, tmp_path
     srv = up(c, geometry())
     try:
         x = _Xfer(_data)
-        srv._xfer, srv._peers = x, {7: "peer"}
+        srv._xfer, srv._peers = x, {7: ("peer", 0)}
         item = (7, 0, [1, 2], [3, 4])
 
         def collect(t, timeout=2.0):

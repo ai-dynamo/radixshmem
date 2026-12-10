@@ -757,6 +757,7 @@ ComponentQueryResult RadixClient::query_components_remote_from(
     const int L = r.hit_length;
     const int c = std::min(f, L);
     result.common_hit = L;
+    result.remote_instance = r.pin.source_instance;
     if ((component_mask & COMPONENT_MASK_FULL) != 0) {
         if (c > 0 && !result.full_fragments.empty())
             result.full_fragments[0].slot_ids.resize((size_t)c);
@@ -793,6 +794,20 @@ void RadixClient::recycle_slots(const int32_t* slots, int num,
             "RadixClient::recycle_slots: no local tree (observer client)");
     require_writable("recycle_slots");
     local_->recycle_slots(slots, num, component);
+}
+
+void RadixClient::recycle_slots_if(uint64_t generation, const int32_t* slots, int num,
+                                   ComponentType component) {
+    if (!local_)
+        throw std::runtime_error(
+            "RadixClient::recycle_slots_if: no local tree (observer client)");
+    require_writable("recycle_slots_if");
+    local_->tree().recycle_slots_if(generation, slots, num, component, false);
+}
+
+uint64_t RadixClient::peer_instance(int rank) const {
+    PeerEntry e;
+    return peer_reg_ && peer_reg_->entry(rank, e) ? e.instance_id : 0;
 }
 
 void RadixClient::reset() {

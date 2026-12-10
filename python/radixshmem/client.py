@@ -42,9 +42,11 @@ MODE_CLOSED = "closed"
 
 _ATTACH_TIMEOUT_MS = 30000          # a ready server's SlotStore is complete; attach never spins long
 
-# (peer_rank, kind, remote_slots, local_slots[, op]) -> (ok, bytes, descriptors, error).
-# op is XFER_READ ("r", the default: peer -> local) or XFER_WRITE ("w": local -> peer).
-TransferItem = Union[Tuple[int, int, List[int], List[int]], Tuple[int, int, List[int], List[int], str]]
+# (peer_rank, kind, remote_slots, local_slots[, op[, instance]]) -> (ok, bytes, descriptors, error).
+# op is XFER_READ ("r", the default: peer -> local) or XFER_WRITE ("w": local -> peer); instance is the
+# peer run whose slots these are (a query's remote_instance), 0 when unknown.
+TransferItem = Union[Tuple[int, int, List[int], List[int]], Tuple[int, int, List[int], List[int], str],
+                     Tuple[int, int, List[int], List[int], str, int]]
 XFER_READ, XFER_WRITE = "r", "w"
 XFER_IN_FLIGHT = "in flight"
 CLIENT_CLOSED = "client closed"
@@ -216,7 +218,7 @@ class _Rpc:
 
     def submit(self, items, timeout_ms) -> int:
         req = {"items": [[int(it[0]), int(it[1]), [int(x) for x in it[2]], [int(x) for x in it[3]],
-                          *it[4:5]] for it in items], "timeout_ms": int(timeout_ms)}
+                          *it[4:5], *(int(x) for x in it[5:6])] for it in items], "timeout_ms": int(timeout_ms)}
         return int(self._stub.call("Submit", req, timeout=30)["ticket"])
 
     def wait_any(self, tickets, timeout_ms) -> Dict[str, Any]:
@@ -680,6 +682,7 @@ class RadixClient:
 
     def _stage(self, job: PullJob, hit: int) -> int:
         q, me = job._q, int(self._index.rank())
+        inst = int(q.remote_instance)   # every remote piece comes from the one rank that answered
         remote = [(int(r), int(o), np.asarray(s, dtype=np.int32))
                   for r, o, s in q.full_fragments if r >= 0 and r != me]
         job.local_hit = int(remote[0][1]) if remote else hit
@@ -690,13 +693,13 @@ class RadixClient:
                 self._recycle(st, FULL)
                 self.staging_shortfalls += 1
                 return off
-            job._items.append((job._src, int(FULL), rs.tolist(), st.tolist()))
+            job._items.append((job._src, int(FULL), rs.tolist(), st.tolist(), XFER_READ, inst))
             job._staged[FULL] = (off, st)
         swa_rank, swa = int(q.swa_source_rank), np.asarray(q.swa_slots, dtype=np.int32)
         if len(swa) and swa_rank >= 0 and swa_rank != me:
             st = self._index.allocate_slots(len(swa), SWA)
             if len(st) == len(swa):
-                job._items.append((swa_rank, int(SWA), swa.tolist(), st.tolist()))
+                job._items.append((swa_rank, int(SWA), swa.tolist(), st.tolist(), XFER_READ, inst))
                 job._staged[SWA] = (0, st)
             else:
                 self._recycle(st, SWA)
@@ -706,7 +709,7 @@ class RadixClient:
         if mamba is not None and int(mamba[0]) >= 0 and int(mamba[0]) != me:
             st = self._index.allocate_slots(1, MAMBA)
             if len(st) == 1:
-                job._items.append((int(mamba[0]), int(MAMBA), [int(mamba[1])], st.tolist()))
+                job._items.append((int(mamba[0]), int(MAMBA), [int(mamba[1])], st.tolist(), XFER_READ, inst))
                 job._staged[MAMBA] = (0, st)
             else:
                 self._recycle(st, MAMBA)
@@ -715,8 +718,8 @@ class RadixClient:
         return hit
 
     def _complete(self, job: PullJob, replies: Sequence[TransferReply]) -> None:
-        ok = {ComponentType(k): rep[0] for (_, k, _, _), rep in zip(job._items, replies)}
-        late = {ComponentType(k) for (_, k, _, _), rep in zip(job._items, replies) if rep[3] == XFER_IN_FLIGHT}
+        ok = {ComponentType(it[1]): rep[0] for it, rep in zip(job._items, replies)}
+        late = {ComponentType(it[1]) for it, rep in zip(job._items, replies) if rep[3] == XFER_IN_FLIGHT}
         self.transfer_failures += sum(not v for v in ok.values())
         job._q.finalize()   # unpinned parent absorbs the promoted leaf; an evicted prefix fails the insert (slots auto-recycled)
         hit, pulled, nbytes = job._hit, 0, 0

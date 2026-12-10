@@ -4,7 +4,10 @@
 """Two radix-server processes on one host, each owning index + SlotStore +
 transfer engine; a client configures node0, node1 takes the geometry from
 etcd, then a client on node1 pulls node0's blocks with concurrent
-pull_async() jobs.
+pull_async() jobs. Then node0 is killed between node1's query and its read:
+the failed read must hand node1's staging slots back. Last, node0 restarts
+(twice) under its name: node1's first pull from each new run reads the new
+data segment, not the one it opened before.
 
     python3 test_p2p_pull.py [--index-dev mlx5_bond_0] [--transfer-dev mlx5_bond_0] [--gid-idx 3]
 
@@ -39,7 +42,7 @@ def _pattern(k: int, i: int) -> bytes:
     return (struct.pack("<i", k * 1000 + i * 7 + 3) * (SLOT_BYTES // 4))[:SLOT_BYTES]
 
 
-def client_main(role: str, endpoint: str) -> int:
+def client_main(role: str, endpoint: str, gate: str = "") -> int:
     import numpy as np
     import radixshmem
 
@@ -57,6 +60,48 @@ def client_main(role: str, endpoint: str) -> int:
             errors.add(str(c.insert(h, slots).error))
         c.flush()
         out["insert_errors"] = sorted(errors)
+    elif role == "scattered":
+        slots = c.allocate_slots(2 * PREFIX_LEN)    # every other slot: a read of it is many ranges
+        c.recycle_slots(np.ascontiguousarray(slots[1::2]))
+        out["insert_errors"] = [str(c.insert(_doomed_hashes(), np.ascontiguousarray(slots[::2])).error)]
+        c.flush()
+    elif role == "doomed":
+        submit, complete, errors = c._t.submit, c._complete, []
+
+        def gated(items, timeout_ms):
+            open(gate + ".submit", "w").close()
+            while not os.path.exists(gate + ".killed"):
+                time.sleep(0.05)
+            return submit(items, timeout_ms)
+
+        def recorded(job, replies):
+            errors.extend(rep[3] for rep in replies)
+            complete(job, replies)
+
+        c._t.submit, c._complete = gated, recorded
+        job = c.pull_async(_doomed_hashes())
+        r = job.wait(120)
+        r.finalize()
+        health, deadline = -1, time.monotonic() + 60
+        while health != 0 and time.monotonic() < deadline:
+            time.sleep(0.5)
+            health = int(c.check_health())
+        out.update(planned=job.planned_hit, hit=r.common_hit, errors=errors, health=health,
+                   report=c.health_report().describe().strip())
+    elif role.startswith("rewriter:"):   # a prefix on the restarted node's new run
+        base = int(role.split(":")[1])
+        slots = c.allocate_slots(PREFIX_LEN)
+        for i, s in enumerate(slots):
+            c.slot_view(int(s))[:] = _pattern(base, i)
+        out["insert_errors"] = [str(c.insert(_restart_hashes(base), slots).error)]
+        c.flush()
+    elif role.startswith("first_pull:"):
+        base = int(role.split(":")[1])
+        t0 = time.monotonic()
+        r = c.pull_async(_restart_hashes(base)).wait(60)
+        out.update(secs=time.monotonic() - t0, hit=r.common_hit, remote_blocks=r.remote_blocks,
+                   bytes_ok=sum(bytes(c.slot_view(int(s))) == _pattern(base, i) for i, s in enumerate(r.full_slots)))
+        r.finalize()
     elif role == "reader":
         jobs = [c.pull_async(h) for h in hs]
         results = [j.wait(120) for j in jobs]
@@ -80,6 +125,20 @@ def client_main(role: str, endpoint: str) -> int:
     print("RESULT " + json.dumps(out), flush=True)
     c.close()
     return 0
+
+
+def _restart_hashes(base):
+    import numpy as np
+    import radixshmem
+
+    return radixshmem.compute_hashes(np.arange(base * 1000, base * 1000 + PREFIX_LEN, dtype=np.int64), 1)
+
+
+def _doomed_hashes():
+    import numpy as np
+    import radixshmem
+
+    return radixshmem.compute_hashes(np.arange(90000, 90000 + PREFIX_LEN, dtype=np.int64), 1)
 
 
 # ------------------------------------------------------------ orchestrator
@@ -134,18 +193,22 @@ def wait_log(logs, procs, needle, timeout):
                            + read(logs[sorted(pending)[0]])[-3000:])
 
 
+def start_client(role, endpoint, *extra):
+    return subprocess.Popen([sys.executable, os.path.abspath(__file__), "--client", role, endpoint, *extra],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+def client_result(p, role, timeout=240):
+    out, err = p.communicate(timeout=timeout)
+    lines = [l for l in out.splitlines() if l.startswith("RESULT ")]
+    if not lines:
+        raise RuntimeError(f"client {role} rc={p.returncode}\nstdout:\n{out}\nstderr:\n{err[-3000:]}")
+    return json.loads(lines[0][len("RESULT "):])
+
+
 def run_clients(roles_endpoints, timeout=240):
-    procs = [subprocess.Popen([sys.executable, os.path.abspath(__file__), "--client", role, ep],
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-             for role, ep in roles_endpoints]
-    results = []
-    for p, (role, _) in zip(procs, roles_endpoints):
-        out, err = p.communicate(timeout=timeout)
-        lines = [l for l in out.splitlines() if l.startswith("RESULT ")]
-        if not lines:
-            raise RuntimeError(f"client {role} rc={p.returncode}\nstdout:\n{out}\nstderr:\n{err[-3000:]}")
-        results.append(json.loads(lines[0][len("RESULT "):]))
-    return results
+    procs = [start_client(role, ep) for role, ep in roles_endpoints]
+    return [client_result(p, role, timeout) for p, (role, _) in zip(procs, roles_endpoints)]
 
 
 def check(cond, msg):
@@ -163,7 +226,7 @@ def orchestrate(a) -> int:
         return 77
     workdir = tempfile.mkdtemp(prefix="radixshmem-p2p-")
     cluster_id = f"p2p{os.getpid()}"
-    etcd_proc, servers, logs = None, [], []
+    etcd_proc, servers, logs, cmds = None, [], [], []
     try:
         etcd_proc, cport = start_etcd(workdir)
         registry = f"etcd://127.0.0.1:{cport}"
@@ -180,6 +243,7 @@ def orchestrate(a) -> int:
                    "--bootstrap-timeout", str(a.bootstrap_timeout),
                    "--background-evict-ratio", "0"]
             cmd += [f"--transfer-dev={d}" for d in a.transfer_dev]
+            cmds.append(cmd)
             servers.append(subprocess.Popen(cmd, stdout=open(logs[i], "wb"), stderr=subprocess.STDOUT,
                                             env=dict(os.environ, PYTHONUNBUFFERED="1")))
         try:
@@ -241,6 +305,50 @@ def orchestrate(a) -> int:
         print("\n[5] both trees are leak-free")
         for i, h in enumerate(run_clients([("health", endpoints[0]), ("health", endpoints[1])])):
             check(h["health"] == 0, f"node{i} check_health == 0 ({h['report']})")
+
+        print("\n[6] node0 dies after node1 queried a prefix and before it reads it")
+        w, = run_clients([("scattered", endpoints[0])])
+        check(w["insert_errors"] == ["InsertError.OK"], "writer inserted a prefix on every other slot")
+        gate = os.path.join(workdir, "gate")
+        doomed = start_client("doomed", endpoints[1], gate)
+        deadline = time.time() + 60
+        while not os.path.exists(gate + ".submit"):
+            if doomed.poll() is not None or time.time() > deadline:
+                doomed.kill()
+                raise RuntimeError(f"the doomed pull never reached its read: {client_result(doomed, 'doomed')}")
+            time.sleep(0.05)
+        servers[0].kill()
+        servers[0].wait(timeout=20)
+        open(gate + ".killed", "w").close()
+        d = client_result(doomed, "doomed")
+        print(f"  {d}")
+        check(d["planned"] == PREFIX_LEN and d["hit"] == 0 and d["errors"] and "" not in d["errors"],
+              "the read from the dead node failed")
+        check(d["health"] == 0, f"node1 got its staging slots back ({d['report']}; errors {d['errors']})")
+
+        def restart_node0(step):
+            log = os.path.join(workdir, f"server0.{step}.log")
+            servers[0] = subprocess.Popen(cmds[0], stdout=open(log, "wb"), stderr=subprocess.STDOUT,
+                                          env=dict(os.environ, PYTHONUNBUFFERED="1"))
+            wait_log([log], [servers[0]], "Cluster ready", a.bootstrap_timeout + 30)
+            time.sleep(1)   # node1 sees node0's new entry
+
+        def pull_from_new_run(base, what):
+            w, = run_clients([(f"rewriter:{base}", endpoints[0])])
+            check(w["insert_errors"] == ["InsertError.OK"], f"node0's new run holds prefix {base}")
+            r, = run_clients([(f"first_pull:{base}", endpoints[1])])
+            print(f"  {r}")
+            check(r["hit"] == r["remote_blocks"] == r["bytes_ok"] == PREFIX_LEN and r["secs"] < 2,
+                  f"{what} reads it whole in {r['secs']:.2f} s")
+
+        print("\n[7] node0 restarts under its name; node1 pulls from its new run")
+        restart_node0(7)
+        pull_from_new_run(60, "node1's first pull")
+        print("\n[8] node0 is killed and restarts again; node1 still holds its earlier segment")
+        servers[0].kill()
+        servers[0].wait(timeout=20)
+        restart_node0(8)
+        pull_from_new_run(70, "node1's first pull after the restart")
         print("\nPASS")
         return 0
     except Exception as exc:  # noqa: BLE001
@@ -271,7 +379,7 @@ def orchestrate(a) -> int:
 
 def main() -> int:
     if len(sys.argv) > 1 and sys.argv[1] == "--client":
-        return client_main(sys.argv[2], sys.argv[3])
+        return client_main(*sys.argv[2:5])
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--index-dev", default="mlx5_bond_0")
     p.add_argument("--transfer-dev", action="append", default=None)
