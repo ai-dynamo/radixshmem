@@ -317,9 +317,14 @@ def _item_instance(item) -> int:
     return int(item[5]) if len(item) > 5 else 0
 
 
+def _item_lease(item) -> int:
+    """The target's reservation of a write's remote slots, 0 when it keeps none."""
+    return int(item[6]) if len(item) > 6 else 0
+
+
 class _Job:
     __slots__ = ("ticket", "items", "segs", "replies", "left", "deadline", "done", "done_at", "waiters",
-                 "submitted_ns", "adopt")
+                 "submitted_ns", "adopt", "leases")
 
     def __init__(self, items: List[TransferItem], deadline: float):
         self.submitted_ns = time.perf_counter_ns()
@@ -333,6 +338,7 @@ class _Job:
         self.done_at = 0.0
         self.waiters: List[threading.Event] = []
         self.adopt = False      # on XFER_IN_FLIGHT the server recycles the destination slots once released
+        self.leases = [0] * len(items)
 
 
 class _TransferLog:
@@ -413,6 +419,12 @@ class RadixServer:
         self._peers: Dict[int, Tuple[str, int]] = {}   # rank -> (segment, the instance that published it)
         self._zombies: List[int] = []
         self._orphans: Dict[int, tuple] = {}   # zombie -> destination slots to recycle once it is released
+        # Zombie writes into leased slots: renewed while held, then returned to the target.
+        self._leased: Dict[int, tuple] = {}    # zombie -> (client, rank, lease, kind, remote slots)
+        self._returns: List[tuple] = []        # released ones: (client, rank, lease, kind, slots, give up at)
+        self._lease_mu = threading.Lock()
+        self._keeper: Optional[threading.Thread] = None
+        self.lease_renews = self.lease_renew_failures = self.lease_returns = self.lease_return_failures = 0
         self._rpc = None
         self._stop = threading.Event()
         self._poller: Optional[threading.Thread] = None
@@ -869,6 +881,10 @@ class RadixServer:
                      "swa": (idx.swa_mempool_total() - idx.swa_mempool_free(), idx.swa_mempool_total()),
                      "mamba": (idx.mamba_mempool_total() - idx.mamba_mempool_free(), idx.mamba_mempool_total())}
             out["pools"] = {k: [int(u), int(n)] for k, (u, n) in pools.items() if n > 0}   # [used, total]
+            # Reservations this node keeps for others, and the ones of its zombie writes on others.
+            out["leases"] = {**idx.lease_stats(), "zombie_writes": len(self._leased), "renews": self.lease_renews,
+                             "renew_failures": self.lease_renew_failures, "returns": self.lease_returns,
+                             "return_failures": self.lease_return_failures}
         return out
 
     # ------------------------------------------------------------ bring-up
@@ -956,6 +972,7 @@ class RadixServer:
             raise DataPlaneUnavailable("standalone server has no peers")
         job = _Job([_parse_item(it) for it in items], time.monotonic() + timeout_ms / 1000)
         job.adopt = adopt
+        job.leases = [_item_lease(it) for it in items]
         for i, (rank, _, _, _, _) in enumerate(job.items):
             try:
                 job.segs.append(self._peer(rank, _item_instance(items[i])))
@@ -1075,7 +1092,7 @@ class RadixServer:
                 if busy:
                     self._zombies.append(h)
                     if job.adopt and not ok:
-                        self._orphan(h, job.items[i])
+                        self._orphan(h, job.items[i], job.leases[i])
                 if not ok:
                     self._peers.pop(job.items[i][0], None)
                 err = "" if ok else XFER_IN_FLIGHT if busy else str(st)
@@ -1094,6 +1111,49 @@ class RadixServer:
             else:
                 self._wake.wait(0.1)
                 self._wake.clear()
+
+    def _keep_leases(self) -> None:
+        """Renews the targets' reservations of zombie writes ten times a lease (the cluster runs
+        one RADIXSHMEM_ALLOC_LEASE_MS) and returns their slots once the zombie is released."""
+        S = _core.RemoteStatus
+        gone = (S.BAD_TARGET, S.STALE_TARGET)
+        while not self._stop.wait(max(_core.alloc_lease_ms() / 10000, 0.05)):
+            with self._lease_mu:
+                ic_now = self._iclient
+                for h in [h for h, w in self._leased.items() if w[0] is not ic_now]:
+                    del self._leased[h]   # the index it came through is gone; the target reclaims them
+                held = list(self._leased.items())
+                returns, self._returns = [w for w in self._returns if w[0] is ic_now], []
+            by_rank: Dict[int, List[Tuple[int, int]]] = {}
+            for h, (_, rank, lease, _, _) in held:
+                by_rank.setdefault(rank, []).append((h, lease))
+            for rank, hl in by_rank.items():
+                try:
+                    st, renewed = ic_now.remote_renew(rank, [lease for _, lease in hl])
+                except Exception:  # noqa: BLE001 - retried next round
+                    st, renewed = S.INTERNAL, 0
+                self.lease_renews += 1
+                if st != S.OK:
+                    self.lease_renew_failures += 1
+                if st in gone or (st == S.OK and renewed == 0):
+                    with self._lease_mu:
+                        for h, _ in hl:
+                            self._leased.pop(h, None)
+            keep, now = [], time.monotonic()
+            for w in returns:
+                ic, rank, lease, kind, slots, until = w
+                try:
+                    st = ic.remote_recycle(rank, np.asarray(slots, dtype=np.int32), ComponentType(kind), lease)
+                except Exception:  # noqa: BLE001
+                    st = S.INTERNAL
+                if st == S.OK:
+                    self.lease_returns += 1
+                else:
+                    self.lease_return_failures += 1
+                if st not in gone and st not in (S.OK, S.BAD_REQUEST) and now < until:
+                    keep.append(w)
+            with self._lease_mu:
+                self._returns.extend(keep)
 
     def _peer(self, rank: int, instance: int = 0) -> str:
         """The data segment of `rank`'s current run. With `instance` (the run whose slots the item
@@ -1128,12 +1188,22 @@ class RadixServer:
             self._peers[rank] = (e.segment, cur)
             return e.segment
 
-    def _orphan(self, h: int, item: tuple) -> None:
+    def _orphan(self, h: int, item: tuple, lease: int = 0) -> None:
         """A pull's local slots go back once the batch is released. A push's slots are the
-        target's: it keeps them, since it may have reset meanwhile."""
-        _, kind, _, local, op = item
-        if self._index is not None and op == XFER_READ:
+        target's: with a lease they stay reserved while this server renews it and go back
+        once released; without one the target keeps them."""
+        rank, kind, remote, local, op = item
+        if self._index is None:
+            return
+        if op == XFER_READ:
             self._orphans[h] = (self._iclient, self._index.reset_generation(), kind, local)
+        elif lease:
+            with self._lease_mu:
+                self._leased[h] = (self._iclient, rank, lease, kind, remote)
+                if self._keeper is None:
+                    self._keeper = threading.Thread(target=self._keep_leases, name="radixshmem-leases",
+                                                    daemon=True)
+                    self._keeper.start()
 
     def _reap(self) -> None:
         xfer = self._xfer
@@ -1144,6 +1214,10 @@ class RadixServer:
             if xfer.release(h) not in _RELEASED:
                 held.append(h)
                 continue
+            with self._lease_mu:
+                w = self._leased.pop(h, None)
+                if w is not None:
+                    self._returns.append(w + (time.monotonic() + _core.alloc_lease_ms() / 1000,))
             orphan = self._orphans.pop(h, None)
             if orphan is None:
                 continue

@@ -66,6 +66,10 @@ struct RadixServerConfig {
     std::string       node_name  = "";          // etcd identity; empty → auto "node<host-ip>"
 };
 
+// Reservation lease of remote allocations that ask for one, in ms: RADIXSHMEM_ALLOC_LEASE_MS
+// (the macro, or the environment variable of that name); 0 = reservations off.
+uint32_t alloc_lease_ms();
+
 // Resolve cluster network settings in place and return a summary; throw on invalid or ambiguous choices.
 std::string resolve_cluster_net(RadixServerConfig& cfg);
 
@@ -120,6 +124,9 @@ public:
 
     // Lock-free leak audit of the owned tree (see RadixClient::check_health).
     int check_health(HealthReport* report = nullptr) const;
+
+    // Zero until the remote-op service runs (distributed only).
+    LeaseStats lease_stats() const;
 
     WritebackQueue* writeback() { return writeback_.get(); }
     DedupWriteQueue* dedup_writes() { return dedup_writes_.get(); }

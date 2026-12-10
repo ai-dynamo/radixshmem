@@ -153,6 +153,52 @@ def test_a_released_zombie_push_leaves_the_reserved_slots_to_the_target():
     assert srv._iclient.log == [] and srv._zombies == []
 
 
+def wait_for(pred, timeout=5):
+    deadline = time.monotonic() + timeout
+    while not pred():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
+def test_a_zombie_push_into_leased_slots_renews_them_and_returns_them_once_released(monkeypatch):
+    monkeypatch.setenv("RADIXSHMEM_ALLOC_LEASE_MS", "500")
+    S, EBUSY, OK = _data.XferState, _data.XFER_EBUSY, _data.XFER_OK
+    job = _Job([item(XFER_WRITE), item(XFER_WRITE)], time.monotonic() + 5)
+    srv = adopting(job)
+    job.leases = [77, 0]
+    srv = run([job], [(S.FAILED, EBUSY), (S.FAILED, EBUSY)], srv)
+    try:
+        assert sorted(srv._zombies) == [1, 2] and list(srv._leased) == [1] and srv._orphans == {}
+        wait_for(lambda: srv._iclient.log.count(("renew", 1, [77])) >= 2)
+        srv._xfer.handles[1][1] = srv._xfer.handles[2][1] = OK
+        srv._reap()
+        wait_for(lambda: ("recycle", FULL, [5, 6], 77) in srv._iclient.log)
+        time.sleep(0.2)
+        log = srv._iclient.log
+        assert log.count(("recycle", FULL, [5, 6], 77)) == 1 and log[-1] == ("recycle", FULL, [5, 6], 77)
+        assert srv._zombies == [] and srv._leased == {} and srv._returns == []
+    finally:
+        srv._stop.set()
+
+
+def test_a_lease_the_target_no_longer_holds_is_dropped(monkeypatch):
+    monkeypatch.setenv("RADIXSHMEM_ALLOC_LEASE_MS", "500")
+    S, EBUSY, OK = _data.XferState, _data.XFER_EBUSY, _data.XFER_OK
+    job = _Job([item(XFER_WRITE)], time.monotonic() + 5)
+    srv = adopting(job)
+    job.leases = [77]
+    srv._iclient.renewed = 0
+    srv = run([job], [(S.FAILED, EBUSY)], srv)
+    try:
+        wait_for(lambda: srv._leased == {})
+        srv._xfer.handles[1][1] = OK
+        srv._reap()
+        time.sleep(0.2)
+        assert [e[0] for e in srv._iclient.log] == ["renew"] and srv._returns == []
+    finally:
+        srv._stop.set()
+
+
 class PeerXfer:
     def __init__(self):
         self.log = []
@@ -231,39 +277,46 @@ def test_items_go_out_in_their_direction_and_resolved_items_are_skipped():
 
 
 class StubIndex:
-    def __init__(self, hit=0, status=None, full_error=None, run_errors=None, alloc=None):
+    def __init__(self, hit=0, status=None, full_error=None, run_errors=None, alloc=None, lease=(0, 0)):
         self.hit, self.next = hit, 100
         self.status, self.full_error, self.run_errors = status, full_error, run_errors or {}
-        self.alloc = alloc
+        self.alloc, self.lease = alloc, lease
         self.log, self.allocs = [], []
         self.gen, self.instances = None, {}
+        self.renewed = None   # remote_renew's count; None = every lease asked
 
     def remote_query(self, rank, hashes, lock, update_meta):
         return SimpleNamespace(status=0, total_hit_length=self.hit,
                                finalize=lambda: self.log.append(("unlock", rank)))
 
-    def remote_allocate_components(self, rank, components):
+    def remote_allocate_components(self, rank, components, lease=False):
         self.allocs.append([(kind, n) for kind, n in components])
         status, error = self.alloc or (radixshmem.RemoteStatus.OK, radixshmem.InsertError.OK)
         if status != radixshmem.RemoteStatus.OK or error != radixshmem.InsertError.OK:
-            return SimpleNamespace(status=status, error=error, slots=[])
+            return SimpleNamespace(status=status, error=error, slots=[], lease_id=0, lease_ms=0)
         slots = []
         for _, n in components:
             slots.append(np.arange(self.next, self.next + n, dtype=np.int32))
             self.next += n
-        return SimpleNamespace(status=status, error=error, slots=slots)
+        lease_id, lease_ms = self.lease if lease else (0, 0)
+        return SimpleNamespace(status=status, error=error, slots=slots, lease_id=lease_id, lease_ms=lease_ms)
 
-    def remote_insert_path(self, rank, hashes, start, full_slots, runs, auto_recycle):
+    def remote_insert_path(self, rank, hashes, start, full_slots, runs, auto_recycle, lease_id=0):
         self.log.append(("insert", len(hashes), start, [int(x) for x in full_slots],
-                         [(kind, end, [int(x) for x in s]) for kind, end, s in runs]))
+                         [(kind, end, [int(x) for x in s]) for kind, end, s in runs], *([lease_id] if lease_id else [])))
         ok = radixshmem.InsertError.OK
         return SimpleNamespace(
             remote_status=radixshmem.RemoteStatus.OK if self.status is None else self.status,
             full=SimpleNamespace(error=ok if self.full_error is None else self.full_error),
             runs=[SimpleNamespace(error=self.run_errors.get((kind, end), ok)) for kind, end, _ in runs])
 
-    def remote_recycle(self, rank, slots, kind):
-        self.log.append(("recycle", kind, [int(x) for x in slots]))
+    def remote_recycle(self, rank, slots, kind, lease_id=0):
+        self.log.append(("recycle", kind, [int(x) for x in slots], *([lease_id] if lease_id else [])))
+        return radixshmem.RemoteStatus.OK
+
+    def remote_renew(self, rank, lease_ids):
+        self.log.append(("renew", rank, list(lease_ids)))
+        return radixshmem.RemoteStatus.OK, len(lease_ids) if self.renewed is None else self.renewed
 
     def recycle_slots(self, slots, kind):
         self.log.append(("local recycle", kind, [int(x) for x in slots]))
@@ -282,10 +335,12 @@ class StubTransport:
         self.items = []
 
     def submit(self, items, timeout_ms):
-        self.items = list(items)
+        self.items, self.timeout_ms = list(items), timeout_ms
         return 1
 
     def wait_any(self, tickets, timeout_ms):
+        if self.replies is None:
+            raise ConnectionError("server unreachable")
         replies = [self.replies.get(ComponentType(it[1]), (True, 64, 1, "")) for it in self.items]
         return {"done": {1: replies}, "unknown": []}
 
@@ -295,7 +350,7 @@ class StubTransport:
 
 def client(index, replies=None, role="prefill"):
     c = RadixClient.__new__(RadixClient)
-    c._init("/py_tj", StubTransport(replies or {}), 4, False)
+    c._init("/py_tj", StubTransport({} if replies is None else replies), 4, False)
     c._index, c._store = index, SimpleNamespace(pool=lambda kind: SimpleNamespace(slot_bytes=10))
     c.info = NodeInfo(MODE_READY, role=role)
     return c
@@ -398,6 +453,65 @@ def test_push_keeps_every_slot_when_the_insert_request_failed():
     index = StubIndex(hit=3, status=radixshmem.RemoteStatus.UNAVAILABLE)
     assert push(index) == PushResult(3, 3, 0, 0, False)
     assert index.log == [("insert", 8, 3, [100, 101, 102, 103, 104], RUNS), ("unlock", 2)]
+
+
+def leased(**kw):
+    index = StubIndex(hit=3, lease=(77, 300000), **kw)
+    index.instances[2] = 9
+    return index
+
+
+def test_a_leased_push_names_the_target_run_and_its_lease_in_every_write_and_request():
+    index = leased()
+    c = client(index)
+    try:
+        assert c.push_async(*push_args()).wait(5) == PushResult(8, 3, 11, 110, True)
+        assert [it[5:] for it in c._t.items] == [(9, 77)] * 3 and c._t.timeout_ms == 30000
+        assert index.log == [("insert", 8, 3, [100, 101, 102, 103, 104], RUNS, 77), ("unlock", 2)]
+    finally:
+        c.close()
+
+
+def test_a_leased_push_recycles_only_by_its_lease():
+    index = leased()
+    replies = {FULL: (False, 0, 0, XFER_IN_FLIGHT), SWA: (False, 0, 0, "XferState.FAILED")}
+    assert push(index, replies) == PushResult(3, 3, 0, 0, False)
+    assert index.log == [("recycle", SWA, [105, 106, 107, 108], 77), ("recycle", MAMBA, [109, 110], 77),
+                         ("unlock", 2)]
+
+    index = leased(status=radixshmem.RemoteStatus.UNAVAILABLE)
+    assert push(index) == PushResult(3, 3, 0, 0, False)
+    assert index.log == [("insert", 8, 3, [100, 101, 102, 103, 104], RUNS, 77),
+                         ("recycle", FULL, [100, 101, 102, 103, 104], 77), ("recycle", SWA, [105, 106, 107, 108], 77),
+                         ("recycle", MAMBA, [109, 110], 77), ("unlock", 2)]
+
+
+def test_a_leased_push_writes_only_while_the_reservation_lasts():
+    index = StubIndex(hit=3, lease=(77, 5000))
+    c = client(index)
+    try:
+        assert c.push_async(*push_args()).wait(5).complete
+        assert 2500 < c._t.timeout_ms <= 3000
+    finally:
+        c.close()
+    index = StubIndex(hit=3, lease=(77, 1500))
+    c = client(index)
+    try:
+        assert c.push_async(*push_args()).wait(5) == PushResult(3, 3, 0, 0, False) and c._t.items == []
+        assert [e[0] for e in index.log] == ["recycle"] * 3 + ["unlock"] and index.log[0][-1] == 77
+    finally:
+        c.close()
+
+
+def test_a_push_whose_result_is_lost_leaves_its_slots_to_the_lease():
+    index = leased()
+    c = client(index)
+    c._t.replies = None
+    try:
+        assert c.push_async(*push_args()).wait(5) == PushResult(3, 3, 0, 0, False)
+        assert index.log == [("unlock", 2)]
+    finally:
+        c.close()
 
 
 def test_push_rejects_parts_that_end_outside_the_path():
@@ -551,11 +665,11 @@ class ClosingIndex(StubIndex):
         super().__init__(**kw)
         self.at, self.client = at, None
 
-    def remote_allocate_components(self, rank, components):
+    def remote_allocate_components(self, rank, components, lease=False):
         if self.at == "allocate":
             self.at = None
             self.client.close()
-        return super().remote_allocate_components(rank, components)
+        return super().remote_allocate_components(rank, components, lease)
 
 
 class ClosingTransport(StubTransport):
@@ -648,10 +762,10 @@ class FailingIndex(StubIndex):
         super().__init__(**kw)
         self.fail, self.client = fail, None
 
-    def remote_allocate_components(self, rank, components):
+    def remote_allocate_components(self, rank, components, lease=False):
         if self.fail == "allocate":
             raise RuntimeError("allocate broke")
-        return super().remote_allocate_components(rank, components)
+        return super().remote_allocate_components(rank, components, lease)
 
     def remote_insert_path(self, *args):
         if self.fail == "insert":

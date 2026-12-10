@@ -57,37 +57,38 @@ void RemotePeer::observe(const char* op, RemoteStatus st, double secs) {
         breaker_->failed(peer_rank_, op, "timed out while connecting", secs);
 }
 
-AllocateReply RemotePeer::allocate(int n, ComponentType component) {
+AllocateReply RemotePeer::allocate(int n, ComponentType component, bool lease) {
     AllocateReply r;
     if (skipped()) {
         r.status = RemoteStatus::UNAVAILABLE;
         return r;
     }
     const auto t0 = Clock::now();
-    r = transport_->allocate(n, component);
+    r = transport_->allocate(n, component, lease);
     observe("allocate", r.status, since(t0));
     return r;
 }
 
 AllocateComponentsReply RemotePeer::allocate_components(
-        const std::vector<ComponentCount>& components) {
+        const std::vector<ComponentCount>& components, bool lease) {
     AllocateComponentsReply r;
     if (skipped()) {
         r.status = RemoteStatus::UNAVAILABLE;
         return r;
     }
     const auto t0 = Clock::now();
-    r = transport_->allocate_components(components);
+    r = transport_->allocate_components(components, lease);
     observe("allocate components", r.status, since(t0));
     return r;
 }
 
 InsertResult RemotePeer::insert(const uint64_t* hashes, int n,
                                 int start, int length, const int32_t* slots,
-                                bool auto_recycle, ComponentType component) {
+                                bool auto_recycle, ComponentType component, uint64_t lease_id) {
     if (skipped()) return unreachable_insert();
     const auto t0 = Clock::now();
-    InsertResult r = transport_->insert(hashes, n, start, length, slots, auto_recycle, component);
+    InsertResult r = transport_->insert(hashes, n, start, length, slots, auto_recycle, component,
+                                        lease_id);
     observe("insert", r.remote_status, since(t0));
     return r;
 }
@@ -95,7 +96,7 @@ InsertResult RemotePeer::insert(const uint64_t* hashes, int n,
 InsertPathResult RemotePeer::insert_path(const uint64_t* hashes, int n, int start, int length,
                                          const int32_t* full_slots,
                                          const std::vector<ComponentRun>& runs,
-                                         bool auto_recycle) {
+                                         bool auto_recycle, uint64_t lease_id) {
     InsertPathResult r;
     if (skipped()) {
         r.remote_status = RemoteStatus::UNAVAILABLE;
@@ -104,7 +105,7 @@ InsertPathResult RemotePeer::insert_path(const uint64_t* hashes, int n, int star
         return r;
     }
     const auto t0 = Clock::now();
-    r = transport_->insert_path(hashes, n, start, length, full_slots, runs, auto_recycle);
+    r = transport_->insert_path(hashes, n, start, length, full_slots, runs, auto_recycle, lease_id);
     observe("insert path", r.remote_status, since(t0));
     return r;
 }
@@ -122,11 +123,19 @@ QueryReply RemotePeer::query(const uint64_t* hashes, int n, const RemoteQuery& q
 }
 
 RemoteStatus RemotePeer::recycle(const int32_t* slots, int num_slots,
-                                 ComponentType component) {
+                                 ComponentType component, uint64_t lease_id) {
     if (skipped()) return RemoteStatus::UNAVAILABLE;
     const auto t0 = Clock::now();
-    const RemoteStatus st = transport_->recycle(slots, num_slots, component);
+    const RemoteStatus st = transport_->recycle(slots, num_slots, component, lease_id);
     observe("recycle", st, since(t0));
+    return st;
+}
+
+RemoteStatus RemotePeer::renew(const uint64_t* lease_ids, int n, int* renewed) {
+    if (skipped()) return RemoteStatus::UNAVAILABLE;
+    const auto t0 = Clock::now();
+    const RemoteStatus st = transport_->renew(lease_ids, n, renewed);
+    observe("renew", st, since(t0));
     return st;
 }
 

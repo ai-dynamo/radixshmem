@@ -136,7 +136,8 @@ PYBIND11_MODULE(_core, m) {
         .value("REMOTE_FAILED", InsertError::REMOTE_FAILED)
         .value("BAD_REQUEST", InsertError::BAD_REQUEST)
         .value("FULL_PATH_MISSING", InsertError::FULL_PATH_MISSING)
-        .value("RESET", InsertError::RESET);
+        .value("RESET", InsertError::RESET)
+        .value("LEASE_EXPIRED", InsertError::LEASE_EXPIRED);
 
     py::enum_<EvictPolicy>(m, "EvictPolicy")
         .value("LRU", EvictPolicy::LRU);
@@ -544,6 +545,18 @@ PYBIND11_MODULE(_core, m) {
             q.drop_all();
         })
         .def("reset_generation", [](RadixServer& s) { return s.tree().reset_generation(); })
+        .def("lease_stats", [](RadixServer& s) {
+            LeaseStats st = s.lease_stats();
+            py::dict d;
+            d["held"] = st.held;
+            d["held_slots"] = st.held_slots;
+            d["granted"] = st.granted;
+            d["expired"] = st.expired;
+            d["expired_slots"] = st.expired_slots;
+            d["refused"] = st.refused;
+            d["over_cap"] = st.over_cap;
+            return d;
+        }, "Reservations of remote allocations with a lease on this node.")
         .def("writeback_stats", [](RadixServer& s) -> py::object {
             WritebackQueue* q = s.writeback();
             if (!q) return py::none();
@@ -765,14 +778,18 @@ PYBIND11_MODULE(_core, m) {
            "0 = no limit; `truncated` reports a limit reached.")
         // Remote ops are rank-first; the client caches one session per rank.
         .def("remote_allocate", [](RadixClient& c, int rank, int n,
-                                   ComponentType component) {
+                                   ComponentType component, bool lease) {
             AllocateReply rep;
-            { py::gil_scoped_release rel; rep = c.remote_allocate(rank, n, component); }
+            { py::gil_scoped_release rel; rep = c.remote_allocate(rank, n, component, lease); }
             return rep;
         }, py::arg("rank"), py::arg("n"), py::arg("component") = ComponentType::FULL,
-           "Phase 1: allocate `n` slots from `rank`'s `component` pool (no hashes, no dedup).")
+           py::arg("lease") = false,
+           "Phase 1: allocate `n` slots from `rank`'s `component` pool (no hashes, no dedup). With "
+           "`lease`, `rank` reserves them (reply lease_id) until an insert or recycle naming the lease "
+           "uses them, or the lease expires.")
 
-        .def("remote_allocate_components", [](RadixClient& c, int rank, py::list components) {
+        .def("remote_allocate_components", [](RadixClient& c, int rank, py::list components,
+                                              bool lease) {
             std::vector<ComponentCount> counts;
             counts.reserve(components.size());
             for (const py::handle& item : components) {
@@ -782,9 +799,9 @@ PYBIND11_MODULE(_core, m) {
                 counts.push_back(ComponentCount{t[0].cast<ComponentType>(), t[1].cast<int>()});
             }
             AllocateComponentsReply rep;
-            { py::gil_scoped_release rel; rep = c.remote_allocate_components(rank, counts); }
+            { py::gil_scoped_release rel; rep = c.remote_allocate_components(rank, counts, lease); }
             return rep;
-        }, py::arg("rank"), py::arg("components"),
+        }, py::arg("rank"), py::arg("components"), py::arg("lease") = false,
            "Phase 1 for several pools: allocate n slots from each (component, n) pool of `rank`, "
            "all of them or none.")
 
@@ -792,7 +809,7 @@ PYBIND11_MODULE(_core, m) {
                                    py::array_t<uint64_t> hashes,
                                    int start, int length,
                                    py::array_t<int32_t> slots,
-                                   bool auto_recycle, ComponentType component) {
+                                   bool auto_recycle, ComponentType component, uint64_t lease_id) {
             auto [ptr, len] = npy_1d(hashes, "hashes");
             auto [sptr, slen] = npy_1d(slots, "slots");
             if (slen < length)
@@ -800,16 +817,17 @@ PYBIND11_MODULE(_core, m) {
             InsertResult res;
             { py::gil_scoped_release rel;
               res = c.remote_insert(rank, ptr, len, start, length, sptr,
-                                    auto_recycle, component); }
+                                    auto_recycle, component, lease_id); }
             return res;
         }, py::arg("rank"), py::arg("hashes"), py::arg("start"),
            py::arg("length"), py::arg("slots"),
            py::arg("auto_recycle") = true, py::arg("component") = ComponentType::FULL,
+           py::arg("lease_id") = 0,
            "Phase 2: publish `slots` on `rank`; auto_recycle frees the unmatched surplus.")
 
         .def("remote_insert_path", [](RadixClient& c, int rank, py::array_t<uint64_t> hashes,
                                       int start, py::array_t<int32_t> full_slots, py::list runs,
-                                      bool auto_recycle) {
+                                      bool auto_recycle, uint64_t lease_id) {
             auto [ptr, len] = npy_1d(hashes, "hashes");
             auto [fptr, flen] = npy_1d(full_slots, "full_slots");
             std::vector<ComponentRun> parts;
@@ -826,21 +844,34 @@ PYBIND11_MODULE(_core, m) {
             }
             InsertPathResult res;
             { py::gil_scoped_release rel;
-              res = c.remote_insert_path(rank, ptr, len, start, flen, fptr, parts, auto_recycle); }
+              res = c.remote_insert_path(rank, ptr, len, start, flen, fptr, parts, auto_recycle,
+                                         lease_id); }
             return res;
         }, py::arg("rank"), py::arg("hashes"), py::arg("start"), py::arg("full_slots"),
-           py::arg("runs"), py::arg("auto_recycle") = true,
+           py::arg("runs"), py::arg("auto_recycle") = true, py::arg("lease_id") = 0,
            "Publish on `rank`, in one request, FULL slots for hashes[start:] and each (component, "
            "end, slots) run: SWA slots for hashes[end - len(slots):end], or the MAMBA checkpoint at end.")
 
         .def("remote_recycle", [](RadixClient& c, int rank,
-                                  py::array_t<int32_t> slots, ComponentType component) {
+                                  py::array_t<int32_t> slots, ComponentType component,
+                                  uint64_t lease_id) {
             auto [sptr, slen] = npy_1d(slots, "slots");
             RemoteStatus st;
-            { py::gil_scoped_release rel; st = c.remote_recycle(rank, sptr, slen, component); }
+            { py::gil_scoped_release rel; st = c.remote_recycle(rank, sptr, slen, component, lease_id); }
             return st;
         }, py::arg("rank"), py::arg("slots"), py::arg("component") = ComponentType::FULL,
-           "Return unpublished slots to `rank`'s pool (abort / surplus); returns RemoteStatus.")
+           py::arg("lease_id") = 0,
+           "Return unpublished slots to `rank`'s pool (abort / surplus); with `lease_id` only those "
+           "still in that reservation. Returns RemoteStatus.")
+
+        .def("remote_renew", [](RadixClient& c, int rank, std::vector<uint64_t> lease_ids) {
+            RemoteStatus st;
+            int renewed = 0;
+            { py::gil_scoped_release rel;
+              st = c.remote_renew(rank, lease_ids.data(), (int)lease_ids.size(), &renewed); }
+            return py::make_tuple(st, renewed);
+        }, py::arg("rank"), py::arg("lease_ids"),
+           "Extend the reservations `rank` still holds; returns (RemoteStatus, how many).")
 
         .def("remote_query", [](RadixClient& c, int rank,
                                 py::array_t<uint64_t> hashes, bool lock,
@@ -884,6 +915,8 @@ PYBIND11_MODULE(_core, m) {
     py::class_<AllocateReply>(m, "AllocateReply")
         .def_readonly("status", &AllocateReply::status)
         .def_readonly("error", &AllocateReply::error)
+        .def_readonly("lease_id", &AllocateReply::lease_id)
+        .def_readonly("lease_ms", &AllocateReply::lease_ms)
         .def_property_readonly("slots", [](const AllocateReply& r) {
             return vec_to_npy_i32(r.slots);
         });
@@ -891,6 +924,8 @@ PYBIND11_MODULE(_core, m) {
     py::class_<AllocateComponentsReply>(m, "AllocateComponentsReply")
         .def_readonly("status", &AllocateComponentsReply::status)
         .def_readonly("error", &AllocateComponentsReply::error)
+        .def_readonly("lease_id", &AllocateComponentsReply::lease_id)
+        .def_readonly("lease_ms", &AllocateComponentsReply::lease_ms)
         .def_property_readonly("slots", [](const AllocateComponentsReply& r) {
             py::list out;
             for (const std::vector<int32_t>& s : r.slots) out.append(vec_to_npy_i32(s));
@@ -903,6 +938,8 @@ PYBIND11_MODULE(_core, m) {
 
     // ==================== Free functions ====================
 
+    m.def("alloc_lease_ms", &alloc_lease_ms,
+          "Reservation lease of remote allocations that ask for one, in ms (0 = off).");
     m.def("compute_hashes", &py_compute_hashes,
           py::arg("token_ids"), py::arg("tokens_per_block"),
           "Compute cumulative prefix hashes from token IDs.");

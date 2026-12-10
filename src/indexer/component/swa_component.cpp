@@ -31,7 +31,7 @@ void RadixShmemTree::relink_swa(uint32_t id) {
 // num_slots == min(W, n).
 InsertResult RadixShmemTree::insert_swa(const uint64_t* hashes, int n,
                                       const int32_t* slots, int num_slots,
-                                      bool auto_recycle) {
+                                      bool auto_recycle, const uint64_t* generation) {
     set_write_op("insert_swa");
     InsertResult result;
 
@@ -60,6 +60,10 @@ InsertResult RadixShmemTree::insert_swa(const uint64_t* hashes, int n,
     result.unused_slots.reserve((size_t)num_slots);
 
     write_lock();
+    if (generation && header()->reset_generation.load(std::memory_order_relaxed) != *generation) {
+        write_unlock();
+        return refuse(InsertError::RESET);
+    }
     QueryInternalDetail m = query_internal(hashes, n, 0, false);
     if (m.matched_blocks < n) {
         write_unlock();

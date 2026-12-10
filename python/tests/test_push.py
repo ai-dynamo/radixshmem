@@ -13,6 +13,8 @@ each with a FULL path and an SWA window and a Mamba checkpoint at block MID and 
              valid() says no and one to its own rank. node1 then holds exactly
              the two that landed, bytes intact, and leaks nothing. A push to
              node2 with its Mamba pool taken writes nothing and leaves nothing.
+             A client that reserves slots on node1 and leaves without using
+             them leaks them only until the reservation's lease runs out.
   writeback  a writer puts twice node0's FULL pool through it; every prefix
              background eviction takes from node0 is on node1 or node2 with
              FULL + SWA + Mamba at both ends and intact bytes, on the same node as its
@@ -50,6 +52,7 @@ EVICT_RATIO = 0.2
 PUSHED = 4          # prefixes [0, PUSHED) are for push_async; write-back gets the ones after
 LONG = 600
 MID = STEM + 3
+LEASE_MS, LEASE_GRACE_MS = 8000, 500   # the servers' RADIXSHMEM_ALLOC_LEASE_MS / _GRACE_MS
 
 
 def prefix_tokens(k: int):
@@ -161,6 +164,9 @@ def client_main(role: str, endpoint: str) -> int:
         q.finalize()
         out["nospace"] = [r.common_hit, r.remote_hit, r.remote_blocks, r.remote_bytes, r.complete, job.no_space]
         out["recycled"] = sorted({str(c.remote_recycle(target, s, MAMBA)) for s in held})
+    elif role.startswith("abandon:"):
+        r = c.remote_allocate_components(int(role.split(":", 1)[1]), [(FULL, 8), (SWA, 4), (MAMBA, 1)], lease=True)
+        out["abandon"] = [str(r.status), str(r.error), int(r.lease_id) != 0, int(r.lease_ms)]
     elif role.startswith("long:"):
         out["insert_errors"] = sorted(put(long_path))
         out["long"] = push(long_path, int(role.split(":", 1)[1]))
@@ -258,6 +264,18 @@ def test_push(eps, ranks):
     p2p.check(rows[2][0] == 0 and rows[3][0] == 0, "and nothing of prefixes 2 and 3")
     h = run_client("health", eps[1])
     p2p.check(h["health"] == 0, f"node1 leaks no slot and no pin ({h['report']})")
+    r = run_client(f"abandon:{ranks[1]}", eps[3])
+    p2p.check(r["abandon"] == ["RemoteStatus.OK", "InsertError.OK", True, LEASE_MS],
+              "a client reserves slots on node1 with a lease and leaves without using them")
+    p2p.check(run_client("health", eps[1])["health"] != 0, "node1 still counts them as used")
+    deadline, h = time.time() + (LEASE_MS + LEASE_GRACE_MS) / 1000 + 10, None
+    while h is None or (h["health"] != 0 and time.time() < deadline):
+        time.sleep(0.5)
+        h = run_client("health", eps[1])
+    p2p.check(h["health"] == 0, f"node1 takes them back once the lease runs out ({h['report']})")
+    ls = run_client("stats", eps[1])["stats"]["leases"]
+    p2p.check(ls["held"] == 0 and ls["expired"] == 1 and ls["expired_slots"] == 13 and ls["refused"] == 0,
+              f"node1 counts one reservation reclaimed, 13 slots ({ls})")
     r = run_client(f"nospace:{ranks[2]}", eps[3])
     p2p.check(r["insert_errors"] == ["InsertError.OK"] and r["nospace"] == [0, 0, 0, 0, False, True] and
               r["recycled"] == ["RemoteStatus.OK"], "a target without a free Mamba slot gets nothing written")
@@ -346,7 +364,9 @@ def orchestrate(a) -> int:
                 cmd += ["--background-evict-ratio", "0"] + (["--decode"] if i < 3 else [])
             cmd += [f"--transfer-dev={d}" for d in a.transfer_dev]
             servers.append(subprocess.Popen(cmd, stdout=open(logs[i], "wb"), stderr=subprocess.STDOUT,
-                                            env=dict(os.environ, PYTHONUNBUFFERED="1")))
+                                            env=dict(os.environ, PYTHONUNBUFFERED="1",
+                                                     RADIXSHMEM_ALLOC_LEASE_MS=str(LEASE_MS),
+                                                     RADIXSHMEM_ALLOC_LEASE_GRACE_MS=str(LEASE_GRACE_MS))))
         p2p.wait_log(logs, servers, "Waiting for a client's geometry", 60)
         geo = radixshmem.Geometry(block_size=1, full_slot_bytes=FULL_BYTES, swa_slot_bytes=SWA_BYTES,
                                   swa_window_blocks=WINDOW, mamba_slot_bytes=MAMBA_BYTES)

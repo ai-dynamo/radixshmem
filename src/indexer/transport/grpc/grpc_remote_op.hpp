@@ -31,18 +31,22 @@ public:
     GrpcRemoteOpClientTransport(const GrpcRemoteOpClientTransport&) = delete;
     GrpcRemoteOpClientTransport& operator=(const GrpcRemoteOpClientTransport&) = delete;
 
-    AllocateReply allocate(int n, ComponentType component = ComponentType::FULL) override;
+    AllocateReply allocate(int n, ComponentType component = ComponentType::FULL,
+                           bool lease = false) override;
     QueryReply query(const uint64_t* hashes, int n, const RemoteQuery& q) override;
     InsertResult insert(const uint64_t* hashes, int n, int start, int length,
                         const int32_t* slots, bool auto_recycle,
-                        ComponentType component = ComponentType::FULL) override;
+                        ComponentType component = ComponentType::FULL,
+                        uint64_t lease_id = 0) override;
     AllocateComponentsReply allocate_components(
-        const std::vector<ComponentCount>& components) override;
+        const std::vector<ComponentCount>& components, bool lease = false) override;
     InsertPathResult insert_path(const uint64_t* hashes, int n, int start, int length,
                                  const int32_t* full_slots, const std::vector<ComponentRun>& runs,
-                                 bool auto_recycle) override;
+                                 bool auto_recycle, uint64_t lease_id = 0) override;
     RemoteStatus recycle(const int32_t* slots, int num_slots,
-                         ComponentType component = ComponentType::FULL) override;
+                         ComponentType component = ComponentType::FULL,
+                         uint64_t lease_id = 0) override;
+    RemoteStatus renew(const uint64_t* lease_ids, int n, int* renewed = nullptr) override;
     RemoteStatus unlock(const uint64_t* hashes, int n, const PinRecord& pin) override;
     DedupReply dedup_prefix(const uint64_t* hashes, int n,
                             const DedupRequest& req = {}) override;

@@ -37,7 +37,7 @@ RemoteStatus to_remote_status(const grpc::Status& s) {
 }
 
 bool to_insert_error(pb::InsertError e, InsertError& out) {
-    if (e < pb::INSERT_ERROR_OK || e > pb::INSERT_ERROR_FULL_PATH_MISSING)
+    if (e < pb::INSERT_ERROR_OK || e > pb::INSERT_ERROR_LEASE_EXPIRED)
         return false;
     out = static_cast<InsertError>(e);
     return true;
@@ -99,12 +99,13 @@ GrpcRemoteOpClientTransport::GrpcRemoteOpClientTransport(
 
 GrpcRemoteOpClientTransport::~GrpcRemoteOpClientTransport() = default;
 
-AllocateReply GrpcRemoteOpClientTransport::allocate(int n, ComponentType component) {
+AllocateReply GrpcRemoteOpClientTransport::allocate(int n, ComponentType component, bool lease) {
     AllocateReply out;
     if (n < 0 || n > MAX_REMOTE_OP_BLOCKS) { out.status = RemoteStatus::BAD_REQUEST; return out; }
     pb::AllocateRequest req;
     req.set_num_blocks(n);
     req.set_component(static_cast<pb::Component>(component));
+    req.set_lease(lease);
     pb::AllocateResponse rep;
     grpc::ClientContext ctx;
     impl_->prepare(ctx);
@@ -117,11 +118,13 @@ AllocateReply GrpcRemoteOpClientTransport::allocate(int n, ComponentType compone
         return out;
     }
     out.slots.assign(rep.slots().begin(), rep.slots().end());
+    out.lease_id = rep.lease_id();
+    out.lease_ms = rep.lease_ms();
     return out;
 }
 
 AllocateComponentsReply GrpcRemoteOpClientTransport::allocate_components(
-        const std::vector<ComponentCount>& components) {
+        const std::vector<ComponentCount>& components, bool lease) {
     AllocateComponentsReply out;
     bool sane = true;
     int64_t total = 0;
@@ -131,6 +134,7 @@ AllocateComponentsReply GrpcRemoteOpClientTransport::allocate_components(
     }
     if (!sane || total > MAX_REMOTE_OP_BLOCKS) { out.status = RemoteStatus::BAD_REQUEST; return out; }
     pb::AllocateComponentsRequest req;
+    req.set_lease(lease);
     for (const ComponentCount& c : components) {
         pb::ComponentCount* m = req.add_components();
         m->set_component(static_cast<pb::Component>(c.component));
@@ -153,6 +157,8 @@ AllocateComponentsReply GrpcRemoteOpClientTransport::allocate_components(
     out.slots.resize(rep.components_size());
     for (int i = 0; i < rep.components_size(); i++)
         out.slots[i].assign(rep.components(i).slots().begin(), rep.components(i).slots().end());
+    out.lease_id = rep.lease_id();
+    out.lease_ms = rep.lease_ms();
     return out;
 }
 
@@ -199,7 +205,7 @@ QueryReply GrpcRemoteOpClientTransport::query(const uint64_t* hashes, int n,
 
 InsertResult GrpcRemoteOpClientTransport::insert(
         const uint64_t* hashes, int n, int start, int length,
-        const int32_t* slots, bool auto_recycle, ComponentType component) {
+        const int32_t* slots, bool auto_recycle, ComponentType component, uint64_t lease_id) {
     InsertResult out;
     if (!copyable(hashes, n) || !copyable(slots, length)) {
         out.error = InsertError::REMOTE_FAILED;
@@ -212,6 +218,7 @@ InsertResult GrpcRemoteOpClientTransport::insert(
     req.set_start(start);
     req.set_auto_recycle(auto_recycle);
     req.set_component(static_cast<pb::Component>(component));
+    req.set_lease_id(lease_id);
     pb::InsertResponse rep;
     grpc::ClientContext ctx;
     impl_->prepare(ctx);
@@ -232,7 +239,7 @@ InsertResult GrpcRemoteOpClientTransport::insert(
 
 InsertPathResult GrpcRemoteOpClientTransport::insert_path(
         const uint64_t* hashes, int n, int start, int length, const int32_t* full_slots,
-        const std::vector<ComponentRun>& runs, bool auto_recycle) {
+        const std::vector<ComponentRun>& runs, bool auto_recycle, uint64_t lease_id) {
     InsertPathResult out;
     out.runs.resize(runs.size());
     auto fail = [&](RemoteStatus st) {
@@ -253,6 +260,7 @@ InsertPathResult GrpcRemoteOpClientTransport::insert_path(
     req.set_start(start);
     req.mutable_full_slots()->Add(full_slots, full_slots + length);
     req.set_auto_recycle(auto_recycle);
+    req.set_lease_id(lease_id);
     for (const ComponentRun& r : runs) {
         pb::ComponentRun* m = req.add_runs();
         m->set_component(static_cast<pb::Component>(r.component));
@@ -284,15 +292,29 @@ InsertPathResult GrpcRemoteOpClientTransport::insert_path(
 
 RemoteStatus GrpcRemoteOpClientTransport::recycle(const int32_t* slots,
                                                   int num_slots,
-                                                  ComponentType component) {
+                                                  ComponentType component,
+                                                  uint64_t lease_id) {
     if (!copyable(slots, num_slots)) return RemoteStatus::BAD_REQUEST;
     pb::RecycleRequest req;
     req.mutable_slots()->Add(slots, slots + num_slots);
     req.set_component(static_cast<pb::Component>(component));
+    req.set_lease_id(lease_id);
     pb::RecycleResponse rep;
     grpc::ClientContext ctx;
     impl_->prepare(ctx);
     return to_remote_status(impl_->stub->Recycle(&ctx, req, &rep));
+}
+
+RemoteStatus GrpcRemoteOpClientTransport::renew(const uint64_t* lease_ids, int n, int* renewed) {
+    if (!copyable(lease_ids, n)) return RemoteStatus::BAD_REQUEST;
+    pb::RenewRequest req;
+    req.mutable_lease_ids()->Add(lease_ids, lease_ids + n);
+    pb::RenewResponse rep;
+    grpc::ClientContext ctx;
+    impl_->prepare(ctx);
+    const RemoteStatus st = to_remote_status(impl_->stub->Renew(&ctx, req, &rep));
+    if (renewed) *renewed = st == RemoteStatus::OK ? (int)rep.renewed() : 0;
+    return st;
 }
 
 RemoteStatus GrpcRemoteOpClientTransport::unlock(const uint64_t* hashes, int n,

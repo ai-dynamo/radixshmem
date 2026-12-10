@@ -26,9 +26,11 @@ public:
     InsertResult insert(const uint64_t* hashes, int n,
                         const int32_t* slots, int num_slots,
                         int start = 0, bool auto_recycle = true,
-                        ComponentType component = ComponentType::FULL);
+                        ComponentType component = ComponentType::FULL,
+                        const uint64_t* generation = nullptr);
     int allocate_slots(int num_slots, std::vector<int32_t>& out,
-                       ComponentType component = ComponentType::FULL);
+                       ComponentType component = ComponentType::FULL,
+                       uint64_t* generation = nullptr);
     void recycle_slots(const int32_t* slots, int num,
                        ComponentType component = ComponentType::FULL);
 

@@ -385,6 +385,239 @@ void test_allocate_components() {
     TEST_PASS();
 }
 
+void test_reservation_table() {
+    TEST_BEGIN("ReservationTable: take all or none, put back, renew, expire, a reset's reuse");
+    using Clock = ReservationTable::Clock;
+    using ms = std::chrono::milliseconds;
+    const auto FULL = ComponentType::FULL, SWA = ComponentType::SWA;
+    const auto t0 = Clock::now();
+    ReservationTable t(ms(1000), ms(100));
+    assert(t.enabled() && t.lease_ms() == 1000);
+    std::vector<int32_t> parts[NUM_COMPONENT_TYPES];
+    parts[(int)FULL] = {1, 2, 3};
+    parts[(int)SWA] = {7};
+    const uint64_t id = t.add(5, parts, t0);
+    assert(id != 0 && t.size() == 1 && t.reserved(FULL) == 3 && t.reserved(SWA) == 1);
+
+    uint64_t gen = 0;
+    const int32_t one_two[] = {1, 2}, one[] = {1}, three_twice[] = {3, 3}, one_nine[] = {1, 9};
+    assert(t.take(id, FULL, one_two, 2, gen) == ReservationTable::Take::OK && gen == 5);
+    assert(t.take(id, FULL, one, 1, gen) == ReservationTable::Take::FOREIGN);
+    assert(t.take(id, FULL, three_twice, 2, gen) == ReservationTable::Take::FOREIGN);
+    assert(t.take(id + 1, FULL, one, 1, gen) == ReservationTable::Take::GONE);
+    assert(t.reserved(FULL) == 1);
+    assert(t.put_back(id, FULL, {1}) && t.reserved(FULL) == 2);
+    assert(!t.put_back(id + 1, FULL, {2}));
+    std::vector<int32_t> held;
+    assert(t.take_held(id, FULL, one_nine, 2, held, gen) && held == std::vector<int32_t>{1});
+    assert(!t.take_held(id + 1, FULL, one, 1, held, gen));
+    const int32_t three[] = {3};
+    assert(t.any_held(FULL, three, 1) && !t.any_held(FULL, one, 1));
+
+    assert(t.renew(&id, 1, t0 + ms(900)) == 1);
+    assert(t.expire(t0 + ms(1950)).empty());
+    auto back = t.expire(t0 + ms(2001));
+    assert(back.size() == 1 && back[0].generation == 5);
+    assert(back[0].slots[(int)FULL] == std::vector<int32_t>{3} &&
+           back[0].slots[(int)SWA] == std::vector<int32_t>{7});
+    assert(t.size() == 0 && t.reserved(FULL) == 0 && t.reserved(SWA) == 0 && t.renew(&id, 1) == 0);
+
+    std::vector<int32_t> none[NUM_COMPONENT_TYPES];
+    assert(t.add(5, none) != 0 && t.size() == 0);
+
+    std::vector<int32_t> four[NUM_COMPONENT_TYPES];
+    four[(int)FULL] = {4};
+    const uint64_t old = t.add(1, four);
+    const uint64_t now = t.add(2, four);
+    assert(t.size() == 1 && t.reserved(FULL) == 1);
+    const int32_t s4[] = {4};
+    assert(t.take(old, FULL, s4, 1, gen) == ReservationTable::Take::GONE);
+    assert(t.take(now, FULL, s4, 1, gen) == ReservationTable::Take::OK && gen == 2 && t.size() == 1);
+    assert(t.put_back(now, FULL, {4}) && t.reserved(FULL) == 1);
+    assert(t.take(now, FULL, s4, 1, gen) == ReservationTable::Take::OK);
+    t.settle(now);
+    assert(t.size() == 0);
+
+    four[(int)FULL] = {5, 6};
+    t.add(3, four);
+    const int32_t s5[] = {5};
+    t.forget(FULL, s5, 1);
+    assert(t.size() == 1 && t.reserved(FULL) == 1);
+    TEST_PASS();
+}
+
+void test_leased_ops() {
+    TEST_BEGIN("leased allocate: insert and recycle name the lease, a reset or reuse frees nothing new");
+    Node node("lease");
+    GrpcRemoteOpServer server(0, kInstance);
+    server.start(*node.svc);
+    GrpcRemoteOpClientTransport cli(target_of(server.port()), 5000, kInstance);
+    const auto FULL = ComponentType::FULL;
+    ReservationTable& leases = node.svc->reservations();
+    const int n = 8;
+    auto h = make_hashes(1300, n);
+
+    AllocateReply a = cli.allocate(n, FULL, true);
+    assert(a.status == RemoteStatus::OK && a.error == InsertError::OK && (int)a.slots.size() == n);
+    assert(a.lease_id != 0 && a.lease_ms == RADIXSHMEM_ALLOC_LEASE_MS && leases.reserved(FULL) == n);
+    InsertResult bad = cli.insert(h.data(), n, 0, n, a.slots.data(), true);
+    assert(bad.error == InsertError::REMOTE_FAILED && bad.remote_status == RemoteStatus::BAD_REQUEST);
+    assert(cli.recycle(a.slots.data(), n) == RemoteStatus::BAD_REQUEST);
+    InsertResult wrong = cli.insert(h.data(), n, 0, n, a.slots.data(), true, FULL, a.lease_id + 1);
+    assert(wrong.remote_status == RemoteStatus::OK && wrong.error == InsertError::LEASE_EXPIRED);
+    assert(node.used() == (uint32_t)n && leases.reserved(FULL) == n);
+
+    InsertResult half = cli.insert(h.data(), n, 0, 4, a.slots.data(), true, FULL, a.lease_id);
+    assert(half.error == InsertError::OK && half.unused_slots.empty() && leases.reserved(FULL) == 4);
+    InsertResult twice = cli.insert(h.data(), n, 0, 4, a.slots.data(), true, FULL, a.lease_id);
+    assert(twice.error == InsertError::LEASE_EXPIRED && node.used() == (uint32_t)n);
+
+    AllocateReply b = cli.allocate(4, FULL, true);
+    InsertResult dup = cli.insert(h.data(), n, 0, 4, b.slots.data(), false, FULL, b.lease_id);
+    assert(dup.error == InsertError::OK && dup.unused_slots.size() == 4 && leases.reserved(FULL) == 8);
+    assert(cli.recycle(b.slots.data(), 4, FULL, b.lease_id) == RemoteStatus::OK);
+    assert(cli.recycle(b.slots.data(), 4, FULL, b.lease_id) == RemoteStatus::OK);
+    assert(node.used() == (uint32_t)n && leases.reserved(FULL) == 4);
+    assert(cli.recycle(a.slots.data(), 1, FULL, a.lease_id) == RemoteStatus::OK);
+    assert(cli.recycle(a.slots.data() + 4, 4, FULL, a.lease_id) == RemoteStatus::OK);
+    assert(node.used() == 4 && leases.size() == 0);
+
+    const uint64_t ids[] = {0, 0};
+    AllocateReply c = cli.allocate(2, FULL, true);
+    uint64_t live[] = {c.lease_id, c.lease_id + 1};
+    int renewed = -1;
+    assert(cli.renew(live, 2, &renewed) == RemoteStatus::OK && renewed == 1);
+    assert(cli.renew(ids, 2, &renewed) == RemoteStatus::OK && renewed == 0);
+    node.client->reset();
+    assert(node.used() == 0);
+    auto g = make_hashes(1400, 2);
+    InsertResult late = cli.insert(g.data(), 2, 0, 2, c.slots.data(), true, FULL, c.lease_id);
+    assert(late.error == InsertError::RESET && late.unused_slots.empty() && node.used() == 0);
+    assert(node.client->query(g.data(), 2, COMPONENT_MASK_FULL, true, false, false).common_hit == 0);
+
+    AllocateReply d = cli.allocate(4, FULL, true);
+    node.client->reset();
+    AllocateReply e = cli.allocate(kMaxBlocks / 2);
+    assert(e.error == InsertError::OK && node.used() == kMaxBlocks / 2);
+    assert(cli.recycle(d.slots.data(), 4, FULL, d.lease_id) == RemoteStatus::OK);
+    assert(node.used() == kMaxBlocks / 2);
+    assert(cli.recycle(e.slots.data(), (int)e.slots.size()) == RemoteStatus::OK && node.used() == 0);
+
+    AllocateReply alone = cli.allocate(kMaxBlocks / 2 + 1, FULL, true);
+    assert(alone.error == InsertError::OK && alone.lease_id != 0);
+    assert(cli.allocate(1, FULL, true).error == InsertError::MEMPOOL_FULL);
+    assert(cli.recycle(alone.slots.data(), (int)alone.slots.size(), FULL, alone.lease_id) ==
+           RemoteStatus::OK);
+    AllocateReply most = cli.allocate(kMaxBlocks / 2, FULL, true);
+    assert(most.error == InsertError::OK && most.lease_id != 0);
+    assert(cli.allocate(1, FULL, true).error == InsertError::MEMPOOL_FULL);
+    AllocateReply plain = cli.allocate(1);
+    assert(plain.error == InsertError::OK && plain.lease_id == 0 && plain.lease_ms == 0);
+    assert(cli.recycle(plain.slots.data(), 1) == RemoteStatus::OK);
+    assert(cli.recycle(most.slots.data(), (int)most.slots.size(), FULL, most.lease_id) ==
+           RemoteStatus::OK);
+    assert(node.used() == 0 && leases.reserved(FULL) == 0);
+    server.stop();
+    expect_healthy(*node.client);
+    TEST_PASS();
+}
+
+void test_leased_components() {
+    TEST_BEGIN("leased AllocateComponents: InsertPath takes every part or none");
+    Node node("leasecomp", kMaxBlocks, true);
+    GrpcRemoteOpServer server(0, kInstance);
+    server.start(*node.svc);
+    GrpcRemoteOpClientTransport cli(target_of(server.port()), 5000, kInstance);
+    const auto FULL = ComponentType::FULL, SWA = ComponentType::SWA, MAMBA = ComponentType::MAMBA;
+    ReservationTable& leases = node.svc->reservations();
+    const Counts counts = {{MAMBA, 2}, {FULL, 8}, {SWA, 4}};
+    const int n = 8;
+    auto h = make_hashes(1500, n);
+
+    AllocateComponentsReply r = cli.allocate_components(counts, true);
+    assert(r.status == RemoteStatus::OK && r.error == InsertError::OK && r.lease_id != 0);
+    assert(leases.reserved(FULL) == 8 && leases.reserved(SWA) == 4 && leases.reserved(MAMBA) == 2);
+    auto path = [&](const AllocateComponentsReply& x, std::vector<int32_t> swa, uint64_t lease) {
+        return cli.insert_path(h.data(), n, 0, n, x.slots[1].data(),
+                               {{SWA, n, swa}, {MAMBA, 4, {x.slots[0][0]}},
+                                {MAMBA, n, {x.slots[0][1]}}}, true, lease);
+    };
+    InsertPathResult bad = path(r, r.slots[2], 0);
+    assert(bad.remote_status == RemoteStatus::BAD_REQUEST && node.used() == 8);
+    InsertPathResult p = path(r, r.slots[2], r.lease_id);
+    assert(p.remote_status == RemoteStatus::OK && p.full.error == InsertError::OK);
+    for (const InsertResult& x : p.runs) assert(x.error == InsertError::OK && x.unused_slots.empty());
+    assert(leases.size() == 0);
+    assert((int)node.client->query(h.data(), n, COMPONENT_MASK_ALL, true, false, false).common_hit == n);
+
+    AllocateComponentsReply r2 = cli.allocate_components(counts, true);
+    std::vector<int32_t> mixed = r2.slots[2];
+    mixed.back() = r.slots[2].back();
+    InsertPathResult no = path(r2, mixed, r2.lease_id);
+    assert(no.remote_status == RemoteStatus::OK && no.full.error == InsertError::LEASE_EXPIRED);
+    for (const InsertResult& x : no.runs) assert(x.error == InsertError::LEASE_EXPIRED);
+    assert(leases.reserved(FULL) == 8 && leases.reserved(SWA) == 4 && leases.reserved(MAMBA) == 2);
+    for (size_t i = 0; i < counts.size(); i++)
+        assert(cli.recycle(r2.slots[i].data(), (int)r2.slots[i].size(), counts[i].component,
+                           r2.lease_id) == RemoteStatus::OK);
+    assert(leases.size() == 0 && node.used() == 8);
+    AllocateComponentsReply big = cli.allocate_components({{FULL, kMaxBlocks / 2 + 1}}, true);
+    assert(big.error == InsertError::OK);
+    assert(cli.allocate_components({{SWA, 1}, {FULL, 1}}, true).error == InsertError::MEMPOOL_FULL);
+    assert(cli.recycle(big.slots[0].data(), (int)big.slots[0].size(), FULL, big.lease_id) ==
+           RemoteStatus::OK);
+    assert(node.used() == 8 && leases.size() == 0);
+    server.stop();
+    expect_healthy(*node.client);
+    TEST_PASS();
+}
+
+void test_lease_expiry() {
+    TEST_BEGIN("an unused reservation is reclaimed after lease + grace unless renewed, never across a reset");
+    ::setenv("RADIXSHMEM_ALLOC_LEASE_MS", "300", 1);
+    ::setenv("RADIXSHMEM_ALLOC_LEASE_GRACE_MS", "100", 1);
+    {
+        Node node("leaseexp");
+        ::unsetenv("RADIXSHMEM_ALLOC_LEASE_MS");
+        ::unsetenv("RADIXSHMEM_ALLOC_LEASE_GRACE_MS");
+        GrpcRemoteOpServer server(0, kInstance);
+        server.start(*node.svc);
+        GrpcRemoteOpClientTransport cli(target_of(server.port()), 5000, kInstance);
+        const auto FULL = ComponentType::FULL;
+        auto h = make_hashes(1600, 4);
+
+        AllocateReply a = cli.allocate(4, FULL, true);
+        AllocateReply b = cli.allocate(4, FULL, true);
+        assert(a.lease_ms == 300 && node.used() == 8);
+        const auto start = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() - start < std::chrono::milliseconds(1000)) {
+            int renewed = 0;
+            assert(cli.renew(&b.lease_id, 1, &renewed) == RemoteStatus::OK && renewed == 1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        assert(node.used() == 4);
+        assert(cli.insert(h.data(), 4, 0, 4, a.slots.data(), true, FULL, a.lease_id).error ==
+               InsertError::LEASE_EXPIRED);
+        assert(cli.insert(h.data(), 4, 0, 4, b.slots.data(), true, FULL, b.lease_id).error ==
+               InsertError::OK);
+        assert(node.used() == 4 && node.svc->reservations().size() == 0);
+
+        node.client->reset();
+        AllocateReply c = cli.allocate(4, FULL, true);
+        node.client->reset();
+        std::vector<int32_t> mine;
+        assert(node.client->allocate_slots(kMaxBlocks, mine) == kMaxBlocks);
+        assert(wait_until([&] { return node.svc->reservations().size() == 0; }, 2000));
+        assert(node.used() == kMaxBlocks);
+        node.client->recycle_slots(mine.data(), (int)mine.size());
+        assert(node.used() == 0);
+        (void)c;
+        server.stop();
+        expect_healthy(*node.client);
+    }
+    TEST_PASS();
+}
+
 // ---- deadline: TIMEOUT, the op still runs once, the client never replays ----
 void test_dedup_prefix() {
     TEST_BEGIN("DedupPrefix drops a covered leaf; RADIXSHMEM_DISABLE_AUTO_DEDUP=1 keeps it");
@@ -789,13 +1022,14 @@ struct FakeTransport final : IRemoteOpClientTransport {
     bool up = true;
     int calls = 0;
 
-    AllocateReply allocate(int, ComponentType) override {
+    AllocateReply allocate(int, ComponentType, bool) override {
         calls++;
         AllocateReply r;
         r.status = next;
         return r;
     }
-    AllocateComponentsReply allocate_components(const std::vector<ComponentCount>&) override {
+    AllocateComponentsReply allocate_components(const std::vector<ComponentCount>&,
+                                                bool) override {
         calls++;
         AllocateComponentsReply r;
         r.status = next;
@@ -808,21 +1042,26 @@ struct FakeTransport final : IRemoteOpClientTransport {
         return r;
     }
     InsertResult insert(const uint64_t*, int, int, int, const int32_t*, bool,
-                        ComponentType) override {
+                        ComponentType, uint64_t) override {
         calls++;
         InsertResult r;
         r.remote_status = next;
         return r;
     }
     InsertPathResult insert_path(const uint64_t*, int, int, int, const int32_t*,
-                                 const std::vector<ComponentRun>& runs, bool) override {
+                                 const std::vector<ComponentRun>& runs, bool,
+                                 uint64_t) override {
         calls++;
         InsertPathResult r;
         r.remote_status = next;
         r.runs.resize(runs.size());
         return r;
     }
-    RemoteStatus recycle(const int32_t*, int, ComponentType) override {
+    RemoteStatus recycle(const int32_t*, int, ComponentType, uint64_t) override {
+        calls++;
+        return next;
+    }
+    RemoteStatus renew(const uint64_t*, int, int*) override {
         calls++;
         return next;
     }
@@ -1268,6 +1507,10 @@ int main() {
     test_insert_path();
     test_insert_path_rejects_bad_runs();
     test_allocate_components();
+    test_reservation_table();
+    test_leased_ops();
+    test_leased_components();
+    test_lease_expiry();
     test_dedup_prefix();
     test_dedup_move();
     test_dedup_move_fallbacks();
