@@ -566,7 +566,7 @@ The server goes from `starting` to `waiting` (no geometry yet), `configuring` an
 | `describe()` | The `NodeInfo` ([5.2](#52-radixshmemradixclient)). |
 | `nodes()` | Every live server of the cluster as a dict (`node_name`, `role`, `rank`, `mode`, `data_plane`, `endpoint`), ranked nodes first. |
 | `stats()` | A dict of counters: transfers, jobs, the index and its pools, and `writeback` when write-back runs. |
-| `close()` | Stops the server. |
+| `close()` | Stops the server. It first removes the routes of its tree's nodes from the RHT, so peers stop picking it, then stops serving them and leaves the cluster. A killed server leaves its routes until it rejoins. |
 | `mode`, `geometry`, `endpoint`, `index`, `writeback_handler` | Properties; `index` is the `_core.RadixServer`. |
 
 ### 5.2 `radixshmem.RadixClient`

@@ -217,6 +217,8 @@ private:
     // leader of a new cluster deletes all of them, a node rejoining a formed
     // cluster those of its rank. Redis only.
     void drop_stale_routes(bool whole_cluster);
+    // Removes this rank's routes, listed from the local tree (shutdown).
+    void drop_own_routes(bool log = true);
     // Round 2 of the rendezvous, once the shard map is known: the RDMA side if a
     // plane needs it, the RHT shard (holders), the RPC endpoint.
     void setup_planes(PeerEntry& e);

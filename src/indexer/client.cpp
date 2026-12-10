@@ -291,6 +291,18 @@ PeerFaultCounters* RadixClient::peer_faults() const {
     return local_ ? local_->tree().peer_faults() : nullptr;
 }
 
+int RadixClient::drop_own_routes() {
+    if (!rht_ || !local_) return 0;
+    const int32_t rank = peer_reg_->my_rank();
+    if (rank < 0) return 0;
+    std::vector<RhtRemoveEntry> own;
+    for (const NodeHead& h : local_->tree().node_heads()) own.push_back({h.first_hash, rank, h.tree_node_id});
+    if (own.empty()) return 0;
+    rht_->remove_batch(own.data(), (int)own.size());
+    rht_->flush();
+    return (int)own.size();
+}
+
 void RadixClient::remove_evicted_from_rht(const EvictedKey* entries, int count) {
     if (!rht_ || count <= 0) return;
     int my_rank = peer_reg_->my_rank();

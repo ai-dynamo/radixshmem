@@ -189,6 +189,9 @@ public:
     void recycle_slots_if(uint64_t generation, const int32_t* slots, int num, ComponentType component);
     // The instance id `rank` registered with; 0 while it is down or unknown.
     uint64_t peer_instance(int rank) const;
+    // Server-side, on shutdown: removes the routes of every node of the local tree, so
+    // peers stop picking this rank at once. Returns how many it removed.
+    int drop_own_routes();
 
     // Remote ops are rank-first and stateless from the caller's view: the client
     // opens/reuses one cached session per rank internally. An illegal rank yields
