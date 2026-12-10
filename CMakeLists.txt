@@ -688,6 +688,22 @@ foreach(_t ${_dataplane_tests})
         ENVIRONMENT "RADIXSHMEM_TRANSFER_PLUGIN_DIR=${_radixshmem_plugin_dir}")
 endforeach()
 
+# Real Mooncake backend against a stub engine, so it runs without Mooncake installed.
+add_executable(test_mooncake_release
+    tests/dataplane/test_mooncake_release.cpp
+    src/transfer/mooncake/mooncake_backend.cpp
+    src/transfer/range_merge.cpp)
+target_include_directories(test_mooncake_release PRIVATE
+    ${CMAKE_SOURCE_DIR}/tests/dataplane/mooncake_stub
+    ${CMAKE_SOURCE_DIR}/tests/dataplane
+    ${CMAKE_SOURCE_DIR}/src/transfer/mooncake
+    ${CMAKE_SOURCE_DIR}/src/transfer
+    ${CMAKE_SOURCE_DIR}/include)
+set_property(TARGET test_mooncake_release PROPERTY CXX_STANDARD 20)
+target_link_libraries(test_mooncake_release PRIVATE pthread)
+radixshmem_enable_asserts(test_mooncake_release)
+add_test(NAME test_mooncake_release COMMAND test_mooncake_release)
+
 # ---------- radixshmem._core: the pybind11 extension module (index and data plane) ----------
 option(BUILD_PYTHON_MODULES "Build the radixshmem._core pybind11 extension" ON)
 option(RADIXSHMEM_REQUIRE_KV_EVENTS "Fail the configuration when test_kv_events cannot run" OFF)

@@ -77,6 +77,7 @@ public:
 
     virtual XferState wait(BatchHandle h, int timeout_ms) = 0;
 
+    // Any non-XFER_OK result leaves the batch live and its handle valid for retry.
     virtual int  release(BatchHandle h) = 0;
 
     virtual const char* backend_name() const = 0;

@@ -527,9 +527,10 @@ int MooncakeBackend::release(BatchHandle h) {
         if (st.IsBatchBusy()) return XFER_EBUSY;
         fprintf(stderr, "[radixshmem] MooncakeBackend: freeBatchID failed: %.*s\n",
                 (int)st.message().size(), st.message().data());
+        return XFER_EBACKEND;   // keep the ID so the caller can retry
     }
     batches_.erase(it);
-    return st.ok() ? XFER_OK : XFER_EBACKEND;
+    return XFER_OK;
 }
 
 } // namespace
