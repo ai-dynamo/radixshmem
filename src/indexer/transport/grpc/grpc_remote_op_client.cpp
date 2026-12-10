@@ -48,6 +48,11 @@ bool copyable(const void* p, int n) {
     return n >= 0 && n <= MAX_REMOTE_OP_BLOCKS && (n == 0 || p);
 }
 
+// gRPC 1.30 defaults to epollex, where only the backup poller (100 events every 5 s) reads an idle
+// client channel: with hundreds of peers, keepalive acks go unread and the watchdog closes healthy
+// connections, failing their calls. With epoll1 every polling thread reads them. Set before grpc_init.
+const bool kPollStrategySet = [] { return ::setenv("GRPC_POLL_STRATEGY", "epoll1", 0) == 0; }();
+
 }  // namespace
 
 int grpc_remote_op_timeout_ms() {
@@ -80,7 +85,7 @@ GrpcRemoteOpClientTransport::GrpcRemoteOpClientTransport(
     args.SetMaxSendMessageSize(kGrpcRemoteOpMaxMessageBytes);
     args.SetMaxReceiveMessageSize(kGrpcRemoteOpMaxMessageBytes);
     args.SetInt(GRPC_ARG_KEEPALIVE_TIME_MS, kGrpcRemoteOpKeepaliveMs);
-    args.SetInt(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, 5000);
+    args.SetInt(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, 20000);   // > the 5 s backup poll, see kPollStrategySet
     args.SetInt(GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS, 1);
     args.SetInt(GRPC_ARG_HTTP2_MAX_PINGS_WITHOUT_DATA, 0);
     args.SetInt(GRPC_ARG_HTTP2_MIN_SENT_PING_INTERVAL_WITHOUT_DATA_MS,
