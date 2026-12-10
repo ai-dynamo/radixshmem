@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 
 from radixshmem._data import (COMPONENT_MASK_FULL, COMPONENT_MASK_MAMBA, COMPONENT_MASK_SWA, INVALID_BATCH,
-                              PEER_SLOT_BYTES_UNCHECKED, XFER_EBUSY, XFER_EGEOMETRY, XFER_EINVAL, XFER_ENOENT,
+                              PEER_SLOT_BYTES_UNCHECKED, XFER_EBACKEND, XFER_EBUSY, XFER_EGEOMETRY, XFER_EINVAL, XFER_ENOENT,
                               XFER_OK, ComponentType, PoolGeometry, SegmentInfo, SlotPoolConfig, SlotStore,
                               SlotStoreConfig, SlotTransfer, StoreGeometry, TransferBackend, XferOp, XferState)
 
@@ -238,9 +238,12 @@ def test_detach_while_inflight(make_store):
     assert x.peer_geometry("peerK") is not None
 
     # A release the backend refuses frees nothing and keeps the peer held.
-    be.release_rc = XFER_EBUSY
-    assert x.release(h1) == XFER_EBUSY
-    assert x.detach_peer("peerK") == XFER_EBUSY
+    for rc in (XFER_EBUSY, XFER_EBACKEND, XFER_ENOENT, XFER_EINVAL, XFER_EGEOMETRY):
+        be.release_rc = rc
+        for _ in range(2):
+            assert x.release(h1) == rc
+            assert x.detach_peer("peerK") == XFER_EBUSY and be.closes == 0
+            assert x.peer_geometry("peerK") is not None
     be.release_rc = XFER_OK
 
     h2, _ = x.write("peerK", [0, 1], [0, 1])

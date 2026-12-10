@@ -178,9 +178,9 @@ class SlotTransfer:
         return self._backend.wait(handle, timeout_ms)
 
     def release(self, handle: int) -> int:
-        """XFER_OK, or XFER_EBUSY while the batch still runs; a refused release keeps the peer held."""
+        """XFER_OK, or the backend's error; a refused release keeps the peer held."""
         rc = self._backend.release(handle)
-        if rc == XFER_EBUSY:
+        if rc != XFER_OK:
             return rc
         with self._mu:
             peer = self._batch_peer.pop(handle, None)
