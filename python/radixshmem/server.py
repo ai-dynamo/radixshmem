@@ -209,7 +209,7 @@ class _ServerRegistry:
         self._kv = _core.EtcdKv(registry)
         self._base = f"radix/{cluster_id}/"
         self.lease = self._kv.grant_lease(_LEASE_TTL_S)
-        self._kv.keep_alive(self.lease)
+        self._kv.keep_alive_owned(self.lease)
         self.geometry_lease = 0          # the shared lease this server renews, 0 = none
 
     def _list(self, sub: str) -> List[Tuple[str, Dict[str, Any]]]:

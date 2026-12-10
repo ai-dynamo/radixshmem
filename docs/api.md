@@ -69,7 +69,7 @@ The layout of one tree, fixed when the server creates it; processes that attach 
 | `expected_min_nodes` | `int` | `0` | `bootstrap()` waits until this many nodes (with the RDMA RHT, at least `RADIXSHMEM_RHT_SHARDS`) have registered and stayed unchanged for `settle_ms`. > 1 selects cluster mode. |
 | `settle_ms` | `int` | `500` | See `expected_min_nodes`. |
 | `bootstrap_timeout_sec` | `int` | `60` | Timeout of the etcd rendezvous and connection setup. |
-| `lease_ttl_sec` | `int` | `30` | TTL of the node's etcd lease (at least 5): how long the keys of a killed node, or the `/config` of a stopped cluster, outlive it. |
+| `lease_ttl_sec` | `int` | `30` | TTL of the node's etcd lease (at least 5): how long the keys of a killed node, or the `/config` of a stopped cluster, outlive it. A node cut off from etcd for longer, which peers then see leave, gets the lease back under the same id with its keys once it reconnects, while its rank slot still names it. |
 | `register_chunk_tokens` | `int` | `4096` | Copied into `shm.register_chunk_tokens` by `bootstrap()`. |
 | `writeback_enabled` | `bool` | `false` | Background eviction holds evicted slots for write-back; see [write-back queue](#write-back-queue). |
 | `writeback_max_held_ratio` | `float` | `0.05` | Background eviction pauses while unfinished write-backs hold this share of a pool. |
@@ -658,7 +658,7 @@ The C++ classes, with these differences:
 - `RadixServer` adds `pop_writeback`, `complete_writeback`, `drop_writeback`, `set_writeback_active`, `writeback_stats` and `reset_generation` for the write-back queue.
 - `compute_hashes(token_ids, tokens_per_block)`, also as `radixshmem.compute_hashes`.
 - `kvevent_enabled()` and `kvevent_drain(max_hashes)` on `RadixClient` read the region's KV-event ring ([5.6](#56-kv-event-stream)); `kvevent_drain` returns `(records, overflow)`, records as `(kind, uint64 hashes)`. One reader per process; the server's publisher is the intended one.
-- `EtcdKv(registry)`: `put`, `create` (put if absent), `get`, `get_prefix`, `count`, `delete`, `grant_lease`, `keep_alive`, `keep_alive_stop`, `revoke`.
+- `EtcdKv(registry)`: `put`, `create` (put if absent), `get`, `get_prefix`, `count`, `delete`, `grant_lease`, `keep_alive`, `keep_alive_owned`, `keep_alive_stop`, `revoke`. `keep_alive` renews a lease again after a gap while it exists. `keep_alive_owned(lease, guard_key="", guard_value="")` is for a lease the process granted and uses alone: once it expired it is granted again under the same id with the keys the process put on it, unless one of them was taken meanwhile or `guard_key` no longer holds `guard_value`.
 - Calls release the GIL while they run in C++.
 
 ### 5.6 KV-event stream

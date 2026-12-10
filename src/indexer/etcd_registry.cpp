@@ -176,7 +176,9 @@ bool EtcdRegistry::run_rendezvous(std::vector<PeerEntry>& out) {
         if (config_preexisting_ && read_my_rank() < 0) {
             fprintf(stderr, "[EtcdRegistry %s] role=joiner (data peer)\n",
                     node_name_.c_str());
-            return join_existing(out);
+            if (!join_existing(out)) return false;
+            own_lease();
+            return true;
         } else if (config_preexisting_) {
             fprintf(stderr, "[EtcdRegistry %s] role=rejoin\n", node_name_.c_str());
             ok = follower_flow(out, false);
@@ -207,11 +209,24 @@ bool EtcdRegistry::run_rendezvous(std::vector<PeerEntry>& out) {
         }
         fprintf(stderr, "[EtcdRegistry %s] cluster ready (%d nodes)\n",
                 node_name_.c_str(), world);
+        own_lease();
         return true;
     } catch (const std::exception& ex) {
         fprintf(stderr, "[EtcdRegistry %s] rendezvous failed: %s\n",
                 node_name_.c_str(), ex.what());
         return false;
+    }
+}
+
+// A node cut off from etcd for a TTL loses its lease, and peers drop it. Once it is
+// back, the lease comes back with this node's keys, while its rank slot still
+// names it.
+void EtcdRegistry::own_lease() {
+    try {
+        impl_->cli.keep_alive_owned(lease_id_, impl_->keys.rank_slot(rs_.cfg_.rank), node_name_);
+    } catch (const std::exception& ex) {
+        fprintf(stderr, "[EtcdRegistry %s] lease %llx is not restored if it expires: %s\n",
+                node_name_.c_str(), (unsigned long long)lease_id_, ex.what());
     }
 }
 

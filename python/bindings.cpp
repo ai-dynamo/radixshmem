@@ -623,6 +623,13 @@ PYBIND11_MODULE(_core, m) {
              py::arg("ttl_s"), py::call_guard<py::gil_scoped_release>())
         .def("keep_alive", [](etcd::Client& c, int64_t lease) { c.keep_alive(lease); },
              py::arg("lease"), py::call_guard<py::gil_scoped_release>())
+        .def("keep_alive_owned",
+             [](etcd::Client& c, int64_t lease, const std::string& guard_key,
+                const std::string& guard_value) { c.keep_alive_owned(lease, guard_key, guard_value); },
+             py::arg("lease"), py::arg("guard_key") = "", py::arg("guard_value") = "",
+             py::call_guard<py::gil_scoped_release>(),
+             "Renew a lease this process granted; once it expires it is granted again with "
+             "its keys, while guard_key holds guard_value and nobody took them.")
         .def("keep_alive_stop", [](etcd::Client& c, int64_t lease) { c.keep_alive_stop(lease); },
              py::arg("lease"), py::call_guard<py::gil_scoped_release>(),
              "Stop renewing without revoking; the keys live on while another holder renews.")

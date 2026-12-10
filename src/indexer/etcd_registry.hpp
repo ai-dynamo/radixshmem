@@ -30,7 +30,8 @@ public:
 
     bool run_rendezvous(std::vector<PeerEntry>& out) override;
 
-    // Kept alive for the object's lifetime; the destructor revokes it.
+    // Kept alive for the object's lifetime, granted again under the same id if it
+    // expires while this node holds its rank slot; the destructor revokes it.
     int64_t lease_id() const { return lease_id_; }
 
 private:
@@ -54,6 +55,8 @@ private:
     bool reclaim_previous_run();
     // Renew the cluster lease that holds /config and the rank slots.
     bool attach_cluster_lease();
+    // Once the rank is known: restore the node lease and its keys after it expires.
+    void own_lease();
     // Decode /config, renew the cluster lease, check it against this node's
     // settings when it predates this run, and install it.
     bool adopt_config(const std::string& cfg_val);
