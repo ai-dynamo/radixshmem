@@ -34,7 +34,10 @@ import uuid
 from collections import deque
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
 
 from radixshmem import _core, _geometry, rpc
 from radixshmem._core import ComponentType, EvictPolicy
@@ -311,10 +314,11 @@ def _parse_item(item) -> Tuple[int, int, List[int], List[int], str]:
 
 class _Job:
     __slots__ = ("ticket", "items", "segs", "replies", "left", "deadline", "done", "done_at", "waiters",
-                 "submitted_ns")
+                 "submitted_ns", "generation")
 
-    def __init__(self, items: List[TransferItem], deadline: float):
+    def __init__(self, items: List[TransferItem], deadline: float, generation: Optional[int] = None):
         self.submitted_ns = time.perf_counter_ns()
+        self.generation = generation   # the index's reset_generation when the client staged the slots
         self.ticket = 0
         self.items = items
         self.segs: List[Optional[str]] = []
@@ -403,6 +407,9 @@ class RadixServer:
         self._rejected: Optional[Dict[str, Any]] = None   # cluster geometry this node could not take
         self._peers: Dict[int, str] = {}
         self._zombies: List[int] = []
+        self._zombie_slots: Dict[int, Tuple[int, List[int]]] = {}   # zombie transfer -> (component, local slots)
+        self._kept: Dict[int, int] = {}            # transfer whose slots a reset kept -> that reset's generation
+        self._reset_reqs: List[Any] = []
         self._rpc = None
         self._stop = threading.Event()
         self._poller: Optional[threading.Thread] = None
@@ -430,7 +437,8 @@ class RadixServer:
             "Describe": lambda _: vars(self.describe()),
             "WaitReady": lambda r: vars(self.wait_ready(r["timeout_ms"] / 1000)),
             "Configure": lambda r: vars(self.configure(r["geometry"])),
-            "Submit": lambda r: {"ticket": self.submit(r["items"], r["timeout_ms"])},
+            "Submit": lambda r: {"ticket": self.submit(r["items"], r["timeout_ms"], r.get("generation"))},
+            "Reset": lambda r: {"generation": self.reset_index(bool(r.get("force", False)))},
             "WaitAny": lambda r: self.wait_any(r["tickets"], r["timeout_ms"]),
             "Stats": lambda _: self.stats(),
             "Nodes": lambda _: {"nodes": self.nodes()},
@@ -651,6 +659,7 @@ class RadixServer:
             from radixshmem import _data
 
             self._zombies = [h for h in self._zombies if xfer.release(h) == _data.XFER_EBUSY]
+            self._zombie_slots, self._kept = {}, {}   # the index they refer to is gone
             if store is not None:
                 # The next store registers anew; a stale range would split the segment peers open.
                 rc = xfer.backend.unregister_memory(store.data_addr)
@@ -835,7 +844,7 @@ class RadixServer:
             raise RuntimeError("server is closed")
 
     def stats(self) -> Dict[str, Any]:
-        idx = self._index
+        idx, iclient = self._index, self._iclient
         with self._jobs_mu:
             out = {"mode": self._mode, "transfers": self.transfers,
                    "transfer_failures": self.transfer_failures, "transfer_bytes": self.transfer_bytes,
@@ -845,6 +854,8 @@ class RadixServer:
             out["writeback"] = {**self._wb_handler.stats(), **idx.writeback_stats(),
                                 "failed": wb.failed if wb else 0}
         if idx is not None:
+            out["dedup"] = idx.dedup_stats()
+            out["write_grants"] = dict(zip(("push", "move"), iclient.write_grants()))
             out.update(rank=idx.rank(), world_size=idx.world_size(),
                        total_radix_nodes=idx.total_radix_nodes(), total_blocks=idx.total_blocks(),
                        data_pool_utilization=idx.data_pool_utilization(),
@@ -932,14 +943,14 @@ class RadixServer:
 
     # ---------------------------------------------------------------- jobs
 
-    def submit(self, items: Sequence[TransferItem], timeout_ms: int) -> int:
+    def submit(self, items: Sequence[TransferItem], timeout_ms: int, generation: Optional[int] = None) -> int:
         if self._mode != MODE_READY:
             raise DataPlaneUnavailable(f"server is {self._mode}")
         if self._store is None:
             raise DataPlaneUnavailable("index-only server has no data plane")
         if self._xfer is None:
             raise DataPlaneUnavailable("standalone server has no peers")
-        job = _Job([_parse_item(it) for it in items], time.monotonic() + timeout_ms / 1000)
+        job = _Job([_parse_item(it) for it in items], time.monotonic() + timeout_ms / 1000, generation)
         for i, (rank, _, _, _, _) in enumerate(job.items):
             try:
                 job.segs.append(self._peer(rank))
@@ -966,6 +977,67 @@ class RadixServer:
                 self._thread.start()
         self._wake.set()
         return job.ticket
+
+    def reset_index(self, force: bool = False) -> int:
+        """Reset the index. Local slots an issued read or write may still use stay allocated until
+        it ends, and transfers of slots staged before the reset are not issued. Raises ResetBusy
+        while other nodes may write into slots granted to them, unless `force`. Returns the new
+        reset_generation."""
+        with self._cv:
+            iclient, xfer = self._iclient, self._xfer
+        if iclient is None:
+            raise DataPlaneUnavailable(f"server is {self._mode}: no index to reset")
+        if xfer is None:   # no data plane: no transfer can be in flight
+            if not iclient.reset(None, force):
+                raise rpc.ResetBusy.of(*iclient.write_grants())
+            return int(iclient.reset_generation())
+        req = SimpleNamespace(done=threading.Event(), generation=0, error=None, force=force)
+        with self._jobs_mu:
+            if self._stop.is_set():
+                raise DataPlaneUnavailable("server is closing")
+            self._reset_reqs.append(req)
+            if self._thread is None:
+                self._running = True
+                self._thread = threading.Thread(target=self._transfer_loop, name="radixshmem-transfer",
+                                                daemon=True)
+                self._thread.start()
+        self._wake.set()
+        while not req.done.wait(1.0):
+            thread = self._thread
+            if thread is None or not thread.is_alive():
+                raise DataPlaneUnavailable("the transfer loop stopped before the reset")
+        if req.error is not None:
+            raise req.error
+        return req.generation
+
+    def _reset_in_loop(self, inflight: List[tuple]) -> None:
+        """Runs on the transfer loop, so no transfer is issued or retired meanwhile."""
+        with self._jobs_mu:
+            reqs, self._reset_reqs = self._reset_reqs, []
+        held = dict(self._zombie_slots)
+        for job, i, h, *_ in inflight:
+            _, kind, _, local, _ = job.items[i]
+            held[h] = (int(kind), local)
+        keep: List[List[int]] = [[], [], []]
+        for kind, local in held.values():
+            keep[kind].extend(int(s) for s in local)
+        generation, error = 0, None
+        try:
+            if not self._iclient.reset(keep, any(r.force for r in reqs)):
+                raise rpc.ResetBusy.of(*self._iclient.write_grants())
+            generation = int(self._iclient.reset_generation())
+            self._kept = {h: generation for h in held}
+        except Exception as e:  # noqa: BLE001 - every caller waiting for this reset gets the error
+            error = e
+        for r in reqs:
+            r.generation, r.error = generation, error
+            r.done.set()
+
+    def _release_kept(self, h: int, kind: int, local: List[int]) -> None:
+        generation = self._kept.pop(h, None)
+        iclient = self._iclient
+        if generation is not None and iclient is not None:
+            iclient.release_kept_slots(np.asarray(local, dtype=np.int32), ComponentType(kind), generation)
 
     def wait_any(self, tickets: Sequence[int], timeout_ms: int) -> Dict[str, Any]:
         ev = threading.Event()
@@ -1015,17 +1087,25 @@ class RadixServer:
         inflight: List[tuple] = []
         last_gc = time.monotonic()
         while self._running:
+            if self._reset_reqs:
+                self._reset_in_loop(inflight)
             while len(inflight) < c.max_inflight:
                 with self._jobs_mu:
                     job = self._queue.popleft() if self._queue else None
                 if job is None:
                     break
                 expired = time.monotonic() >= job.deadline
+                iclient = self._iclient
+                stale = (job.generation is not None and iclient is not None
+                         and job.generation != iclient.reset_generation())
                 for i, (rank, kind, remote, local, op) in enumerate(job.items):
                     if job.replies[i] is not None:
                         continue
                     if expired:
                         self._resolve(job, i, (False, 0, 0, "deadline passed before the transfer was issued"))
+                        continue
+                    if stale:   # its local slots may belong to new data now
+                        self._resolve(job, i, (False, 0, 0, "the index was reset after the slots were staged"))
                         continue
                     issued = clock() if xlog is not None else 0
                     try:
@@ -1055,8 +1135,12 @@ class RadixServer:
                 if st == _data.XferState.PENDING:
                     st = _data.XferState.TIMEOUT
                 busy = self._xfer.release(h) == _data.XFER_EBUSY
+                _, kind, _, local, _ = job.items[i]
                 if busy:
                     self._zombies.append(h)
+                    self._zombie_slots[h] = (int(kind), local)
+                else:
+                    self._release_kept(h, int(kind), local)
                 ok = st == _data.XferState.COMPLETED
                 if not ok:
                     self._peers.pop(job.items[i][0], None)
@@ -1076,6 +1160,11 @@ class RadixServer:
             else:
                 self._wake.wait(0.1)
                 self._wake.clear()
+        with self._jobs_mu:
+            reqs, self._reset_reqs = self._reset_reqs, []
+        for r in reqs:
+            r.error = DataPlaneUnavailable("server is closing")
+            r.done.set()
 
     def _peer(self, rank: int) -> str:
         from radixshmem import _data
@@ -1102,4 +1191,10 @@ class RadixServer:
         from radixshmem import _data
 
         if self._xfer is not None:
-            self._zombies = [h for h in self._zombies if self._xfer.release(h) == _data.XFER_EBUSY]
+            left = []
+            for h in self._zombies:
+                if self._xfer.release(h) == _data.XFER_EBUSY:
+                    left.append(h)
+                elif h in self._zombie_slots:
+                    self._release_kept(h, *self._zombie_slots.pop(h))
+            self._zombies = left

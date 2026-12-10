@@ -474,46 +474,53 @@ class Worker:
             time.sleep(self.think)
 
         t1 = time.perf_counter()
-        have = self.local_full_hit(hashes)
-        need = n - have
-        if need > 0:
-            slots = c.allocate_slots(need)
-            n = have + len(slots)
-            if len(slots) < need:
-                err = err or "FULL_POOL_SHORT"
-            if len(slots) > 0:
-                if gen:
-                    rows = (gen[FULL][have - have0:have - have0 + len(slots)] if have >= have0
-                            else kv_pattern(FULL, hashes[have:n], self.words[FULL]))
-                    self.pools[FULL][slots, :self.words[FULL]] = rows
-                r = c.insert(hashes[:n], slots, start=have)
-                if r.error != radixshmem.InsertError.OK:
-                    err = err or r.error.name
-        insert_full_us = (time.perf_counter() - t1) * 1e6
+        # Pin [0, have) until the inserts below: allocating evicts unpinned leaves, and an
+        # insert whose [0, have) is gone is rejected (FULL_PATH_MISSING).
+        held = c.query(hashes, mask=radixshmem.COMPONENT_MASK_FULL, local_only=True,
+                       lock=True, update_meta=False)
+        try:
+            have = int(held.common_hit)
+            need = n - have
+            if need > 0:
+                slots = c.allocate_slots(need)
+                n = have + len(slots)
+                if len(slots) < need:
+                    err = err or "FULL_POOL_SHORT"
+                if len(slots) > 0:
+                    if gen:
+                        rows = (gen[FULL][have - have0:have - have0 + len(slots)] if have >= have0
+                                else kv_pattern(FULL, hashes[have:n], self.words[FULL]))
+                        self.pools[FULL][slots, :self.words[FULL]] = rows
+                    r = c.insert(hashes[:n], slots, start=have)
+                    if r.error != radixshmem.InsertError.OK:
+                        err = err or r.error.name
+            insert_full_us = (time.perf_counter() - t1) * 1e6
 
-        if n > 0 and self.cfg.aux == "swa":
-            k = min(self.cfg.swa_window, n)
-            s = c.allocate_slots(k, SWA)
-            if len(s) == k:
-                if gen:
-                    self.pools[SWA][s, :self.words[SWA]] = (
-                        gen[SWA] if n == n0 else kv_pattern(SWA, hashes[n - k:n], self.words[SWA]))
-                r = c.insert(hashes[:n], s, start=0, component=SWA)
-                if r.error != radixshmem.InsertError.OK:
-                    err = err or "SWA_" + r.error.name
-            else:
-                err = err or "SWA_POOL"
-        elif n > 0 and self.cfg.aux == "mamba":
-            s = c.allocate_slots(1, MAMBA)
-            if len(s) == 1:
-                if gen:
-                    self.pools[MAMBA][s, :self.words[MAMBA]] = (
-                        gen[MAMBA] if n == n0 else kv_pattern(MAMBA, hashes[n - 1:n], self.words[MAMBA]))
-                r = c.insert(hashes[:n], s, component=MAMBA)
-                if r.error != radixshmem.InsertError.OK:
-                    err = err or "MAMBA_" + r.error.name
-            else:
-                err = err or "MAMBA_POOL"
+            if n > 0 and self.cfg.aux == "swa":
+                k = min(self.cfg.swa_window, n)
+                s = c.allocate_slots(k, SWA)
+                if len(s) == k:
+                    if gen:
+                        self.pools[SWA][s, :self.words[SWA]] = (
+                            gen[SWA] if n == n0 else kv_pattern(SWA, hashes[n - k:n], self.words[SWA]))
+                    r = c.insert(hashes[:n], s, start=0, component=SWA)
+                    if r.error != radixshmem.InsertError.OK:
+                        err = err or "SWA_" + r.error.name
+                else:
+                    err = err or "SWA_POOL"
+            elif n > 0 and self.cfg.aux == "mamba":
+                s = c.allocate_slots(1, MAMBA)
+                if len(s) == 1:
+                    if gen:
+                        self.pools[MAMBA][s, :self.words[MAMBA]] = (
+                            gen[MAMBA] if n == n0 else kv_pattern(MAMBA, hashes[n - 1:n], self.words[MAMBA]))
+                    r = c.insert(hashes[:n], s, component=MAMBA)
+                    if r.error != radixshmem.InsertError.OK:
+                        err = err or "MAMBA_" + r.error.name
+                else:
+                    err = err or "MAMBA_POOL"
+        finally:
+            held.finalize()
         if self.cfg.flush_after_insert:
             c.flush()
         insert_us = (time.perf_counter() - t1) * 1e6

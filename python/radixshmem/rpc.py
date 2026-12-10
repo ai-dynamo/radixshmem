@@ -37,6 +37,19 @@ class ServerBusy(RuntimeError):
     """The server's job table is full; the client falls back to its local hit."""
 
 
+class ServerUnreachable(ConnectionError):
+    """Nothing answers at the server's endpoint."""
+
+
+class ResetBusy(RuntimeError):
+    """Other nodes may still write into slots this node granted them; retry or force the reset."""
+
+    @classmethod
+    def of(cls, pushes: int, moves: int) -> "ResetBusy":
+        return cls(f"{pushes} slots granted to pushes and {moves} to dedup moves may still be "
+                   f"written by other nodes; retry, or reset(force=True)")
+
+
 class GeometryMismatch(RuntimeError):
     """The server, or a node of its cluster, already serves another geometry."""
 
@@ -72,6 +85,8 @@ def _abort(ctx, e: BaseException) -> None:
         ctx.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, str(e))
     if isinstance(e, GeometryMismatch):
         ctx.abort(grpc.StatusCode.ALREADY_EXISTS, str(e))
+    if isinstance(e, ResetBusy):
+        ctx.abort(grpc.StatusCode.ABORTED, str(e))
     if isinstance(e, ValueError):
         ctx.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
     if isinstance(e, TimeoutError):
@@ -87,10 +102,14 @@ def _raise(e: grpc.RpcError) -> Exception:
         return ServerBusy(msg)
     if code == grpc.StatusCode.ALREADY_EXISTS:
         return GeometryMismatch(msg)
+    if code == grpc.StatusCode.ABORTED:
+        return ResetBusy(msg)
     if code == grpc.StatusCode.INVALID_ARGUMENT:
         return ValueError(msg)
     if code == grpc.StatusCode.DEADLINE_EXCEEDED:
         return TimeoutError(msg)
+    if code == grpc.StatusCode.UNAVAILABLE:
+        return ServerUnreachable(f"{code.name}: {msg}")
     return RuntimeError(f"{code.name}: {msg}")
 
 

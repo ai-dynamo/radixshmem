@@ -21,6 +21,7 @@
 #include "../range_merge.hpp"
 
 #include "transfer_engine.h"
+#include "config.h"
 #include "topology.h"
 
 #include <algorithm>
@@ -146,6 +147,9 @@ bool MooncakeBackend::init(const TransferConfig& cfg) {
     publish_ = cfg.publish;
 
     const bool auto_discover = cfg.protocol.empty() || cfg.protocol == "rdma";
+    // A random peer NIC can sit on a network the local NIC does not route to; its handshake then times out.
+    mooncake::GlobalConfig& mc = mooncake::globalConfig();
+    if (auto_discover && !mc.enable_hca_peer_affinity) mc.enable_dest_device_affinity = true;
     if (!cfg.device_filter.empty()) {
         engine_.reset(new mooncake::TransferEngine(auto_discover, cfg.device_filter));
     } else {
@@ -195,8 +199,10 @@ bool MooncakeBackend::init(const TransferConfig& cfg) {
                             "or filtered out; continuing with %s\n",
                     join(absent, "-").c_str(), join(hcas, "none").c_str());
         }
-        fprintf(stderr, "[radixshmem] MooncakeBackend: transfer devices allowed=%s engine=%s active=unverified\n",
-                join(cfg.device_filter, "all").c_str(), join(hcas, "none").c_str());
+        fprintf(stderr, "[radixshmem] MooncakeBackend: transfer devices allowed=%s engine=%s peer=%s "
+                        "active=unverified\n",
+                join(cfg.device_filter, "all").c_str(), join(hcas, "none").c_str(),
+                mc.enable_dest_device_affinity ? "same-name" : "MC_NIC_PEER_AFFINITY");
     } else {
         fprintf(stderr, "[radixshmem] MooncakeBackend: protocol %s; RDMA device constraints not applied\n",
                 cfg.protocol.c_str());

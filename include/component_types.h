@@ -31,6 +31,7 @@ struct PinRecord {
     int32_t mamba_end = INVALID_COMPONENT_SLOT;
     int32_t source_rank = -1;
     uint64_t source_instance = 0;
+    uint64_t generation = 0;   // 1 + reset_generation of the pinned tree; 0 = unknown, not checked
     std::vector<uint64_t> tail;
 
     bool empty() const noexcept {

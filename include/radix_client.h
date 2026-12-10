@@ -153,8 +153,16 @@ public:
                        ComponentType component = ComponentType::FULL);
 
     // Clear cached data in place (node-local tree + owned RHT shards); per-node.
-    // Invalidates every slot ID / query result obtained before the call.
-    void reset();
+    // Invalidates every slot ID / query result obtained before the call. `keep`
+    // (one list per component) stays allocated: slots an issued read may still write.
+    // False, changing nothing, while other nodes may still write into granted slots, unless `force`.
+    bool reset(const std::vector<int32_t>* keep = nullptr, bool force = false);
+    uint64_t reset_generation() const;
+    // Slots granted to other nodes' writes: pushes, dedup moves.
+    std::pair<uint32_t, uint32_t> write_grants() const;
+    // Recycle slots reset(keep) kept, unless a later reset has freed them already.
+    int release_kept_slots(const int32_t* slots, int num, ComponentType component,
+                           uint64_t generation);
 
     // Distributed-only helpers — no-op on single-node attach.
     void flush();
@@ -270,7 +278,7 @@ private:
     // Pin release, reachable only through a query(lock=true) finalize:
     // one PinRecord on the local tree / on peer pin.source_rank.
     void dec_ref(const uint64_t* hashes, int n, PinRecord pin);
-    void dec_ref_remote(const uint64_t* hashes, int n, PinRecord pin);
+    bool dec_ref_remote(const uint64_t* hashes, int n, PinRecord pin);
 
     // ---- Cluster bring-up + teardown ----
     RadixClientConfig cfg_;            // set on the distributed ctors

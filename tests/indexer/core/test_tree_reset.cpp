@@ -311,6 +311,73 @@ static void test_rht_shard_capacity_normalized() {
 }
 
 // ==================================================================
+// ==================================================================
+static void test_reset_keeps_listed_slots_until_released() {
+    TEST_BEGIN("reset(keep) leaves the listed slots allocated and held until release_kept_slots");
+
+    ServerLauncher launcher("/test_tr_10", default_cfg());
+    RadixClient client("/test_tr_10");
+
+    std::vector<int32_t> staged;   // slots a read in flight may still write
+    assert(client.allocate_slots(4, staged) == 4);
+    const uint32_t total = client.mempool_total();
+    std::vector<int32_t> keep[NUM_COMPONENT_TYPES];
+    keep[(int)ComponentType::FULL] = staged;
+    client.reset(keep);
+    const uint64_t gen = client.reset_generation();
+    assert(client.mempool_free() == total - 4);
+    HealthReport kept;
+    client.check_health(&kept);
+    assert(kept.full.held == 4 && kept.full.leaked == 4);   // like write-back holds: also a leak
+
+    std::vector<int32_t> rest;
+    assert(client.allocate_slots((int)(total - 4), rest) == (int)(total - 4));
+    for (int32_t x : rest)
+        for (int32_t y : staged) assert(x != y);
+    client.recycle_slots(rest.data(), (int)rest.size());
+
+    assert(client.release_kept_slots(staged.data(), 4, ComponentType::FULL, gen + 1) == 0);
+    assert(client.release_kept_slots(staged.data(), 4, ComponentType::FULL, gen) == 4);
+    assert(client.mempool_free() == total);
+    expect_healthy(client);
+
+    // A later reset frees what an earlier one kept; releasing them afterwards does nothing.
+    client.reset(keep);
+    const uint64_t kept_gen = client.reset_generation();
+    client.reset();
+    assert(client.release_kept_slots(staged.data(), 4, ComponentType::FULL, kept_gen) == 0);
+    assert(client.mempool_free() == total);
+    expect_healthy(client);
+    TEST_PASS();
+}
+
+// ==================================================================
+static void test_a_pin_from_before_a_reset_releases_nothing() {
+    TEST_BEGIN("finalize of a pin taken before reset() leaves the new tree's refs alone");
+
+    ServerLauncher launcher("/test_tr_11", default_cfg());
+    RadixClient client("/test_tr_11");
+
+    int64_t a[] = {1, 2, 3, 4, 5};
+    auto ha = RadixClient::compute_hashes(a, 5, 1);
+    assert(insert_auto(client, ha.data(), 5).error == InsertError::OK);
+    auto old = client.query(ha.data(), 5, COMPONENT_MASK_FULL, /*local_only=*/true, /*lock=*/true);
+    assert(old.common_hit == 5);
+
+    client.reset();
+    assert(insert_auto(client, ha.data(), 5).error == InsertError::OK);   // the same prefix again
+    auto now = client.query(ha.data(), 5, COMPONENT_MASK_FULL, /*local_only=*/true, /*lock=*/true);
+    assert(now.common_hit == 5);
+
+    old.finalize();   // must not take the new pin's ref
+    HealthReport rep;
+    client.check_health(&rep);
+    assert(rep.nodes_with_refs == 1);
+    now.finalize();
+    expect_healthy(client);
+    TEST_PASS();
+}
+
 int main() {
     printf("=== test_tree_reset ===\n\n");
     test_reset_restores_empty_state();
@@ -320,6 +387,8 @@ int main() {
     test_overlapping_resets_run_once();
     test_reset_lists_nodes_after_a_publish();
     test_reset_keeps_peer_fault_counts();
+    test_reset_keeps_listed_slots_until_released();
+    test_a_pin_from_before_a_reset_releases_nothing();
     test_rht_shard_reset();
     test_rht_shard_capacity_normalized();
     return tests_report();
