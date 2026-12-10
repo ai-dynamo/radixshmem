@@ -150,8 +150,10 @@ struct GrpcRemoteOpServer::Impl final : pb::RemoteOps::Service {
             QueryReply r = svc->query(req->hashes().data(), req->hashes_size(), q,
                                       ctx->deadline());
             if (r.status != RemoteStatus::OK) return to_grpc_status(r.status);
-            if (!r.pin.empty() && ctx->IsCancelled()) {
-                // The caller gave up and never learns of the pin: drop it here.
+            if (!r.pin.empty() &&
+                (ctx->IsCancelled() || std::chrono::system_clock::now() >= ctx->deadline())) {
+                // The caller gave up and never learns of the pin: drop it here. Its cancel may
+                // not be seen yet; past the deadline it drops the reply anyway.
                 (void)svc->unlock(req->hashes().data(), req->hashes_size(),
                                   std::move(r.pin));
                 return grpc::Status(grpc::StatusCode::CANCELLED,
