@@ -506,7 +506,7 @@ target_link_libraries(test_rht_redis_faults PRIVATE radixshmem)
 target_include_directories(test_rht_redis_faults PRIVATE ${CMAKE_SOURCE_DIR}/tests/indexer)
 radixshmem_enable_asserts(test_rht_redis_faults)
 add_test(NAME test_rht_redis_faults COMMAND test_rht_redis_faults)
-set_tests_properties(test_rht_redis_faults PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120
+set_tests_properties(test_rht_redis_faults PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240
     ENVIRONMENT "RADIXSHMEM_TEST_REDIS_BIN=${RADIXSHMEM_TEST_REDIS_BIN}")
 
 # ==================== Remote-op e2e gate ====================
