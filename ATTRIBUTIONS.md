@@ -23,7 +23,7 @@ The Python wheels bundle the third-party code listed below, at the versions the 
 | hiredis | 1.5.0 | BSD-3-Clause | `_core` (static) | https://github.com/redis/hiredis |
 | xxHash | 0.8.2 (headers) | BSD-2-Clause | `_core` | https://github.com/Cyan4973/xxHash |
 | pybind11 | 3.1.0 (headers) | BSD-3-Clause | `_core` | https://github.com/pybind/pybind11 |
-| Go standard library and runtime | go1.27.4 | BSD-3-Clause | `libradix_etcd.so` | https://go.dev |
+| Go standard library and runtime | go1.27.5 | BSD-3-Clause | `libradix_etcd.so` | https://go.dev |
 | github.com/coreos/go-semver | v0.3.1 | Apache-2.0 | `libradix_etcd.so` (static) | https://pkg.go.dev/github.com/coreos/go-semver@v0.3.1 |
 | github.com/coreos/go-systemd/v22 | v22.5.0 | Apache-2.0 | `libradix_etcd.so` (static) | https://pkg.go.dev/github.com/coreos/go-systemd/v22@v22.5.0 |
 | github.com/gogo/protobuf | v1.3.2 | BSD-3-Clause | `libradix_etcd.so` (static) | https://pkg.go.dev/github.com/gogo/protobuf@v1.3.2 |
@@ -34,9 +34,9 @@ The Python wheels bundle the third-party code listed below, at the versions the 
 | go.etcd.io/etcd/client/v3 | v3.6.16 | Apache-2.0 | `libradix_etcd.so` (static) | https://pkg.go.dev/go.etcd.io/etcd/client/v3@v3.6.16 |
 | go.uber.org/multierr | v1.11.0 | MIT | `libradix_etcd.so` (static) | https://pkg.go.dev/go.uber.org/multierr@v1.11.0 |
 | go.uber.org/zap | v1.27.0 | MIT | `libradix_etcd.so` (static) | https://pkg.go.dev/go.uber.org/zap@v1.27.0 |
-| golang.org/x/net | v0.62.0 | BSD-3-Clause | `libradix_etcd.so` (static) | https://pkg.go.dev/golang.org/x/net@v0.62.0 |
-| golang.org/x/sys | v0.49.0 | BSD-3-Clause | `libradix_etcd.so` (static) | https://pkg.go.dev/golang.org/x/sys@v0.49.0 |
-| golang.org/x/text | v0.43.0 | BSD-3-Clause | `libradix_etcd.so` (static) | https://pkg.go.dev/golang.org/x/text@v0.43.0 |
+| golang.org/x/net | v0.64.0 | BSD-3-Clause | `libradix_etcd.so` (static) | https://pkg.go.dev/golang.org/x/net@v0.64.0 |
+| golang.org/x/sys | v0.50.0 | BSD-3-Clause | `libradix_etcd.so` (static) | https://pkg.go.dev/golang.org/x/sys@v0.50.0 |
+| golang.org/x/text | v0.44.0 | BSD-3-Clause | `libradix_etcd.so` (static) | https://pkg.go.dev/golang.org/x/text@v0.44.0 |
 | google.golang.org/genproto/googleapis/api | v0.0.0-20260817212433-ac3dfec99bb1 | Apache-2.0 | `libradix_etcd.so` (static) | https://pkg.go.dev/google.golang.org/genproto/googleapis/api@v0.0.0-20260817212433-ac3dfec99bb1 |
 | google.golang.org/genproto/googleapis/rpc | v0.0.0-20260817212433-ac3dfec99bb1 | Apache-2.0 | `libradix_etcd.so` (static) | https://pkg.go.dev/google.golang.org/genproto/googleapis/rpc@v0.0.0-20260817212433-ac3dfec99bb1 |
 | google.golang.org/grpc | v1.85.0 | Apache-2.0 | `libradix_etcd.so` (static) | https://pkg.go.dev/google.golang.org/grpc@v1.85.0 |
