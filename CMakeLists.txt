@@ -47,6 +47,10 @@ set(_radixshmem_sources
     src/indexer/core/radix_tree.cpp
     src/indexer/core/dedup_move.cpp
     src/indexer/core/kvevent.cpp
+    # Persistence: checkpoint format, CRC32C and file operations.
+    src/indexer/persist/crc32c.cpp
+    src/indexer/persist/checkpoint_format.cpp
+    src/indexer/persist/checkpoint_file.cpp
     # component match semantics (Full/SWA/Mamba), shared by local + RDMA walkers
     src/indexer/component/component_set.cpp
     src/indexer/component/swa_component.cpp
@@ -105,6 +109,8 @@ target_include_directories(radixshmem PUBLIC
     # peer-plane headers (rdma_peer_index.hpp, peer_registry.hpp, net_util.hpp)
     # are private under src/indexer/peer.
     ${CMAKE_CURRENT_SOURCE_DIR}/src/indexer/peer
+    # checkpoint headers, used by the persistence tests
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/indexer/persist
 )
 
 target_include_directories(radixshmem PRIVATE
@@ -374,6 +380,8 @@ set(_core_unit_tests
     test_tree_reset
     test_client_concurrency
     test_alloc
+    # Persistence: checkpoint format, CRC32C, validation and file operations.
+    test_persist_checkpoint
     # Consolidated query_components coverage (match/pin/facade and the remote sections).
     test_component_query
     # Aux chain lifecycle (EV1): publish/touch/split/merge/cascade/reuse.
