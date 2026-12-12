@@ -649,6 +649,7 @@ bool RadixShmemTree::try_write_lock() {
     const bool tr = lock_trace_threshold_us() >= 0;
     if (tr) { g_lt_req = lt_now_us(); g_lt_wr = g_lt_req; }
     rdma_writer_enter(tr);
+    header()->mod_count.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
@@ -684,6 +685,8 @@ void RadixShmemTree::write_lock() {
     pthread_rwlock_wrlock(rwlock());
     if (tr) g_lt_wr = lt_now_us();
     rdma_writer_enter(tr);
+    // After the acquire, so a count read under the read lock covers only finished writes.
+    header()->mod_count.fetch_add(1, std::memory_order_relaxed);
 }
 
 void RadixShmemTree::write_unlock() {
@@ -1963,6 +1966,8 @@ int RadixShmemTree::try_evict_batch(int target_blocks,
     set_write_op("evict_bg");
     if (!try_write_lock()) return 0;
     int freed = evict_walk(target_blocks, held, budget);
+    // Nothing evicted: undo the bump, or a stuck evictor keeps every checkpoint from being skipped.
+    if (freed == 0) header()->mod_count.fetch_sub(1, std::memory_order_relaxed);
     write_unlock();
     flush_evicted();
     return freed;
@@ -1979,6 +1984,7 @@ int RadixShmemTree::try_evict_component_batch(ComponentType component,
     int freed = component == ComponentType::SWA
                     ? evict_swa_walk(target_slots)
                     : evict_mamba_walk(target_slots);
+    if (freed == 0) header()->mod_count.fetch_sub(1, std::memory_order_relaxed);
     write_unlock();
     return freed;
 }

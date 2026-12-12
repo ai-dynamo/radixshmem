@@ -380,6 +380,8 @@ set(_core_unit_tests
     test_tree_reset
     test_client_concurrency
     test_alloc
+    # Persistence: mod_count counts write-lock acquires.
+    test_persist_mod_count
     # Persistence: checkpoint format, CRC32C, validation and file operations.
     test_persist_checkpoint
     # Consolidated query_components coverage (match/pin/facade and the remote sections).

@@ -22,7 +22,7 @@ using HashType = uint64_t;
 static constexpr uint32_t INVALID_NODE_ID = UINT32_MAX;
 static constexpr uint64_t INVALID_OFFSET = UINT64_MAX;
 static constexpr uint64_t SHM_MAGIC = 0x534852444958ULL;
-static constexpr uint32_t SHM_VERSION = 30;
+static constexpr uint32_t SHM_VERSION = 31;
 // cluster_ready_magic sentinel — same-host clients spin on it as a local ready flag.
 static constexpr uint64_t CLUSTER_MANIFEST_MAGIC = 0x434c5354524d4644ULL; // "CLSTRMFD"
 static constexpr size_t HUGEPAGE_SIZE = 2ULL * 1024 * 1024;
@@ -283,7 +283,22 @@ struct ShmHeader {
 
     pthread_rwlock_t rwlock;
     pthread_mutex_t  lru_mutex;
+
+    // ---- Persistence. Append-only: peers read the fields above at fixed offsets. ----
+    std::atomic<uint64_t> mod_count;   // +1 after every write-lock acquire
 };
+static_assert(offsetof(ShmHeader, root_node_id) == 12 &&
+              offsetof(ShmHeader, node_pool_capacity) == 16 &&
+              offsetof(ShmHeader, node_pool_offset) == 48 &&
+              offsetof(ShmHeader, data_pool_offset) == 56 &&
+              offsetof(ShmHeader, global_ht_offset) == 72 &&
+              offsetof(ShmHeader, global_ht_bucket_count) == 80 &&
+              offsetof(ShmHeader, global_ht_entry_capacity) == 84 &&
+              offsetof(ShmHeader, rdma_write_flag) == 384,
+              "fields peers read remotely must keep their offsets");
+static_assert(offsetof(ShmHeader, mod_count) ==
+              offsetof(ShmHeader, lru_mutex) + sizeof(pthread_mutex_t),
+              "persistence fields start right after lru_mutex");
 static constexpr uint64_t RDMA_READER_COUNT_DELTA = 64;
 static_assert(offsetof(ShmHeader, rdma_reader_count) - offsetof(ShmHeader, rdma_write_flag)
               == RDMA_READER_COUNT_DELTA, "reader count must sit one line after the write flag");
