@@ -153,6 +153,7 @@ public:
     size_t num_records() const { return offsets_.size(); }     // after check_structure
     CkptRecord record(size_t i) const;                         // after check_structure
     const std::vector<int32_t>& used_slots(ComponentType c) const { return used_[(int)c]; }
+    uint32_t pool_slots(ComponentType c) const { return limit_[(int)c]; }   // after check_structure
     uint64_t file_size() const { return file_.size(); }
 
 private:
@@ -163,6 +164,7 @@ private:
     bool       structure_ok_ = false;
     std::vector<uint64_t> offsets_;                     // file offset of each record
     std::vector<int32_t>  used_[NUM_COMPONENT_TYPES];   // slots the records hold, per pool
+    uint32_t              limit_[NUM_COMPONENT_TYPES] = {};   // pool sizes check_structure passed
 };
 
 } // namespace radixshmem::persist

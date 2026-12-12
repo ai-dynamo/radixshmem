@@ -24,6 +24,10 @@ inline constexpr const char* CLOSE = "ckpt.close";         // the .tmp written b
 inline constexpr const char* RENAME = "ckpt.rename";
 inline constexpr const char* UNLINK = "ckpt.unlink";
 inline constexpr const char* DIR_FSYNC = "ckpt.dir_fsync";
+// The slot meta file, read at bring-up (slot_meta.hpp); ckpt.* sites do not fire there.
+inline constexpr const char* META_OPEN = "meta.open";
+inline constexpr const char* META_FSTAT = "meta.fstat";
+inline constexpr const char* META_READ = "meta.read";       // the header, then each pool's array
 // Points: error is ignored.
 inline constexpr const char* EXPORT = "ckpt.export";              // read lock held, before the walk
 inline constexpr const char* BEFORE_RENAME = "ckpt.before_rename";  // .tmp written and closed

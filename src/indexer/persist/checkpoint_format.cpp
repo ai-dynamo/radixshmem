@@ -155,6 +155,7 @@ LoadedCheckpoint& LoadedCheckpoint::operator=(LoadedCheckpoint&& o) noexcept {
     for (int k = 0; k < NUM_COMPONENT_TYPES; k++) {
         used_[k] = std::move(o.used_[k]);
         o.used_[k].clear();
+        limit_[k] = std::exchange(o.limit_[k], 0);
     }
     return *this;
 }
@@ -207,6 +208,7 @@ std::string LoadedCheckpoint::check_structure(uint32_t full_slots, uint32_t swa_
     structure_ok_ = false;
     offsets_.clear();
     for (auto& u : used_) u.clear();
+    for (auto& l : limit_) l = 0;
     if (!parsed_) return "checkpoint is not parsed";
     auto fail = [&](std::string why) {
         offsets_.clear();
@@ -280,6 +282,7 @@ std::string LoadedCheckpoint::check_structure(uint32_t full_slots, uint32_t swa_
     if (blocks != hdr_.block_count)
         return fail(fmt("block_count is %llu but the records hold %llu",
                         (unsigned long long)hdr_.block_count, (unsigned long long)blocks));
+    for (int k = 0; k < NUM_COMPONENT_TYPES; k++) limit_[k] = limit[k];
     structure_ok_ = true;
     return "";
 }

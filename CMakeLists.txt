@@ -54,6 +54,7 @@ set(_radixshmem_sources
     src/indexer/persist/checkpoint_file.cpp
     src/indexer/persist/failpoint.cpp
     src/indexer/persist/persist_worker.cpp
+    src/indexer/persist/slot_meta.cpp
     # component match semantics (Full/SWA/Mamba), shared by local + RDMA walkers
     src/indexer/component/component_set.cpp
     src/indexer/component/swa_component.cpp
@@ -391,6 +392,8 @@ set(_core_unit_tests
     test_persist_export
     # Persistence: PersistWorker triggers, failure handling and failpoints.
     test_persist_worker
+    # Persistence: slot meta file and the check of checkpoint records against it.
+    test_persist_slot_meta
     # Consolidated query_components coverage (match/pin/facade and the remote sections).
     test_component_query
     # Aux chain lifecycle (EV1): publish/touch/split/merge/cascade/reuse.
