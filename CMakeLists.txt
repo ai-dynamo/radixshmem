@@ -52,6 +52,7 @@ set(_radixshmem_sources
     src/indexer/persist/crc32c.cpp
     src/indexer/persist/checkpoint_format.cpp
     src/indexer/persist/checkpoint_file.cpp
+    src/indexer/persist/failpoint.cpp
     # component match semantics (Full/SWA/Mamba), shared by local + RDMA walkers
     src/indexer/component/component_set.cpp
     src/indexer/component/swa_component.cpp

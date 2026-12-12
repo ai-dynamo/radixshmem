@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "checkpoint_file.hpp"
+#include "failpoint.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -16,16 +17,23 @@ namespace {
 
 constexpr size_t IO_CHUNK = size_t(1) << 30;
 
-// Every syscall goes through one of these helpers, so failure injection needs one hook in each.
+// Every syscall goes through one of these helpers, each with a failpoint (failpoint.hpp).
 // Each returns 0 or the errno.
-int sys_open(const std::string& path, int flags, mode_t mode, int& fd) {
+int sys_open(const std::string& path, int flags, mode_t mode, int& fd,
+             const char* site = fp::OPEN) {
+    fd = -1;
+    if (const int e = fp::hit(site)) return e;
     do { fd = ::open(path.c_str(), flags, mode); } while (fd < 0 && errno == EINTR);
     return fd < 0 ? errno : 0;
 }
 
-int sys_fstat(int fd, struct stat& st) { return ::fstat(fd, &st) != 0 ? errno : 0; }
+int sys_fstat(int fd, struct stat& st) {
+    if (const int e = fp::hit(fp::FSTAT)) return e;
+    return ::fstat(fd, &st) != 0 ? errno : 0;
+}
 
 int sys_write_all(int fd, const uint8_t* p, size_t len) {
+    if (const int e = fp::hit(fp::WRITE)) return e;
     while (len > 0) {
         const ssize_t w = ::write(fd, p, std::min(len, IO_CHUNK));
         if (w < 0) {
@@ -40,6 +48,7 @@ int sys_write_all(int fd, const uint8_t* p, size_t len) {
 }
 
 int sys_read_all(int fd, uint8_t* p, size_t len) {   // from offset 0; EIO when the file is short
+    if (const int e = fp::hit(fp::READ)) return e;
     off_t off = 0;
     while (len > 0) {
         const ssize_t r = ::pread(fd, p, std::min(len, IO_CHUNK), off);
@@ -55,26 +64,34 @@ int sys_read_all(int fd, uint8_t* p, size_t len) {   // from offset 0; EIO when 
     return 0;
 }
 
-int sys_fsync(int fd) {
+int sys_fsync(int fd, const char* site = fp::FSYNC) {
+    if (const int e = fp::hit(site)) return e;
     while (::fsync(fd) != 0)
         if (errno != EINTR) return errno;
     return 0;
 }
 
-int sys_close(int fd) {   // Linux has closed the fd even on EINTR
-    return ::close(fd) != 0 && errno != EINTR ? errno : 0;
+int sys_close(int fd, const char* site = nullptr) {   // Linux has closed the fd even on EINTR
+    const int injected = fp::hit(site);
+    if (::close(fd) != 0 && errno != EINTR) return errno;
+    return injected;
 }
 
 int sys_rename(const std::string& from, const std::string& to) {
+    if (const int e = fp::hit(fp::RENAME)) return e;
     return ::rename(from.c_str(), to.c_str()) != 0 ? errno : 0;
 }
 
-int sys_unlink(const std::string& path) { return ::unlink(path.c_str()) != 0 ? errno : 0; }
+int sys_unlink(const std::string& path) {
+    if (const int e = fp::hit(fp::UNLINK)) return e;
+    return ::unlink(path.c_str()) != 0 ? errno : 0;
+}
 
 int fsync_dir(const std::string& dir) {
     int fd = -1;
-    if (const int e = sys_open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0, fd)) return e;
-    const int e = sys_fsync(fd);
+    if (const int e = sys_open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0, fd, fp::DIR_FSYNC))
+        return e;
+    const int e = sys_fsync(fd, nullptr);
     sys_close(fd);
     return e;
 }
@@ -188,14 +205,16 @@ IoResult write_checkpoint(const std::string& dir, const std::string& stem, const
     if (r.ok()) {
         if (const int e = sys_fsync(fd)) r = {IoOperation::FSYNC, e};
     }
-    if (const int e = sys_close(fd); e != 0 && r.ok()) r = {IoOperation::CLOSE, e};
+    if (const int e = sys_close(fd, fp::CLOSE); e != 0 && r.ok()) r = {IoOperation::CLOSE, e};
     if (r.ok()) {
+        fp::hit(fp::BEFORE_RENAME);
         if (const int e = sys_rename(path.tmp, path.ckpt)) r = {IoOperation::RENAME, e};
     }
     if (!r.ok()) {
         sys_unlink(path.tmp);   // only two copies fit the space budget
         return r;
     }
+    fp::hit(fp::AFTER_RENAME);
     if (const int e = fsync_dir(path.dir)) return {IoOperation::DIR_FSYNC, e};
     return r;
 }

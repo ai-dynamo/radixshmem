@@ -67,11 +67,12 @@ struct MergeOutcome {
 
 // What export_checkpoint() returns. On failure the image holds part of the tree; discard it.
 struct CheckpointExport {
-    enum class Status : uint8_t { OK, NO_MEMORY, BAD_TREE };
+    // GAVE_UP: the give_up callback returned true before the read lock was taken.
+    enum class Status : uint8_t { OK, NO_MEMORY, BAD_TREE, GAVE_UP };
     Status      status = Status::OK;
     uint64_t    mod_count = 0;   // read under the same read lock as the records
     uint64_t    locked_ns = 0;   // how long the read lock was held
-    std::string reason;          // why NO_MEMORY or BAD_TREE
+    std::string reason;          // why it failed
 };
 
 struct ShmLayoutInfo {
@@ -228,8 +229,11 @@ public:
 
     // Copies every node into `img`, which must be new (no records, not finished), as one
     // record each in DFS preorder; ages are taken against one now_ts(). The caller fills the
-    // header with img.finish() after this returns, without the lock.
-    CheckpointExport export_checkpoint(persist::CheckpointImage& img);
+    // header with img.finish() after this returns, without the lock. While the read lock is not
+    // available, `give_up` is called every 100 ms; without one it waits indefinitely. Throws
+    // std::system_error when taking the lock fails other than by timing out.
+    CheckpointExport export_checkpoint(persist::CheckpointImage& img,
+                                       const std::function<bool()>& give_up = {});
 
     // Stats
     uint32_t total_radix_nodes() const;
@@ -389,7 +393,8 @@ private:
     };
     // The part of export_checkpoint() that holds the read lock.
     CheckpointExport export_locked(persist::CheckpointImage& img, std::vector<ExportFrame>& stack,
-                                   std::vector<uint64_t>& visited);
+                                   std::vector<uint64_t>& visited,
+                                   const std::function<bool()>& give_up);
 
     QueryInternalDetail query_internal(const uint64_t* hashes, int n, uint64_t ts,
                                        bool touch = true);

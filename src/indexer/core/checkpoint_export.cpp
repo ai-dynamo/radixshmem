@@ -5,12 +5,17 @@
 
 #include "radix_tree.h"
 #include "checkpoint_format.hpp"
+#include "failpoint.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
+#include <ctime>
 #include <new>
+#include <pthread.h>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace radixshmem {
@@ -20,10 +25,32 @@ using Status = CheckpointExport::Status;
 
 namespace {
 
-// Releases the read lock on every return, and when a growing image throws bad_alloc.
+constexpr long kLockPollNs = 100'000'000;
+
+// Waits for the read lock in 100 ms steps; false when `give_up` returns true after one.
+// timedrdlock, not clockrdlock (glibc 2.30), for the manylinux_2_28 wheels; a wall-clock jump
+// only changes the length of one step.
+bool read_lock_polling(pthread_rwlock_t* rw, const std::function<bool()>& give_up) {
+    for (;;) {
+        timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_nsec += kLockPollNs;
+        if (until.tv_nsec >= 1'000'000'000) {
+            until.tv_sec++;
+            until.tv_nsec -= 1'000'000'000;
+        }
+        const int e = pthread_rwlock_timedrdlock(rw, &until);
+        if (e == 0) return true;
+        if (e != ETIMEDOUT)
+            throw std::system_error(e, std::generic_category(), "pthread_rwlock_timedrdlock");
+        if (give_up && give_up()) return false;
+    }
+}
+
+// Takes over a held read lock; releases it on every return, and when a growing image throws.
 class ReadLockGuard {
 public:
-    explicit ReadLockGuard(RadixShmemTree& t) : t_(t) { t_.read_lock(); }
+    explicit ReadLockGuard(RadixShmemTree& t) : t_(t) {}
     ~ReadLockGuard() { t_.read_unlock(); }
     ReadLockGuard(const ReadLockGuard&) = delete;
     ReadLockGuard& operator=(const ReadLockGuard&) = delete;
@@ -45,7 +72,8 @@ CheckpointExport bad_node(uint32_t id, const char* what) {
 
 } // namespace
 
-CheckpointExport RadixShmemTree::export_checkpoint(CheckpointImage& img) {
+CheckpointExport RadixShmemTree::export_checkpoint(CheckpointImage& img,
+                                                   const std::function<bool()>& give_up) {
     if (img.finished() || img.node_count() != 0)
         throw std::invalid_argument("export_checkpoint: the image is not new");
     // Sized before the lock; the slack covers inserts that finish before it is taken.
@@ -61,15 +89,19 @@ CheckpointExport RadixShmemTree::export_checkpoint(CheckpointImage& img) {
         stack.resize(nodes);
         stack.clear();
         visited.assign((header()->node_pool_capacity + 63ull) / 64, 0);
-        return export_locked(img, stack, visited);
+        return export_locked(img, stack, visited, give_up);
     } catch (const std::bad_alloc&) {
         return failed(Status::NO_MEMORY, "out of memory while exporting");
     }
 }
 
 CheckpointExport RadixShmemTree::export_locked(CheckpointImage& img, std::vector<ExportFrame>& stack,
-                                               std::vector<uint64_t>& visited) {
+                                               std::vector<uint64_t>& visited,
+                                               const std::function<bool()>& give_up) {
+    if (!read_lock_polling(rwlock(), give_up))
+        return failed(Status::GAVE_UP, "gave up waiting for the read lock");
     ReadLockGuard lock(*this);
+    persist::fp::hit(persist::fp::EXPORT);
     const uint64_t now = now_ts();
     const ShmHeader* hdr = header();
     CheckpointExport r;
