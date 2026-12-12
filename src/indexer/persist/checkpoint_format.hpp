@@ -66,6 +66,7 @@ public:
     static ByteBuffer copy_of(const void* data, size_t len);
 
     bool reserve(size_t cap);          // false when the allocation fails
+    void touch_spare();                // writes each page past size(), so filling it does not fault
     uint8_t* grow(size_t n);           // the n new bytes; nullptr when the allocation fails
     uint8_t* data() { return p_.get(); }
     const uint8_t* data() const { return p_.get(); }
@@ -88,12 +89,14 @@ struct CkptMeta {
 class CheckpointImage {
 public:
     explicit CheckpointImage(size_t geometry_len);   // throws std::invalid_argument past 1 MiB
+    // Room for this many records, with every page touched; false when the allocation fails.
     bool reserve(uint64_t nodes, uint64_t blocks);
     // Writes a record head; returns its 16n-byte tail to fill before the next add.
     uint8_t* add_record(uint32_t parent_index, uint32_t num_blocks, uint64_t age_ns,
                         int32_t mamba_slot);
     uint64_t node_count() const { return nodes_; }
     uint64_t block_count() const { return blocks_; }
+    bool finished() const { return finished_; }
     // meta.geometry must have the length given to the constructor; throws std::invalid_argument.
     void finish(const CkptMeta& meta);
     const uint8_t* data() const { return buf_.data(); }

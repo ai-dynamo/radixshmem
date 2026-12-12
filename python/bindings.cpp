@@ -121,6 +121,7 @@ static py::array_t<uint64_t> py_compute_hashes(py::array_t<int64_t> token_ids,
 }
 
 void bind_data(py::module_& m);
+void bind_persist(py::module_& m);
 
 PYBIND11_MODULE(_core, m) {
     m.doc() = "radixshmem: shared-memory radix tree for KV cache prefix matching";
@@ -952,4 +953,5 @@ PYBIND11_MODULE(_core, m) {
           "Compute cumulative prefix hashes from token IDs.");
 
     bind_data(m);
+    bind_persist(m);
 }

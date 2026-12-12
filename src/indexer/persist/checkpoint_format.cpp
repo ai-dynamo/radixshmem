@@ -59,6 +59,10 @@ bool ByteBuffer::reserve(size_t cap) {
     return true;
 }
 
+void ByteBuffer::touch_spare() {
+    for (size_t i = size_; i < cap_; i += 4096) p_[i] = 0;
+}
+
 uint8_t* ByteBuffer::grow(size_t n) {
     if ((!p_ || size_ + n > cap_) && !reserve(std::max({size_ + n, cap_ + cap_ / 2, size_t(16)})))
         return nullptr;
@@ -75,7 +79,10 @@ CheckpointImage::CheckpointImage(size_t geometry_len)
 }
 
 bool CheckpointImage::reserve(uint64_t nodes, uint64_t blocks) {
-    return buf_.reserve(header_len_ + CKPT_RECORD_HEAD * nodes + 16 * blocks + CKPT_TRAILER);
+    if (!buf_.reserve(header_len_ + CKPT_RECORD_HEAD * nodes + 16 * blocks + CKPT_TRAILER))
+        return false;
+    buf_.touch_spare();
+    return true;
 }
 
 uint8_t* CheckpointImage::add_record(uint32_t parent_index, uint32_t num_blocks, uint64_t age_ns,

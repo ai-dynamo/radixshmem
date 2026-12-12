@@ -27,6 +27,18 @@ public:
     uint32_t find_any_child(const TreeNode* parent) const;
     void collect_children(const TreeNode* parent,
                           std::vector<uint32_t>& out) const;
+    // Calls f(child id) along the sibling chain; false when an entry index is outside the
+    // entry pool or the chain is longer than the pool, i.e. the chain is corrupt.
+    template <class F>
+    bool for_each_child_checked(const TreeNode* parent, F&& f) const {
+        uint32_t idx = parent->first_child_entry;
+        for (uint32_t steps = 0; idx != HT_END; steps++) {
+            if (idx >= entry_capacity_ || steps >= entry_capacity_) return false;
+            f(entries_[idx].child_node_id);
+            idx = entries_[idx].sibling_next;
+        }
+        return true;
+    }
 
     static void init_free_list(ChainHTEntry* entries, uint32_t capacity,
                                uint32_t& free_head);

@@ -22,6 +22,7 @@ namespace radixshmem {
 
 struct MatchedNodeSpanView;
 class HealthAuditor;   // src/indexer/health_check.cpp (read-only audit)
+namespace persist { class CheckpointImage; }
 
 // A node by its RHT key (block-0 hash), its id and its length.
 struct NodeHead {
@@ -62,6 +63,15 @@ struct MergeOutcome {
     uint32_t parent_id     = INVALID_NODE_ID;
     uint64_t old_leaf_hash = 0;
     uint64_t new_leaf_hash = 0;                 // partial only: leaf's new first_hash
+};
+
+// What export_checkpoint() returns. On failure the image holds part of the tree; discard it.
+struct CheckpointExport {
+    enum class Status : uint8_t { OK, NO_MEMORY, BAD_TREE };
+    Status      status = Status::OK;
+    uint64_t    mod_count = 0;   // read under the same read lock as the records
+    uint64_t    locked_ns = 0;   // how long the read lock was held
+    std::string reason;          // why NO_MEMORY or BAD_TREE
 };
 
 struct ShmLayoutInfo {
@@ -216,6 +226,11 @@ public:
     // Every node holding blocks, i.e. what this tree has routes for in the RHT.
     std::vector<NodeHead> node_heads();
 
+    // Copies every node into `img`, which must be new (no records, not finished), as one
+    // record each in DFS preorder; ages are taken against one now_ts(). The caller fills the
+    // header with img.finish() after this returns, without the lock.
+    CheckpointExport export_checkpoint(persist::CheckpointImage& img);
+
     // Stats
     uint32_t total_radix_nodes() const;
     uint64_t total_blocks() const;
@@ -367,6 +382,14 @@ private:
     pthread_rwlock_t* rwlock() const;
     void lru_lock();
     void lru_unlock();
+
+    // DFS stack entry of export_checkpoint(): a node, its parent's record index and node id.
+    struct ExportFrame {
+        uint32_t id, parent_record, parent_node;
+    };
+    // The part of export_checkpoint() that holds the read lock.
+    CheckpointExport export_locked(persist::CheckpointImage& img, std::vector<ExportFrame>& stack,
+                                   std::vector<uint64_t>& visited);
 
     QueryInternalDetail query_internal(const uint64_t* hashes, int n, uint64_t ts,
                                        bool touch = true);
