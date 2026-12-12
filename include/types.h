@@ -191,6 +191,17 @@ struct PeerFaultCounters {
     }
 };
 
+// Checkpoint statistics, written only by the server: PersistWorker the first four, the
+// restore restore_dropped_blocks.
+struct PersistCounters {
+    std::atomic<uint64_t> written;         // checkpoints on disk
+    std::atomic<uint64_t> failed;          // failed exports and writes
+    std::atomic<uint64_t> failed_in_row;   // since the last written one
+    std::atomic<int32_t>  last_errno;      // of the last failure that had one
+    uint32_t              _pad;
+    std::atomic<uint64_t> restore_dropped_blocks;
+};
+
 struct ShmHeader {
     uint64_t magic;
     uint32_t version;
@@ -286,6 +297,7 @@ struct ShmHeader {
 
     // ---- Persistence. Append-only: peers read the fields above at fixed offsets. ----
     std::atomic<uint64_t> mod_count;   // +1 after every write-lock acquire
+    PersistCounters       persist;
 };
 static_assert(offsetof(ShmHeader, root_node_id) == 12 &&
               offsetof(ShmHeader, node_pool_capacity) == 16 &&

@@ -5,6 +5,7 @@
 
 #include "health_check.h"
 #include "dedup_writer.h"
+#include "persist_config.hpp"
 #include "types.h"
 #include "writeback.h"
 
@@ -31,6 +32,7 @@ class EtcdRegistry;
 struct PeerEntry;
 struct ShardMapMsg;
 class RemoteOpService;
+namespace persist { class PersistWorker; }
 
 struct RadixServerConfig {
     // POSIX shm name; identity-based, no rank suffix.
@@ -64,6 +66,9 @@ struct RadixServerConfig {
     std::string       registry   = "etcd://127.0.0.1:2379";
     std::string       cluster_id = "default";   // etcd key namespace: radix/<cluster_id>/...
     std::string       node_name  = "";          // etcd identity; empty → auto "node<host-ip>"
+
+    // Periodic checkpoints of the tree; off while persist.dir is empty. Standalone only for now.
+    persist::WorkerConfig persist;
 };
 
 // Reservation lease of remote allocations that ask for one, in ms: RADIXSHMEM_ALLOC_LEASE_MS
@@ -141,6 +146,7 @@ private:
     std::atomic<bool> evictor_running_{false};
     std::unique_ptr<WritebackQueue> writeback_;   // refers to *tree_: reset before it
     std::unique_ptr<DedupWriteQueue> dedup_writes_ = std::make_unique<DedupWriteQueue>();
+    std::unique_ptr<persist::PersistWorker> persist_;   // started last in bootstrap()
 
     void start_evictor();
     void stop_evictor();

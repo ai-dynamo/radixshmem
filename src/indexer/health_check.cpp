@@ -92,6 +92,12 @@ public:
         if (!t.base_) { r.flags |= HEALTH_NOT_ATTACHED; return r; }
         const ShmHeader* hdr = t.header();
         inspect_locks(hdr, r);
+        const PersistCounters& pc = hdr->persist;
+        r.persist.written                = pc.written.load(std::memory_order_relaxed);
+        r.persist.failed                 = pc.failed.load(std::memory_order_relaxed);
+        r.persist.failed_in_row          = pc.failed_in_row.load(std::memory_order_relaxed);
+        r.persist.last_errno             = pc.last_errno.load(std::memory_order_relaxed);
+        r.persist.restore_dropped_blocks = pc.restore_dropped_blocks.load(std::memory_order_relaxed);
 
         PoolAudit full, swa, mamba;
         full.init(t.mempool_, r.full);

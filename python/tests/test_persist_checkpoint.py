@@ -170,3 +170,17 @@ def test_leftover_tmp_is_removed(tmp_path):
     r = _core.load_checkpoint(str(tmp_path), STEM)
     assert r.status == S.OK
     assert not (tmp_path / (STEM + ".ckpt.tmp")).exists()
+
+
+def test_health_report_has_checkpoint_counters():
+    cfg = _core.ShmConfig()
+    cfg.max_nodes = 64
+    cfg.max_blocks = 64
+    cfg.hugepage_path = ""
+    srv = _core.RadixServer("/py_persist_health", cfg)   # persistence off
+    try:
+        p = srv.health_report().persist
+        assert (p.written, p.failed, p.failed_in_row, p.last_errno,
+                p.restore_dropped_blocks) == (0, 0, 0, 0, 0)
+    finally:
+        del srv

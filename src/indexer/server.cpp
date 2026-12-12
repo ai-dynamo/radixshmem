@@ -24,6 +24,7 @@
 #include "remote_op_service.hpp"
 #include "remote_op_factory.hpp"
 #include "etcd_registry.hpp"   // EtcdRegistry (sole bootstrap path)
+#include "persist_worker.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -530,6 +531,11 @@ RadixServer::~RadixServer() {
     registry_.reset();     // revokes the lease: peers see this node leave at once
     rht_holder_.reset();   // its MR lives on rdma_'s PD
     rdma_.reset();
+    // After the server's own writers have stopped; a failure is only logged.
+    if (persist_) {
+        persist_->final_checkpoint();
+        persist_.reset();
+    }
     // Finally drop the tree shm region.
     if (tree_) { tree_->destroy(); tree_.reset(); }
 }
@@ -575,6 +581,11 @@ bool RadixServer::bootstrap() {
     const float held_ratio = cfg_.writeback_max_held_ratio;
     if (cfg_.writeback_enabled && !(held_ratio > 0.0f && held_ratio <= 1.0f))
         throw std::runtime_error("RadixServer: writeback_max_held_ratio must be in (0, 1]");
+    if (cfg_.persist.enabled()) {
+        if (distributed)
+            throw std::runtime_error("RadixServer: persistence is not supported in cluster mode yet");
+        persist::validate(cfg_.persist);
+    }
     if (distributed) {
         read_rht_env();
         read_peer_index_env();
@@ -676,6 +687,10 @@ bool RadixServer::bootstrap() {
             });
     }
     rc_spawn();
+    if (cfg_.persist.enabled()) {
+        persist_ = std::make_unique<persist::PersistWorker>(*tree_, cfg_.persist);
+        persist_->start();
+    }
     return true;
 }
 

@@ -425,6 +425,13 @@ PYBIND11_MODULE(_core, m) {
                    ", duplicate=" + std::to_string(p.duplicate) + ")";
         });
 
+    py::class_<HealthReport::Persist>(m, "HealthPersistReport")
+        .def_readonly("written",                &HealthReport::Persist::written)
+        .def_readonly("failed",                 &HealthReport::Persist::failed)
+        .def_readonly("failed_in_row",          &HealthReport::Persist::failed_in_row)
+        .def_readonly("last_errno",             &HealthReport::Persist::last_errno)
+        .def_readonly("restore_dropped_blocks", &HealthReport::Persist::restore_dropped_blocks);
+
     py::class_<HealthReport>(m, "HealthReport")
         .def_readonly("flags",                  &HealthReport::flags)
         .def_readonly("locks_inspected",        &HealthReport::locks_inspected)
@@ -440,6 +447,7 @@ PYBIND11_MODULE(_core, m) {
         .def_readonly("ref_total",              &HealthReport::ref_total)
         .def_readonly("nodes_reachable",        &HealthReport::nodes_reachable)
         .def_readonly("nodes_in_pool",          &HealthReport::nodes_in_pool)
+        .def_readonly("persist",                &HealthReport::persist)
         .def("ok", &HealthReport::ok)
         .def("describe", &HealthReport::describe)
         .def("__bool__", &HealthReport::ok)

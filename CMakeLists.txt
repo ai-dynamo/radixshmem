@@ -53,6 +53,7 @@ set(_radixshmem_sources
     src/indexer/persist/checkpoint_format.cpp
     src/indexer/persist/checkpoint_file.cpp
     src/indexer/persist/failpoint.cpp
+    src/indexer/persist/persist_worker.cpp
     # component match semantics (Full/SWA/Mamba), shared by local + RDMA walkers
     src/indexer/component/component_set.cpp
     src/indexer/component/swa_component.cpp
@@ -111,7 +112,7 @@ target_include_directories(radixshmem PUBLIC
     # peer-plane headers (rdma_peer_index.hpp, peer_registry.hpp, net_util.hpp)
     # are private under src/indexer/peer.
     ${CMAKE_CURRENT_SOURCE_DIR}/src/indexer/peer
-    # checkpoint headers, used by the persistence tests
+    # persistence headers; radix_server.h includes persist_config.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/indexer/persist
 )
 
@@ -388,6 +389,8 @@ set(_core_unit_tests
     test_persist_checkpoint
     # Persistence: tree export into checkpoint records.
     test_persist_export
+    # Persistence: PersistWorker triggers, failure handling and failpoints.
+    test_persist_worker
     # Consolidated query_components coverage (match/pin/facade and the remote sections).
     test_component_query
     # Aux chain lifecycle (EV1): publish/touch/split/merge/cascade/reuse.
