@@ -27,6 +27,7 @@ writes them.
 from __future__ import annotations
 
 import json
+import math
 import sys
 import threading
 import time
@@ -43,6 +44,7 @@ from radixshmem._core import ComponentType, EvictPolicy
 from radixshmem.client import (MODE_CLOSED, MODE_CONFIGURING, MODE_READY, MODE_STARTING, MODE_WAITING,
                              XFER_IN_FLIGHT, XFER_READ, XFER_WRITE, NodeInfo, RadixClient, TransferItem,
                              TransferReply)
+from radixshmem.persist import _Checkpoints
 from radixshmem.rpc import DataPlaneUnavailable, GeometryMismatch, ServerBusy
 from radixshmem.writeback import PeerWriteback, WritebackHandler, _Worker
 
@@ -127,8 +129,18 @@ class ServerConfig:
     monitor_tree_nodes: int = 150    # nodes of this server's tree exported per copy, 0 = none
     monitor_cluster_nodes: int = 300  # nodes of the merged cluster tree the leader exports, 0 = none
     cluster: ClusterConfig = field(default_factory=ClusterConfig)
+    persist_dir: str = ""
+    persist_interval_s: float = 60
+    persist_fence_wait_s: float = 30   # reserved until writer fencing is available
 
     def __post_init__(self) -> None:
+        if self.persist_dir:
+            if not self.index_only or self.distributed:
+                raise ValueError("--persist-dir requires a standalone index-only server")
+            if not 1 <= self.persist_interval_s <= 365 * 86400:
+                raise ValueError("persist_interval_s must be between 1 second and 1 year")
+            if not math.isfinite(self.persist_fence_wait_s) or self.persist_fence_wait_s < 0:
+                raise ValueError("persist_fence_wait_s must be finite and nonnegative")
         if self.data_bytes < 0:
             raise ValueError("data_bytes must be >= 0")
         for k in ("swa_ratio", "mamba_ratio"):
@@ -404,6 +416,7 @@ class RadixServer:
     def __init__(self, cfg: ServerConfig):
         self.cfg = cfg
         self._index_uuid = ""
+        self._checkpoints: Optional[_Checkpoints] = None
         self._wb_handler = self._make_writeback_handler()
         self._wb: Optional[_Worker] = None
         self._wb_closed = False
@@ -448,6 +461,18 @@ class RadixServer:
         transfer engine); ``waiting`` on return. A cluster node with a data
         plane then follows the geometry its peers publish; every server takes
         a client's ``configure``."""
+        # Lock before binding the socket, so a contender cannot disrupt a running server.
+        if self.cfg.persist_dir:
+            self._checkpoints = _Checkpoints(self.cfg)
+        try:
+            return self._start()
+        except BaseException:
+            if self._checkpoints is not None:
+                self._checkpoints.close()
+                self._checkpoints = None
+            raise
+
+    def _start(self) -> "RadixServer":
         self._rpc = rpc.serve({
             "Describe": lambda _: vars(self.describe()),
             "WaitReady": lambda r: vars(self.wait_ready(r["timeout_ms"] / 1000)),
@@ -547,7 +572,8 @@ class RadixServer:
             self._rpc.stop(grace=1).wait()
             self._rpc = None
         if self._worker is not None and self._worker.is_alive():
-            self._worker.join(self.cfg.cluster.bootstrap_timeout_sec + 30)
+            # Never release the directory lock while a restore could still start a writer.
+            self._worker.join(None if self._checkpoints else self.cfg.cluster.bootstrap_timeout_sec + 30)
         with self._jobs_mu:
             self._running = False
             thread, self._thread = self._thread, None
@@ -565,6 +591,9 @@ class RadixServer:
                 pass
             self._greg.close()
         self._teardown_regions()
+        if self._checkpoints is not None:
+            self._checkpoints.close()
+            self._checkpoints = None
         if self._kv_sock is not None:
             self._kv_sock.close(0)
             self._kv_sock = None
@@ -685,6 +714,8 @@ class RadixServer:
             name, hp = store.name, self.cfg.hugepage_path
             del store
             _data.SlotStore.destroy(name, hp)
+        if self._checkpoints and index is not None:
+            _core._finish_persistence(index)
         del index
 
     @property
@@ -766,7 +797,7 @@ class RadixServer:
         spec = _geometry.as_spec(geometry)
         with self._cv:
             self._cv.wait_for(lambda: self._mode != MODE_STARTING)
-            if self._mode == MODE_CLOSED:
+            if self._mode == MODE_CLOSED or self._stop.is_set():
                 raise RuntimeError("server is closed")
             planned = _geometry.plan(spec, self.cfg)
             if self._mode in (MODE_CONFIGURING, MODE_READY):
@@ -869,6 +900,8 @@ class RadixServer:
             out["writeback"] = {**self._wb_handler.stats(), **idx.writeback_stats(),
                                 "failed": wb.failed if wb else 0}
         if idx is not None:
+            if self._checkpoints:
+                out["persist"] = _core._persist_stats(idx)
             out.update(rank=idx.rank(), world_size=idx.world_size(),
                        total_radix_nodes=idx.total_radix_nodes(), total_blocks=idx.total_blocks(),
                        data_pool_utilization=idx.data_pool_utilization(),
@@ -907,10 +940,11 @@ class RadixServer:
                                        _KV_EVENTS_RING if c.kv_events_endpoint else 0))
         shm.evict_policy = {"lru": EvictPolicy.LRU}[c.evict_policy]
         shm.max_nodes = shm.effective_max_nodes()
-        index = _core.RadixServer(self._core_config(shm, g))
+        cc = self._core_config(shm, g)
+        index_uuid = uuid.uuid4().hex
+        index = self._checkpoints.index(cc, g, index_uuid) if self._checkpoints else _core.RadixServer(cc)
         if not index.bootstrap():
             raise RuntimeError("index bootstrap failed")
-        index_uuid = uuid.uuid4().hex
         iclient = _core.RadixClient(index)
         g["index_name"] = index.shm_name()      # a cluster node's name carries "_<node_name>"
         store = None

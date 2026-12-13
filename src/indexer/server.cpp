@@ -536,10 +536,7 @@ RadixServer::~RadixServer() {
     rht_holder_.reset();   // its MR lives on rdma_'s PD
     rdma_.reset();
     // After the server's own writers have stopped; a failure is only logged.
-    if (persist_) {
-        persist_->final_checkpoint();
-        persist_.reset();
-    }
+    finish_persistence();
     // Finally drop the tree shm region.
     if (tree_) { tree_->destroy(); tree_.reset(); }
 }
@@ -555,6 +552,17 @@ void RadixServer::drop_own_routes(bool log) {
     if (log && n > 0)
         fprintf(stderr, "[RadixServer rank %d] removed its %d routes in %.2f s\n", cfg_.rank, n,
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+}
+
+void RadixServer::finish_persistence() {
+    if (persist_) {
+        stop_evictor();
+        persist_->final_checkpoint();
+        persist_.reset();
+        // A Python reference may keep the mapping alive after close(). Unlink while
+        // we still hold the checkpoint lock, never in a later instance's lifetime.
+        tree_->unlink_name();
+    }
 }
 
 std::string resolve_cluster_net(RadixServerConfig& cfg) {

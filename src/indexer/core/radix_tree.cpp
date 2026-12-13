@@ -627,6 +627,10 @@ void RadixShmemTree::destroy() {
         pthread_mutex_destroy(&header()->lru_mutex);
     }
     detach();
+    unlink_name();
+}
+
+void RadixShmemTree::unlink_name() {
     if (!name_.empty()) {
         if (is_hugepage_)
             ::unlink(name_.c_str());

@@ -71,6 +71,7 @@ struct CheckpointExport {
     enum class Status : uint8_t { OK, NO_MEMORY, BAD_TREE, GAVE_UP };
     Status      status = Status::OK;
     uint64_t    mod_count = 0;   // read under the same read lock as the records
+    uint64_t    reset_generation = 0;   // part of index_id, captured with the records
     uint64_t    locked_ns = 0;   // how long the read lock was held
     std::string reason;          // why it failed
 };
@@ -281,6 +282,9 @@ public:
     void write_unlock();
 
 private:
+    friend class RadixServer;
+    void unlink_name();   // retire this instance's name without unmapping outstanding references
+
     friend class HealthAuditor;
     friend class TreeDumper;
 

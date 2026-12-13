@@ -19,6 +19,8 @@ struct WorkerConfig {
     std::string index_id;
     uint64_t    first_seq = 1;        // checkpoint_seq of the first file this worker writes
 
+    bool append_reset_generation = false;   // when index_id is the server's instance UUID
+
     bool enabled() const { return !dir.empty(); }
 };
 

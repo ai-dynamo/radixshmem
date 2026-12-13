@@ -7,6 +7,12 @@
 #include <pybind11/stl.h>
 
 #include "checkpoint_file.hpp"
+#include "radix_server.h"
+#include "radix_tree.h"
+#include "slot_meta.hpp"
+
+#include <linux/magic.h>
+#include <sys/vfs.h>
 
 #include <memory>
 #include <mutex>
@@ -14,6 +20,7 @@
 #include <string_view>
 
 namespace py = pybind11;
+using namespace radixshmem;
 using namespace radixshmem::persist;
 
 namespace {
@@ -93,6 +100,9 @@ void bind_persist(py::module_& m) {
              [](PyCheckpoint& c, uint32_t full_slots, uint32_t swa_slots, uint32_t mamba_slots) {
                  py::gil_scoped_release nogil;
                  std::lock_guard<std::mutex> g(c.mu);
+                 // bootstrap may be reading the offsets without the GIL.
+                 if (c.ckpt.use_count() != 1)
+                     throw std::logic_error("checkpoint in use for restore");
                  return c.ckpt->check_structure(full_slots, swa_slots, mamba_slots);
              },
              py::arg("full_slots"), py::arg("swa_slots") = 0, py::arg("mamba_slots") = 0,
@@ -134,4 +144,49 @@ void bind_persist(py::module_& m) {
     m.def("quarantine_checkpoint", &quarantine_checkpoint, py::arg("dir"), py::arg("stem"),
           py::call_guard<py::gil_scoped_release>(),
           "Renames <stem>.ckpt to <stem>.ckpt.bad, replacing an older .bad.");
+
+    m.def("_is_hugetlbfs", [](const std::string& dir) {
+        struct statfs fs{};
+        if (::statfs(dir.c_str(), &fs) != 0) {
+            PyErr_SetFromErrnoWithFilename(PyExc_OSError, dir.c_str());
+            throw py::error_already_set();
+        }
+        return fs.f_type == HUGETLBFS_MAGIC;
+    });
+    m.def("_configure_persistence", [](RadixServerConfig& cfg, const std::string& dir,
+                                      const std::string& stem, uint64_t interval_ms,
+                                      const std::string& geometry, const std::string& index_uuid,
+                                      uint64_t first_seq) {
+        cfg.persist = {dir, stem, interval_ms, geometry, index_uuid, first_seq, true};
+        validate(cfg.persist);
+    });
+    m.def("_set_restore", [](RadixServer& s, PyCheckpoint& c, const std::string& id,
+                             const std::string& path) {
+        std::lock_guard<std::mutex> guard(c.mu);
+        s.set_restore(c.ckpt, id, path);
+    }, py::call_guard<py::gil_scoped_release>());
+    m.def("_finish_persistence", &RadixServer::finish_persistence,
+          py::call_guard<py::gil_scoped_release>());
+    m.def("_persist_stats", [](const RadixServer& s) {
+        // Avoid a full health audit on every Stats RPC.
+        const auto& p = static_cast<const ShmHeader*>(s.tree().shm_base())->persist;
+        py::dict out;
+        out["written"] = p.written.load(std::memory_order_relaxed);
+        out["failed"] = p.failed.load(std::memory_order_relaxed);
+        out["failed_in_row"] = p.failed_in_row.load(std::memory_order_relaxed);
+        out["last_errno"] = p.last_errno.load(std::memory_order_relaxed);
+        out["restore_dropped_blocks"] = p.restore_dropped_blocks.load(std::memory_order_relaxed);
+        return out;
+    });
+
+    m.def("create_slot_meta", &create_slot_meta, py::arg("path"), py::arg("storage_id"),
+          py::arg("num_slots"), py::call_guard<py::gil_scoped_release>());
+    py::class_<SlotMetaWriter>(m, "SlotMetaWriter")
+        .def(py::init<const std::string&>(), py::arg("path"), py::call_guard<py::gil_scoped_release>())
+        .def_property_readonly("storage_id", [](const SlotMetaWriter& w) { return w.header().storage_id; })
+        .def_property_readonly("num_slots", [](const SlotMetaWriter& w) { return w.header().num_slots; })
+        .def("invalidate", &SlotMetaWriter::invalidate, py::call_guard<py::gil_scoped_release>())
+        .def("publish", &SlotMetaWriter::publish, py::call_guard<py::gil_scoped_release>())
+        .def("read", &SlotMetaWriter::read, py::call_guard<py::gil_scoped_release>())
+        .def("sync", &SlotMetaWriter::sync, py::call_guard<py::gil_scoped_release>());
 }

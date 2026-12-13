@@ -144,7 +144,9 @@ Attempt PersistWorker::run_locked(const std::function<bool()>& give_up) {
             case Status::OK:
                 // Unchanged under the lock: an evictor round that evicted nothing was in flight.
                 if (have_saved_ && a.exp.mod_count == saved_count_) return a;
-                img.finish(CkptMeta{cfg_.geometry, cfg_.index_id, wall_ms(), next_seq_});
+                std::string id = cfg_.index_id;
+                if (cfg_.append_reset_generation) id += "." + std::to_string(a.exp.reset_generation);
+                img.finish(CkptMeta{cfg_.geometry, id, wall_ms(), next_seq_});
                 a.io = write_checkpoint(cfg_.dir, cfg_.stem, img.data(), img.size());
                 if (a.io.ok()) {
                     a.outcome = Outcome::WRITTEN;

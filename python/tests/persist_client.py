@@ -1,0 +1,120 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""A file-backed index-only client. Run as a child for kill points in the write protocol."""
+
+import os
+import signal
+import struct
+import sys
+import uuid
+from pathlib import Path
+
+import numpy as np
+
+from radixshmem import (COMPONENT_MASK_FULL, COMPONENT_MASK_MAMBA, COMPONENT_MASK_SWA,
+                        ComponentType, Geometry, InsertError, RadixClient)
+from radixshmem.persist import SlotMetaWriter, create_slot_meta
+
+FULL, SWA, MAMBA = ComponentType.FULL, ComponentType.SWA, ComponentType.MAMBA
+COUNTS = (8, 4, 2)
+HEADER, SIZE = 32, 64
+
+
+def offset(kind, slot):
+    assert 0 <= slot < COUNTS[int(kind)]
+    return HEADER + SIZE * (sum(COUNTS[:int(kind)]) + slot)
+
+
+def payload(kind, h):
+    return struct.pack("<QQ", int(h), int(kind)) * (SIZE // 16)
+
+
+class Storage:
+    def __init__(self, directory, create=False):
+        self.data = Path(directory) / "storage.bin"
+        self.meta = str(Path(directory) / "slots.meta")
+        if create:
+            storage_id = uuid.uuid4().hex
+            with self.data.open("wb") as f:
+                f.write(storage_id.encode())
+                f.truncate(HEADER + SIZE * sum(COUNTS))
+            create_slot_meta(self.meta, storage_id, *COUNTS)
+        with self.data.open("rb") as f:
+            self.sid = f.read(HEADER).decode()
+
+    def geometry(self, **changes):
+        fields = dict(block_size=4, full_slots=COUNTS[0], swa_slots=COUNTS[1], swa_window_blocks=2,
+                      mamba_slots=COUNTS[2], storage_id=self.sid, slot_meta_path=self.meta)
+        return Geometry(**{**fields, **changes})
+
+    def put(self, client, hashes, kind=FULL, slots=None, crash=None):
+        n = {FULL: len(hashes), SWA: 2, MAMBA: 1}[kind]
+        if slots is None:
+            slots = client.allocate_slots(n, kind)
+        assert len(slots) == n
+        w = SlotMetaWriter(self.meta)
+        assert w.storage_id == self.sid and list(w.num_slots) == list(COUNTS)
+
+        def point(where):
+            if crash == where:
+                os.kill(os.getpid(), signal.SIGKILL)
+
+        with self.data.open("r+b", buffering=0) as data:
+            for slot, h in zip(slots, hashes[-n:]):
+                slot, h = int(slot), int(h)
+                pos = offset(kind, slot)
+                if crash == "pqp":
+                    # A complete write of Q, then a partial rewrite of the original P.
+                    h = w.read(kind, slot)
+                    w.invalidate(kind, slot)
+                    assert os.pwrite(data.fileno(), payload(kind, 900), pos) == SIZE
+                    w.publish(kind, slot, 900)
+                w.invalidate(kind, slot)
+                point("invalid")
+                b = payload(kind, h)
+                assert os.pwrite(data.fileno(), b[:SIZE // 2], pos) == SIZE // 2
+                point("partial")
+                point("pqp")
+                if crash == "io_error":
+                    with self.data.open("rb") as readonly:
+                        os.pwrite(readonly.fileno(), b[SIZE // 2:], pos + SIZE // 2)
+                assert os.pwrite(data.fileno(), b[SIZE // 2:], pos + SIZE // 2) == SIZE // 2
+                point("data")
+                w.publish(kind, slot, h)
+                point("published")
+        r = client.insert(np.asarray(hashes, dtype=np.uint64), slots, component=kind)
+        assert r.error == InsertError.OK and not len(r.unused_slots)
+        return slots
+
+    def check(self, client, hashes, count, aux=False):
+        mask = COMPONENT_MASK_FULL
+        if aux:
+            mask |= COMPONENT_MASK_SWA | COMPONENT_MASK_MAMBA
+        q = client.query(np.asarray(hashes, dtype=np.uint64), mask=mask, update_meta=False)
+        assert q.common_hit == count
+        if not count:
+            return
+        w = SlotMetaWriter(self.meta)
+        with self.data.open("rb") as f:
+            def verify(kind, slot, h):
+                assert w.read(kind, int(slot)) == h
+                assert os.pread(f.fileno(), SIZE, offset(kind, int(slot))) == payload(kind, h)
+            assert sum(len(slots) for _, _, slots in q.full_fragments) == count
+            for _, start, slots in q.full_fragments:
+                for i, slot in enumerate(slots):
+                    verify(FULL, slot, hashes[start + i])
+            if aux:
+                assert len(q.swa_slots) == 2
+                for slot, h in zip(q.swa_slots, hashes[count-2:count]):
+                    verify(SWA, slot, h)
+                verify(MAMBA, q.mamba[1], hashes[count - 1])
+
+
+if __name__ == "__main__":
+    directory, name, point = sys.argv[1:]
+    storage = Storage(directory)
+    client = RadixClient(name, storage.geometry())
+    client.wait_ready(10)
+    storage.put(client, [900], crash=point)
+    raise AssertionError("kill point was not reached")

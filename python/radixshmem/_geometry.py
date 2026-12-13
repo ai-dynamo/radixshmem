@@ -56,6 +56,8 @@ class Geometry:
     slot_align: int = 0
     register_chunk_tokens: int = 0
     hash_scheme: str = ""
+    storage_id: str = ""       # stable for this storage, change on recreation
+    slot_meta_path: str = ""   # server-local path to the storage owner's slot meta file
 
     def to_dict(self) -> Dict[str, Any]:
         pools: Dict[str, Dict[str, int]] = {}
@@ -70,6 +72,10 @@ class Geometry:
         out = {"version": PROTOCOL_VERSION, "block_size": int(self.block_size),
                "slot_align": int(self.slot_align),
                "register_chunk_tokens": int(self.register_chunk_tokens), "pools": pools}
+        if self.storage_id:
+            out["storage_id"] = self.storage_id
+        if self.slot_meta_path:
+            out["slot_meta_path"] = self.slot_meta_path
         if self.hash_scheme:
             out["hash_scheme"] = str(self.hash_scheme)
         return out
@@ -135,7 +141,15 @@ def plan(spec: Dict[str, Any], cfg: Any) -> Dict[str, Any]:
         "register_chunk_tokens": tokens, "max_nodes": int(cfg.max_nodes),
         "hash_scheme": hash_scheme(spec), "pools": {}}
     data_bytes = int(cfg.data_bytes)
+    out.update(storage_id="", slot_meta_path="")
     if data_bytes <= 0:
+        if cfg.persist_dir:
+            sid, path = spec.get("storage_id"), spec.get("slot_meta_path")
+            if not isinstance(sid, str) or not 1 <= len(sid.encode("utf-8")) <= 255:
+                raise ValueError("persistence requires storage_id of 1 to 255 UTF-8 bytes")
+            if not isinstance(path, str) or not path or "\0" in path:
+                raise ValueError("persistence requires a valid slot_meta_path")
+            out.update(storage_id=sid, slot_meta_path=path)
         for kind, pool in pools.items():
             n = int(pool.get("num_slots", 0))
             if n <= 0:
@@ -196,6 +210,8 @@ def diff_geometry(a: Dict[str, Any], b: Dict[str, Any], *, counts: bool) -> List
     for key in ("block_size", "slot_align", "register_chunk_tokens"):
         if int(a.get(key, 0)) != int(b.get(key, 0)):
             diffs.append(f"{key}: {a.get(key, 0)} != {b.get(key, 0)}")
+    if counts and a.get("storage_id", "") != b.get("storage_id", ""):
+        diffs.append("storage_id differs")
     if hash_scheme(a) != hash_scheme(b):
         diffs.append(f"hash_scheme: {hash_scheme(a)} != {hash_scheme(b)}")
     pa, pb = a["pools"], b["pools"]

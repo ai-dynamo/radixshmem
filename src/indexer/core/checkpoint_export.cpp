@@ -106,6 +106,7 @@ CheckpointExport RadixShmemTree::export_locked(CheckpointImage& img, std::vector
     const ShmHeader* hdr = header();
     CheckpointExport r;
     r.mod_count = hdr->mod_count.load(std::memory_order_relaxed);
+    r.reset_generation = hdr->reset_generation.load(std::memory_order_relaxed);
     const uint32_t capacity = hdr->node_pool_capacity;
     const bool swa_lane = data_.has_swa_lane();
     const uint64_t data_lo = hdr->data_pool_offset;

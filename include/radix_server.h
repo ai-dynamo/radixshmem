@@ -106,6 +106,10 @@ public:
     // After bootstrap(): what the restore did; nullptr when set_restore() was not called.
     const persist::RestoreReport* restore_report() const { return restore_report_.get(); }
 
+    // The Python server can close while a caller still holds its index. Stop writing
+    // before releasing the checkpoint lock even if the destructor runs later.
+    void finish_persistence();
+
     bool is_distributed() const { return cfg_.world_size > 1; }
     int  rank()       const { return cfg_.rank; }
     int  world_size() const { return cfg_.world_size; }

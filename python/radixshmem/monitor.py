@@ -429,6 +429,10 @@ class Monitor:
                 ("walks_skipped", "radixshmem_walks_skipped_total", "counter", "remote walks skipped")):
             if key in s:
                 t.add(name, s[key], h, kind)
+        for key, value in (s.get("persist") or {}).items():
+            counter = key in ("written", "failed")
+            t.add(f"radixshmem_persist_{key}" + ("_total" if counter else ""), value,
+                  f"checkpoint {key}", "counter" if counter else "gauge")
         for key, v in (s.get("writeback") or {}).items():
             if isinstance(v, (int, float)):
                 kind = "gauge" if key in ("queued", "popped") else "counter"
