@@ -189,13 +189,7 @@ void RadixClient::bootstrap_cluster() {
                 return local_->tree().node_head_matches(tree_node_id, first_hash);
             };
         if (local_ && cfg_.rht_only)   // the radix-server's client, one per rank
-            rc.routes = [this] {
-                const int32_t rank = peer_reg_->my_rank();
-                std::vector<RhtInsertEntry> out;
-                for (const NodeHead& h : local_->tree().node_heads())
-                    out.push_back({h.first_hash, rank, h.tree_node_id, h.num_blocks});
-                return out;
-            };
+            rc.routes = [this] { return local_routes(); };
         rht_ = make_redis_rht(rc, peer_reg_->my_rank(), peer_faults());
     } else
         rht_ = std::make_unique<RdmaRht>(sm, *peer_reg_, peer_faults(),
@@ -283,6 +277,26 @@ void RadixClient::publish_chain(const uint64_t* hashes, int n, const InsertResul
                     b.tree_node_id, b.node_blocks);
         fprintf(stderr, "\n");
     }
+}
+
+std::vector<RhtInsertEntry> RadixClient::local_routes() const {
+    const int32_t rank = peer_reg_->my_rank();
+    const auto heads = local_->tree().node_heads();
+    std::vector<RhtInsertEntry> routes;
+    routes.reserve(heads.size());
+    for (const NodeHead& h : heads)
+        routes.push_back({h.first_hash, rank, h.tree_node_id, h.num_blocks});
+    return routes;
+}
+
+void RadixClient::publish_restored_routes() {
+    if (!local_ || !rht_ || peer_reg_->my_rank() < 0) return;
+    local_->tree().note_route_publish();
+    const auto routes = local_routes();
+    constexpr size_t batch = 16384;
+    for (size_t i = 0; i < routes.size(); i += batch)
+        rht_->insert_batch(routes.data() + i, static_cast<int>(std::min(batch, routes.size() - i)));
+    rht_->flush_restored(routes);
 }
 
 void RadixClient::dist_flush() { if (rht_) rht_->flush(); }

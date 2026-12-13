@@ -320,6 +320,23 @@ static void test_insert_chained_reads() {
     TEST_PASS();
 }
 
+static void test_restore_wait() {
+    TEST_BEGIN("restore waits once per touched remote shard, ordinary flush does not");
+    Fixture f(64 * 1024, 4);
+    // Shard 0 is local, 1 and 2 receive two routes each, 3 stays idle.
+    const std::vector<RhtInsertEntry> routes = {
+        {key_of(0), 1, 0, 1}, {key_of(1), 1, 1, 1}, {key_of(2), 1, 2, 1},
+        {key_of(5), 1, 5, 1}, {key_of(6), 1, 6, 1}};
+    f.eng.insert_batch(routes.data(), 3);
+    f.eng.insert_batch(routes.data() + 3, 2);
+    f.eng.flush();
+    f.eng.wait_for_writes({});
+    assert(f.ep.single_reads == 0);
+    f.eng.wait_for_writes(routes);
+    assert(f.ep.single_reads == 2);
+    TEST_PASS();
+}
+
 static void test_follow_rht_chain() {
     TEST_BEGIN("follow_rht_chain: hops by published length until a gap or n");
     std::vector<uint64_t> h(20);
@@ -681,6 +698,7 @@ int main() {
     test_scratch_below_one_bucket_rejected();
     test_remove_over_remote_shard();
     test_insert_chained_reads();
+    test_restore_wait();
     test_follow_rht_chain();
     test_dead_holder_never_throws();
     test_probe_reconnects();

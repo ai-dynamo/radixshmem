@@ -294,7 +294,7 @@ void flush();
 
 `reset()` empties the node's tree, returning every slot to its pool, and removes the node's routes from the RHT: with Redis the routes of this rank (retried for up to 30 s), with RDMA the shards this rank holds. Each node resets only itself; to clear a cluster, every node calls it. Calls on one node run one at a time, and a call that waited for another one's reset returns without a second reset. Slot ids, results and `FinalizeFn`s obtained before the call are invalid after it.
 
-`flush()` waits until the RHT writes of earlier inserts are done, so that other nodes' queries see them. On a single node it does nothing.
+`flush()` asks the routing backend to finish pending writes. With XRC, ordinary inserts request a completion every 16 writes. A final group of fewer than 16 writes can still be in flight when `flush()` returns, so an immediate remote query may miss. Only restore publication waits for this group by reading back once per affected remote shard. On a single node `flush()` does nothing.
 
 ### 3.5 Remote operations
 
@@ -574,6 +574,8 @@ The server goes from `starting` to `waiting` (no geometry yet), `configuring` an
 
 #### Restarting a persistent index
 
+Persistence is limited to standalone index-only servers. Cluster startup rejects persistence and checkpoint restore. A push still addresses the target by rank, so a request carrying slots from an earlier instance could overwrite or recycle slots in the new one.
+
 For a standalone index-only server, set `ServerConfig.persist_dir` or `--persist-dir` and provide `storage_id` and `slot_meta_path` in the client's geometry. Each server starts with a fresh index UUID. The storage owner must keep the same region name, mount paths and storage identity across restarts of the same storage. Give rebuilt storage a new `storage_id`. Upgrade every client and independent I/O process before enabling persistence.
 
 Every index attach takes a shared lock before opening the region, including `local_read_only` and in-process clients. Only the read-only monitor skips it. All processes **must share the same `/dev/shm` mount**, even when using a shared hugetlbfs mount. The file is `/dev/shm/<index_name>.lock` with leading slashes removed and internal slashes replaced by underscores. Reserve this name and never remove the lock file. Recreating it splits writers across inodes. The checkpoint directory has a separate `<stem>.ckpt.lock` for the lifetime of the server.
@@ -695,5 +697,6 @@ Each message is `[topic, seq, payload]`: `topic` is `b""`, `seq` an 8-byte big-e
 
 A consumer drops what it knows about a node on a seq gap, a new `incarnation` or `cleared`, then relearns from later events. Limits:
 
+- During checkpoint recovery, the server writes `stored` events before the publisher starts draining. The Python server's ring holds 65,536 records of up to 14 hashes each. If recovery fills more than one ring, the first batch starts with `cleared` and only surviving records can be sent. Consumers may miss restored blocks that the local index still holds.
 - No snapshot: blocks stored before a consumer joined or reset its view, and still held, are not announced again until they are evicted and stored anew.
 - Only FULL blocks: a node can drop the SWA or Mamba state of a block it still reports.

@@ -30,6 +30,7 @@ class PeerRegistry;
 class PeerIndexBackend;   // include/peer_index.h
 class RhtBackend;         // include/rht_backend.h
 struct PeerEntry;
+struct RhtInsertEntry;
 struct PeerFaultCounters;
 struct ShardMapMsg;
 
@@ -185,6 +186,8 @@ public:
     // (only cells still matching this rank). Empty list ok; flushes at end.
     struct EvictedKey { uint64_t first_hash; uint32_t tree_node_id; };
     void remove_evicted_from_rht(const EvictedKey* entries, int count);
+    // On rejoin, after stale routes have been removed and before serving remote operations.
+    void publish_restored_routes();
 
     // recycle_slots while the tree's reset_generation() is still `generation`, checked under its lock.
     void recycle_slots_if(uint64_t generation, const int32_t* slots, int num, ComponentType component);
@@ -314,6 +317,7 @@ private:
                              int start, bool auto_recycle, const uint64_t* generation);
     // Republish the root→leaf chain of [0, n) plus a split suffix off it (idempotent).
     void publish_chain(const uint64_t* hashes, int n, const InsertResult& r, int start);
+    std::vector<RhtInsertEntry> local_routes() const;
     void         dist_flush();
     // Cached per-rank session; nullptr on illegal rank (self/oob/negative).
     std::shared_ptr<RemotePeer> peer_for(int rank);

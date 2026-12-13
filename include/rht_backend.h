@@ -12,8 +12,9 @@
 
 namespace radixshmem {
 
-// Soft state: ops may be dropped without throwing, writes land by flush(),
-// lookups may miss or return stale routes (callers validate them), and remove
+// Soft state: ops may be dropped without throwing. With XRC a short tail of
+// writes can still be in flight after an ordinary flush().
+// Lookups may miss or return stale routes (callers validate them), and remove
 // only clears a route that still names the given tree_node_id.
 class RhtBackend {
 public:
@@ -24,6 +25,8 @@ public:
     virtual void lookup_batch(const uint64_t* keys, int count,
                               std::vector<RHTValue>* results) = 0;
     virtual void flush() = 0;
+    // Complete a restore publication before serving queries against it.
+    virtual void flush_restored(const std::vector<RhtInsertEntry>&) { flush(); }
 
     // Drops this rank's routes. `own` lists them when the caller still has its
     // tree; count < 0 leaves finding them to the backend.

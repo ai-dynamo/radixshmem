@@ -140,8 +140,9 @@ public:
 
     void insert_batch(const RhtInsertEntry* entries, int count);
 
-    // Drain all pending async writes across every remote endpoint.
+    // Drain signaled completions. XRC can still have unsignaled writes.
     void flush();
+    void wait_for_writes(const std::vector<RhtInsertEntry>& routes);
 
     int num_shards() const { return num_shards_; }
 

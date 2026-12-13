@@ -604,6 +604,8 @@ bool RadixServer::bootstrap() {
     const float held_ratio = cfg_.writeback_max_held_ratio;
     if (cfg_.writeback_enabled && !(held_ratio > 0.0f && held_ratio <= 1.0f))
         throw std::runtime_error("RadixServer: writeback_max_held_ratio must be in (0, 1]");
+    // A push can still arrive with slots allocated by a previous instance.
+    // Keep both cluster gates until writes, inserts and recycling bind to that instance.
     if (cfg_.persist.enabled()) {
         if (distributed)
             throw std::runtime_error("RadixServer: persistence is not supported in cluster mode yet");
@@ -699,10 +701,8 @@ bool RadixServer::bootstrap() {
     restore_src_.reset();
     tree_->make_attachable();
     fence.reset();  // our own clients take shared locks too
-    // The evictor starts after the restore, which may leave the pools nearly full.
     if (cfg_.writeback_enabled)
         writeback_ = std::make_unique<WritebackQueue>(*tree_);
-    start_evictor();
 
     if (distributed) {
         publish_ip_ = publish_ip;   // published as PeerEntry.host
@@ -711,7 +711,6 @@ bool RadixServer::bootstrap() {
             rc_stop();
             rht_holder_.reset();
             rdma_.reset();       // deregisters the tree MR before the shm goes
-            stop_evictor();
             writeback_.reset();
             if (tree_) { tree_->destroy(); tree_.reset(); }
             return false;
@@ -738,7 +737,6 @@ bool RadixServer::bootstrap() {
             rc_stop();
             rht_holder_.reset();
             rdma_.reset();
-            stop_evictor();
             writeback_.reset();
             if (tree_) { tree_->destroy(); tree_.reset(); }
             return false;
@@ -766,7 +764,15 @@ bool RadixServer::bootstrap() {
                     keys.push_back({e.first_hash, e.tree_node_id});
                 ec->remove_evicted_from_rht(keys.data(), (int)keys.size());
             });
+        // Dormant while cluster restore is gated above. A cold start has no
+        // snapshot to publish and must not scan the node pool.
+        if (restore_report_) {
+            std::lock_guard<std::mutex> g(svc_client_mu_);
+            svc_client_->publish_restored_routes();
+        }
     }
+    // Install callbacks and finish publishing before eviction can remove routes.
+    start_evictor();
     rc_spawn();
     if (cfg_.persist.enabled()) {
         persist_ = std::make_unique<persist::PersistWorker>(*tree_, cfg_.persist);
