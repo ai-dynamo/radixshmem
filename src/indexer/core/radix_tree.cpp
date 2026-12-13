@@ -4,6 +4,7 @@
 #include "radix_tree.h"
 #include "cluster_manifest.h"
 #include "component_set.hpp"
+#include "failpoint.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -535,7 +536,8 @@ RadixShmemTree RadixShmemTree::attach(const std::string& name,
                                   const std::string& hugepage_path, bool writer_lock) {
     RadixShmemTree tree;
     // A descriptor opened before the lock could still point to the old inode after recovery.
-    if (writer_lock) tree.writer_lock_ = std::make_unique<persist::WriterLock>(name);
+    if (writer_lock) tree.writer_lock_ = persist::WriterLock::if_present(name);
+    if (writer_lock && !tree.writer_lock_) persist::fp::hit(persist::fp::ATTACH_UNLOCKED);
 
     // Try hugepage path first
     if (!hugepage_path.empty()) {
@@ -608,6 +610,12 @@ RadixShmemTree RadixShmemTree::attach(const std::string& name,
     tree.cs_           = hdr->register_chunk_size;
 
     tree.init_pools();
+    // A first persistent bring-up may have created the lock file and published this region after
+    // the check above. The server never removes the file, so attach again with the lock first.
+    if (writer_lock && !tree.writer_lock_ && persist::WriterLock::file_exists(name)) {
+        tree.detach();
+        return attach(name, hugepage_path, writer_lock);
+    }
     return tree;
 }
 

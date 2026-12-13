@@ -98,6 +98,9 @@ public:
 
     // Bring the server up; world_size>1 does etcd+RDMA bootstrap (false on failure).
     bool bootstrap();
+    // From another thread: bootstrap() throws std::runtime_error if it sees this at its start or
+    // before it holds the writer fence; once past that point it completes.
+    void cancel_bootstrap() { bootstrap_cancelled_.store(true, std::memory_order_relaxed); }
 
     // Before bootstrap(), which then restores the tree from `ck` (design 6.4 steps 4-8) instead
     // of starting empty. `ck` passed check_structure with this config's pool sizes; storage_id
@@ -162,6 +165,7 @@ private:
     std::string shm_name_;
     std::thread evictor_thread_;
     std::atomic<bool> evictor_running_{false};
+    std::atomic<bool> bootstrap_cancelled_{false};
     std::unique_ptr<WritebackQueue> writeback_;   // refers to *tree_: reset before it
     std::unique_ptr<DedupWriteQueue> dedup_writes_ = std::make_unique<DedupWriteQueue>();
     std::unique_ptr<persist::PersistWorker> persist_;   // started last in bootstrap()

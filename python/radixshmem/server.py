@@ -425,6 +425,7 @@ class RadixServer:
         self._cv = threading.Condition(threading.RLock())
         self._mode = MODE_STARTING
         self._index = self._iclient = self._store = self._backend = self._xfer = self._dreg = None
+        self._booting = None   # a persistent index inside bootstrap(), for close() to cancel
         self._kv_events = None
         self._kv_sock = None
         self._greg: Optional[_ServerRegistry] = None
@@ -562,6 +563,10 @@ class RadixServer:
         self._stop_writeback(closing=True)   # first: its handler may still pull while it stops
         self._stop_dedup_writes()
         self._stop.set()
+        with self._cv:
+            booting = self._booting
+        if booting is not None:
+            _core._cancel_bootstrap(booting)   # the writer fence may otherwise wait its full time
         if self.monitor is not None:
             self.monitor.close()
             self.monitor = None
@@ -945,7 +950,17 @@ class RadixServer:
         cc = self._core_config(shm, g)
         index_uuid = uuid.uuid4().hex
         index = self._checkpoints.index(cc, g, index_uuid) if self._checkpoints else _core.RadixServer(cc)
-        if not index.bootstrap():
+        if self._checkpoints:
+            with self._cv:   # close() sets _stop before it reads _booting
+                if self._stop.is_set():
+                    raise RuntimeError("server is closing")
+                self._booting = index
+        try:
+            ok = index.bootstrap()
+        finally:
+            with self._cv:
+                self._booting = None
+        if not ok:
             raise RuntimeError("index bootstrap failed")
         iclient = _core.RadixClient(index)
         g["index_name"] = index.shm_name()      # a cluster node's name carries "_<node_name>"

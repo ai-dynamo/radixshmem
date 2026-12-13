@@ -740,6 +740,7 @@ static void test_server() {
         RadixServer srv(sc);
         assert(throws<std::invalid_argument>([&] { srv.set_restore(nullptr, kStore, meta_path); }));
     }
+    ::unlink(("/dev/shm" + sc.name + ".lock").c_str());
     TEST_PASS();
 }
 

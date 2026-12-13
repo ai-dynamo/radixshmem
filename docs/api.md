@@ -149,6 +149,8 @@ The first constructor only stores `cfg`. `bootstrap()` creates the shm, starts b
 
 The destructor stops background eviction, leaves the cluster and unlinks the shm; attached processes keep their mapping until they detach.
 
+`cancel_bootstrap()`, called from another thread, makes `bootstrap()` throw `std::runtime_error` if it sees the request at its start or before it holds the [writer fence](#restarting-a-persistent-index). A `bootstrap()` past that point completes.
+
 | Method | Returns |
 |---|---|
 | `is_distributed()` | `world_size() > 1`. |
@@ -198,7 +200,7 @@ explicit RadixClient(RadixServer& server);
 - `local_read_only = true`: attaches the tree and never joins the cluster, for processes that only read. `query()` is always local, `is_distributed()` is false, `world_size()` is 1, `rank()` is the server's rank, and `insert`, `allocate_slots`, `recycle_slots` and `reset` throw `std::runtime_error`.
 - `cfg`: finds the shm through etcd ([1.3](#13-radixclientconfig)).
 - `server` uses the name and hugepage path of the server. For by-name attach, pass the server's `hugepage_path` (empty for POSIX only).
-- `writer_lock` defaults to true. Only a local read-only monitor that never uses slots may set it to false.
+- `writer_lock` defaults to true: when the index's lock file exists, the attach takes a shared lock on it before opening the region. Only a [persistent server](#restarting-a-persistent-index) or `WriterLock` creates that file. A server without persistence creates no file, so attach takes no lock unless an earlier persistent run left the file. Only a local read-only monitor that never uses slots may set it to false.
 
 A failure to join the cluster throws `std::runtime_error`. The destructor detaches; it does not unlink the shm.
 
@@ -581,15 +583,15 @@ Persistence is limited to standalone index-only servers. Cluster startup rejects
 
 See [persistent index-only storage](#57-persistent-index-only-storage) for setup, the slot meta layout and a runnable example. Upgrade every client and independent I/O process before enabling persistence. Keep the same region name, shared memory mounts and storage identity across restarts of the same storage.
 
-Every index attach takes a shared lock before opening the region, including `local_read_only` and in-process clients. Only the read-only monitor skips it. All processes **must share the same `/dev/shm` mount**, even when using a shared hugetlbfs mount. The file is `/dev/shm/<index_name>.lock` with leading slashes removed and internal slashes replaced by underscores. Reserve this name and never remove the lock file. Recreating it splits writers across inodes. The checkpoint directory has a separate `<stem>.ckpt.lock` for the lifetime of the server.
+A persistent server creates the lock file `/dev/shm/<index_name>.lock`, with leading slashes removed and internal slashes replaced by underscores, on its first startup. While the file exists, every index attach takes a shared lock on it before opening the region, including `local_read_only` and in-process clients. An attach that finds the file only after opening the region opens it again with the lock. Only the read-only monitor skips it. All processes **must share the same `/dev/shm` mount**, even when using a shared hugetlbfs mount. Reserve this name and never remove the lock file. Recreating it splits writers across inodes. Clients that attached while no lock file existed, such as clients of a server without persistence, hold no lock. Stop them before enabling persistence on existing storage. The checkpoint directory has a separate `<stem>.ckpt.lock` for the lifetime of the server.
 
-On each persistent startup, even with no checkpoint, the server waits for exclusive access before reading slot meta. It holds the lock until it publishes the rebuilt or empty tree. Clients attempting to attach during recovery wait for publication. A persistent Python client rechecks the UUID on first attach and rejects a cached READY from another instance. An attach that fails during a restart may need a new client.
+On each persistent startup, even with no checkpoint, the server waits for exclusive access before reading slot meta. It holds the lock until it publishes the rebuilt or empty tree. `close()` cancels a wait in progress; a startup that already holds the lock completes first. Clients attempting to attach during recovery wait for publication. A persistent Python client rechecks the UUID on first attach and rejects a cached READY from another instance. An attach that fails during a restart may need a new client.
 
 1. Check for [index replacement](#geometry-and-index-identity) in every long-lived client. If the UUID changes or disappears, stop using old slot IDs. A reset alone does not require reattachment.
 2. Stop submitting work, drain all data and meta writes, then call `client.close()`. Do this before waiting for the replacement server to become ready, since it needs your shared lock to be released. Drop references to the old index, query results, finalizers and derived views or arrays. The shared lock lasts until the last mapping is released. Children created by fork can retain it until they detach, exec or exit.
 3. Only then construct a new client, configure it and wait for READY. If `--persist-fence-wait-s` expires (default 30 seconds, zero tries once), the server returns to waiting and keeps the checkpoint. `wait_ready()` reports the path in `last_error`. Use `fuser -v /dev/shm/<index_name>.lock` to find holders. A process stuck on a tree lock left by a crashed server may need to exit. Retry Configure once the old clients are gone.
 
-An I/O process without an index mapping must acquire `radixshmem.persist.WriterLock(index_name)` (C++ `radixshmem::persist::WriterLock` in `fence.hpp`) **before** verifying by RPC that the server is READY with the exact `index_id` that allocated the slots. Keep the lock alive until all data and meta writes have completed. Invalidate the slot's meta entry before writing data and publish its hash only after the write completes. After abrupt process exit a file lock can be released while asynchronous I/O is still in flight. Confirm completion or cancellation with the storage layer before allowing slot reuse.
+An I/O process without an index mapping must acquire `radixshmem.persist.WriterLock(index_name)` (C++ `radixshmem::persist::WriterLock` in `fence.hpp`), which creates the lock file if it is missing, **before** verifying by RPC that the server is READY with the exact `index_id` that allocated the slots. Keep the lock alive until all data and meta writes have completed. Invalidate the slot's meta entry before writing data and publish its hash only after the write completes. After abrupt process exit a file lock can be released while asynchronous I/O is still in flight. Confirm completion or cancellation with the storage layer before allowing slot reuse.
 
 ### 5.2 `radixshmem.RadixClient`
 

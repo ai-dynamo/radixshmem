@@ -192,6 +192,7 @@ def test_array_lifetime_and_unclaimed_jobs(cfg, view):
     if not hasattr(_core, "SlotStore"):
         pytest.skip("data plane not built")
     cfg = replace(cfg, persist_dir="", data_bytes=4 << 20, prefault=False)
+    WriterLock(cfg.name)   # left by an earlier persistent run: attach locks it without persistence too
     with running(cfg, Geometry(block_size=4, full_slot_bytes=8192)) as (_, c):
         h = np.array([13], dtype=np.uint64)
         slots = c.allocate_slots(1)
@@ -221,16 +222,40 @@ def test_lock_file_identity_and_failed_attach(cfg, storage):
     path = lockfile(cfg)
     with pytest.raises(RuntimeError):
         _core.RadixClient(cfg.name)
-    assert free(cfg)
-    inode = path.stat().st_ino
+    assert not path.exists()   # only the persistent server or WriterLock creates it
+    inodes = set()
     for _ in range(2):
         with running(cfg, storage.geometry()):
-            assert path.stat().st_ino == inode
-    assert free(cfg) and path.stat().st_ino == inode
+            inodes.add(path.stat().st_ino)
+    assert free(cfg) and len(inodes) == 1 and path.stat().st_ino in inodes
     lock = WriterLock(cfg.name.lstrip("/"))
     assert not free(cfg)
     del lock
     assert free(cfg)
+
+
+def test_no_lock_file_without_persistence(cfg):
+    with running(replace(cfg, persist_dir=""), Geometry(block_size=4, full_slots=8)) as (_, c):
+        c.index
+        direct = _core.RadixClient(cfg.name, hugepage_path="")
+        assert not lockfile(cfg).exists()
+        del direct
+    assert not lockfile(cfg).exists()
+
+
+def test_close_cancels_fence_wait(cfg, storage):
+    held = WriterLock(cfg.name)
+    server = RadixServer(replace(cfg, persist_fence_wait_s=60)).start()
+    try:
+        server.configure(storage.geometry())
+        wait_for(lambda: server._booting is not None)
+        time.sleep(0.05)
+    finally:
+        start = time.monotonic()
+        server.close()
+    assert time.monotonic() - start < 10
+    assert "cancelled" in server.last_error
+    del held
 
 
 def test_symlink_is_not_a_fence(cfg, tmp_path):

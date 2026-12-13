@@ -1,15 +1,21 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#include "failpoint.hpp"
 #include "fence.hpp"
 #include "radix_server.h"
 #include "radix_tree.h"
 
 #include <cassert>
+#include <chrono>
+#include <climits>
 #include <csignal>
 #include <cstdio>
+#include <dirent.h>
+#include <optional>
 #include <stdexcept>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 
 using namespace radixshmem;
@@ -22,6 +28,110 @@ static void blocked(const std::string& name) {
     } catch (const std::runtime_error& e) {
         assert(std::string(e.what()).find("/dev/shm" + name + ".lock") != std::string::npos);
     }
+}
+
+static std::string lock_path(const std::string& name) { return "/dev/shm" + name + ".lock"; }
+
+// Without persistence there is no lock file: attach neither creates one nor locks.
+static void without_file(const RadixServerConfig& cfg) {
+    const std::string name = cfg.name + "_nofile";
+    auto owner = RadixShmemTree::create(name, cfg.shm);
+    {
+        auto a = RadixShmemTree::attach(name, "");
+        assert(access(lock_path(name).c_str(), F_OK) != 0 && errno == ENOENT);
+        assert(!WriterLock::if_present(name));
+        WriterLock(name, 0);  // a holds no lock; this creates the file
+        auto b = RadixShmemTree::attach(name, "");
+        blocked(name);
+        assert(WriterLock::if_present(name));
+    }
+    WriterLock(name, 0);
+    owner.destroy();
+    unlink(lock_path(name).c_str());
+}
+
+// The file appears between the attach's check and its open: it must attach again with the lock.
+static void late_file(const RadixServerConfig& cfg) {
+    namespace fp = persist::fp;
+    const std::string name = cfg.name + "_late";
+    auto owner = RadixShmemTree::create(name, cfg.shm);
+    fp::set(fp::ATTACH_UNLOCKED, {fp::Action::SLEEP, 300, 0, 1});
+    std::optional<RadixShmemTree> a;
+    std::thread t([&] { a.emplace(RadixShmemTree::attach(name, "")); });
+    while (fp::fired(fp::ATTACH_UNLOCKED) == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    WriterLock(name, 0);  // creates the file while the attach sleeps
+    t.join();
+    fp::clear(fp::ATTACH_UNLOCKED);
+    blocked(name);
+    a.reset();
+    WriterLock(name, 0);
+    owner.destroy();
+    unlink(lock_path(name).c_str());
+}
+
+// Descriptors of this process open on path.
+static int open_count(const std::string& path) {
+    int n = 0;
+    DIR* d = opendir("/proc/self/fd");
+    assert(d);
+    while (dirent* e = readdir(d)) {
+        char target[PATH_MAX];
+        const std::string link = std::string("/proc/self/fd/") + e->d_name;
+        const ssize_t len = readlink(link.c_str(), target, sizeof(target) - 1);
+        if (len > 0 && std::string(target, len) == path) n++;
+    }
+    closedir(d);
+    return n;
+}
+
+// fs.protected_regular rejects O_CREAT on another user's file in sticky /dev/shm, even for root.
+static void foreign_owner(const std::string& region) {
+    if (geteuid() != 0) {
+        puts("skip foreign_owner: needs root to chown the lock file");
+        return;
+    }
+    const std::string name = region + "_foreign", path = lock_path(name);
+    WriterLock(name, 0);
+    assert(chown(path.c_str(), 65534, 65534) == 0);
+    WriterLock(name, 0);
+    {
+        WriterLock shared{name};
+        auto attach = WriterLock::if_present(name);
+        assert(attach);
+        blocked(name);
+    }
+    unlink(path.c_str());
+}
+
+static void cancelled(RadixServerConfig cfg) {
+    cfg.persist_fence_wait_s = 30;
+    WriterLock held{cfg.name};
+    {
+        RadixServer s(cfg);
+        s.cancel_bootstrap();
+        try {
+            s.bootstrap();
+            assert(false);
+        } catch (const std::runtime_error& e) {
+            assert(std::string(e.what()).find("bootstrap cancelled") != std::string::npos);
+        }
+    }
+    RadixServer s(cfg);
+    std::string error;
+    const auto start = std::chrono::steady_clock::now();
+    std::thread t([&] {
+        try {
+            s.bootstrap();
+        } catch (const std::runtime_error& e) {
+            error = e.what();
+        }
+    });
+    while (open_count(lock_path(cfg.name)) < 2)   // held, and the fence's own descriptor
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    s.cancel_bootstrap();
+    t.join();
+    assert(error.find("writer fence wait on " + lock_path(cfg.name) + " cancelled") != std::string::npos);
+    assert(std::chrono::steady_clock::now() - start < std::chrono::seconds(5));
 }
 
 static void killed(pid_t pid) {
@@ -135,11 +245,16 @@ int main(int argc, char** argv) {
     cfg.persist.stem = "fence";
     cfg.persist.geometry = "{}";
     cfg.persist_fence_wait_s = 0.02;
+    without_file(cfg);
+    late_file(cfg);
+    foreign_owner(cfg.name);
     inheritance(cfg.name);
     mappings(cfg);
     dead_writer(cfg);
+    cancelled(cfg);
     unlink(("/dev/shm" + cfg.name + ".lock").c_str());
     unlink((std::string(dir) + "/fence.ckpt").c_str());
     assert(rmdir(dir) == 0);
-    puts("PASS: fork/exec, mapping lifetime, SIGKILL with held tree lock and retry");
+    puts("PASS: no lock file, late lock file, foreign owner, fork/exec, mapping lifetime, SIGKILL with held tree "
+         "lock and retry, cancelled wait");
 }

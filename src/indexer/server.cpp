@@ -598,6 +598,8 @@ void RadixServer::set_restore(std::shared_ptr<const persist::LoadedCheckpoint> c
 }
 
 bool RadixServer::bootstrap() {
+    if (bootstrap_cancelled_.load(std::memory_order_relaxed))
+        throw std::runtime_error("RadixServer: bootstrap cancelled");
     const bool distributed = want_cluster(cfg_);
     // A transient read error must leave the checkpoint available for a bootstrap retry.
     const auto& src = restore_src_;
@@ -646,8 +648,11 @@ bool RadixServer::bootstrap() {
     // Even a cold start can reuse an old writer's slots. Hold through publication so
     // a client with cached READY cannot open the old tree after the fence.
     std::optional<persist::WriterLock> fence;
-    if (cfg_.persist.enabled() || src)
-        fence.emplace(shm_name, cfg_.persist_fence_wait_s);
+    if (cfg_.persist.enabled() || src) {
+        fence.emplace(shm_name, cfg_.persist_fence_wait_s, &bootstrap_cancelled_);
+        if (bootstrap_cancelled_.load(std::memory_order_relaxed))   // the first flock succeeded
+            throw std::runtime_error("RadixServer: bootstrap cancelled");
+    }
 
     // Design 6.4 step 4: the slot meta decides which blocks of the checkpoint stay.
     std::unique_ptr<persist::RestoreReport> report;

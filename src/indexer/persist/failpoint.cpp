@@ -28,7 +28,8 @@ namespace {
 constexpr const char* kSites[] = {OPEN,          FSTAT,        READ,          WRITE,
                                   FSYNC,         CLOSE,        RENAME,        UNLINK,
                                   DIR_FSYNC,     META_OPEN,    META_FSTAT,    META_READ,
-                                  EXPORT,        BEFORE_RENAME, AFTER_RENAME, AFTER_FAILURE};
+                                  EXPORT,        BEFORE_RENAME, AFTER_RENAME, AFTER_FAILURE,
+                                  ATTACH_UNLOCKED};
 
 struct Entry {
     Spec     spec;

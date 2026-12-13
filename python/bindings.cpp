@@ -657,7 +657,8 @@ PYBIND11_MODULE(_core, m) {
              "the tree only (no etcd / RDMA / RHT plane even on a cluster region): "
              "query() is always local, is_distributed() is False, and insert / "
              "allocate_slots / recycle_slots / reset raise RuntimeError. "
-             "Only a read-only monitor that never uses slots may pass writer_lock=False.")
+             "writer_lock=True takes a shared lock on the index's lock file when a persistent "
+             "server or WriterLock created it. Only a read-only monitor that never uses slots may pass writer_lock=False.")
         .def(py::init<RadixServer&>(),
              py::arg("server"), py::call_guard<py::gil_scoped_release>(),
              "Embed inside a same-process RadixServer (enables RDMA routing).")

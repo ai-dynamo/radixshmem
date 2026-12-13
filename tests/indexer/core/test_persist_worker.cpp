@@ -659,6 +659,8 @@ static void test_server_wiring() {
             assert(rejects(sc, "persist: interval_ms"));
         }
     }
+    for (const char* name : {"/dev/shm/rsm_pw_srv.lock", "/dev/shm/rsm_pw_srv2.lock"})
+        ::unlink(name);
     TEST_PASS();
 }
 

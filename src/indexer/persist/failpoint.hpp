@@ -33,6 +33,7 @@ inline constexpr const char* EXPORT = "ckpt.export";              // read lock h
 inline constexpr const char* BEFORE_RENAME = "ckpt.before_rename";  // .tmp written and closed
 inline constexpr const char* AFTER_RENAME = "ckpt.after_rename";    // before the directory fsync
 inline constexpr const char* AFTER_FAILURE = "ckpt.after_failure";  // PersistWorker counted a failure
+inline constexpr const char* ATTACH_UNLOCKED = "fence.attach_unlocked";  // no lock file, before the open
 
 enum class Action : uint8_t { ERROR, EXIT, SLEEP };
 

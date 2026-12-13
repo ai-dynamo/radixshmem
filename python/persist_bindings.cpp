@@ -59,8 +59,9 @@ py::str utf8_lossy(const std::string& s) {
 
 void bind_persist(py::module_& m) {
     py::class_<WriterLock>(m, "WriterLock",
-                           "Shared lock for an I/O process without an index mapping. "
-                           "Verify the allocation's index_id after acquiring, drain writes before release.")
+                           "Shared lock for an I/O process without an index mapping; creates the lock file "
+                           "if it is missing. Verify the allocation's index_id after acquiring, drain writes "
+                           "before release.")
         .def(py::init<const std::string&>(), py::arg("index_name"), py::call_guard<py::gil_scoped_release>());
 
     py::enum_<LoadStatus>(m, "CheckpointLoadStatus")
@@ -173,6 +174,7 @@ void bind_persist(py::module_& m) {
     }, py::call_guard<py::gil_scoped_release>());
     m.def("_finish_persistence", &RadixServer::finish_persistence,
           py::call_guard<py::gil_scoped_release>());
+    m.def("_cancel_bootstrap", &RadixServer::cancel_bootstrap);
     m.def("_persist_stats", [](const RadixServer& s) {
         // Avoid a full health audit on every Stats RPC.
         const auto& p = static_cast<const ShmHeader*>(s.tree().shm_base())->persist;
