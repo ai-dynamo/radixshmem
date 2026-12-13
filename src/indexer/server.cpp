@@ -24,7 +24,10 @@
 #include "remote_op_service.hpp"
 #include "remote_op_factory.hpp"
 #include "etcd_registry.hpp"   // EtcdRegistry (sole bootstrap path)
+#include "checkpoint_format.hpp"
 #include "persist_worker.hpp"
+#include "restore.hpp"
+#include "slot_meta.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -35,6 +38,7 @@
 #include <cstring>
 #include <strings.h>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -576,8 +580,18 @@ std::string resolve_cluster_net(RadixServerConfig& cfg) {
     return sel.summary();
 }
 
+void RadixServer::set_restore(std::shared_ptr<const persist::LoadedCheckpoint> ck,
+                              std::string storage_id, std::string slot_meta_path) {
+    if (tree_) throw std::logic_error("RadixServer: set_restore() after bootstrap()");
+    if (!ck) throw std::invalid_argument("RadixServer: set_restore() without a checkpoint");
+    restore_src_ = std::make_unique<RestoreSource>(
+        RestoreSource{std::move(ck), std::move(storage_id), std::move(slot_meta_path)});
+}
+
 bool RadixServer::bootstrap() {
     const bool distributed = want_cluster(cfg_);
+    // A transient read error must leave the checkpoint available for a bootstrap retry.
+    const auto& src = restore_src_;
     const float held_ratio = cfg_.writeback_max_held_ratio;
     if (cfg_.writeback_enabled && !(held_ratio > 0.0f && held_ratio <= 1.0f))
         throw std::runtime_error("RadixServer: writeback_max_held_ratio must be in (0, 1]");
@@ -586,6 +600,8 @@ bool RadixServer::bootstrap() {
             throw std::runtime_error("RadixServer: persistence is not supported in cluster mode yet");
         persist::validate(cfg_.persist);
     }
+    if (src && distributed)
+        throw std::runtime_error("RadixServer: restore is not supported in cluster mode yet");
     if (distributed) {
         read_rht_env();
         read_peer_index_env();
@@ -616,9 +632,58 @@ bool RadixServer::bootstrap() {
     if (distributed && !cfg_.node_name.empty())
         shm_name = cfg_.name + "_" + cfg_.node_name;
 
-    // Bring up the shm region + evictor.
-    tree_ = std::make_unique<RadixShmemTree>(RadixShmemTree::create(shm_name, shm));
+    // Design 6.4 step 4: the slot meta decides which blocks of the checkpoint stay.
+    std::unique_ptr<persist::RestoreReport> report;
+    std::optional<persist::MetaCheck> check;
+    if (src) {
+        const persist::LoadedCheckpoint& ck = *src->ck;
+        const persist::PoolSlots pools = {shm.max_blocks, shm.swa_max_blocks, shm.mamba_max_slots};
+        for (int k = 0; k < NUM_COMPONENT_TYPES; k++)
+            if (!ck.structure_checked() || ck.pool_slots((ComponentType)k) != pools[k])
+                throw std::invalid_argument(
+                    "RadixServer: the checkpoint was not checked against this config's pool sizes");
+        report = std::make_unique<persist::RestoreReport>();
+        report->records = ck.num_records();
+        for (int k = 0; k < NUM_COMPONENT_TYPES; k++)
+            report->checkpoint[k] = ck.used_slots((ComponentType)k).size();
+        const persist::MetaLoadResult meta =
+            persist::load_slot_meta(src->slot_meta_path, src->storage_id, pools);
+        if (meta.status == persist::MetaStatus::IO_ERROR)
+            throw std::runtime_error("RadixServer: cannot read the slot meta file: " + meta.reason);
+        if (meta.status == persist::MetaStatus::OK) {
+            check = persist::check_against_meta(ck, meta.arrays);
+        } else {
+            report->meta = meta.status;
+            report->reason = meta.status == persist::MetaStatus::ABSENT
+                                 ? "no file at " + src->slot_meta_path
+                                 : meta.reason;
+        }
+    }
+
+    // Steps 5-8: create the region, rebuild the pools and the tree, then write the magic;
+    // attach() fails until then.
+    tree_ = std::make_unique<RadixShmemTree>(RadixShmemTree::create(shm_name, shm, false));
     shm_name_        = shm_name;
+    if (report) {
+        if (check) {
+            try {
+                *report = persist::restore_tree(*tree_, *src->ck, *check);
+            } catch (...) {
+                tree_->destroy();
+                tree_.reset();
+                shm_name_.clear();
+                throw;
+            }
+        }
+        static_cast<ShmHeader*>(tree_->shm_base())
+            ->persist.restore_dropped_blocks.store(report->dropped(), std::memory_order_relaxed);
+        fprintf(stderr, "[RadixServer] %s\n", report->describe().c_str());
+        restore_report_ = std::move(report);
+    }
+    check.reset();
+    restore_src_.reset();
+    tree_->make_attachable();
+    // The evictor starts after the restore, which may leave the pools nearly full.
     if (cfg_.writeback_enabled)
         writeback_ = std::make_unique<WritebackQueue>(*tree_);
     start_evictor();

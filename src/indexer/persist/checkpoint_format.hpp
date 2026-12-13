@@ -155,6 +155,7 @@ public:
     const std::vector<int32_t>& used_slots(ComponentType c) const { return used_[(int)c]; }
     uint32_t pool_slots(ComponentType c) const { return limit_[(int)c]; }   // after check_structure
     uint64_t file_size() const { return file_.size(); }
+    uint32_t file_crc32c() const;   // verified trailer of a parsed file
 
 private:
     ByteBuffer file_;

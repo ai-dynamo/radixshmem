@@ -287,6 +287,10 @@ std::string LoadedCheckpoint::check_structure(uint32_t full_slots, uint32_t swa_
     return "";
 }
 
+uint32_t LoadedCheckpoint::file_crc32c() const {
+    return parsed_ ? rd32(file_.data() + file_.size() - CKPT_TRAILER) : 0;
+}
+
 std::string_view LoadedCheckpoint::geometry() const {
     if (!parsed_) return {};
     return {reinterpret_cast<const char*>(file_.data() + CKPT_FIXED_HEADER), geometry_len_};

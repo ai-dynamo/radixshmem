@@ -91,6 +91,7 @@ struct MetaDrops {
 };
 
 struct MetaCheck {
+    uint32_t checkpoint_crc32c = 0;   // guard against mixing up two checkpoints of the same size
     std::vector<uint32_t> kept;          // per record: leading blocks kept
     std::vector<uint64_t> first_block;   // per record: index of its block 0 in swa_kept
     std::vector<uint8_t>  swa_kept;      // per block, records in file order: its SWA cell stays

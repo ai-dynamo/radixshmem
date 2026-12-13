@@ -32,7 +32,11 @@ class EtcdRegistry;
 struct PeerEntry;
 struct ShardMapMsg;
 class RemoteOpService;
-namespace persist { class PersistWorker; }
+namespace persist {
+class PersistWorker;
+class LoadedCheckpoint;
+struct RestoreReport;
+}
 
 struct RadixServerConfig {
     // POSIX shm name; identity-based, no rank suffix.
@@ -94,6 +98,14 @@ public:
     // Bring the server up; world_size>1 does etcd+RDMA bootstrap (false on failure).
     bool bootstrap();
 
+    // Before bootstrap(), which then restores the tree from `ck` (design 6.4 steps 4-8) instead
+    // of starting empty. `ck` passed check_structure with this config's pool sizes; storage_id
+    // and slot_meta_path are this run's. Standalone only. Throws std::logic_error after bootstrap().
+    void set_restore(std::shared_ptr<const persist::LoadedCheckpoint> ck, std::string storage_id,
+                     std::string slot_meta_path);
+    // After bootstrap(): what the restore did; nullptr when set_restore() was not called.
+    const persist::RestoreReport* restore_report() const { return restore_report_.get(); }
+
     bool is_distributed() const { return cfg_.world_size > 1; }
     int  rank()       const { return cfg_.rank; }
     int  world_size() const { return cfg_.world_size; }
@@ -147,6 +159,12 @@ private:
     std::unique_ptr<WritebackQueue> writeback_;   // refers to *tree_: reset before it
     std::unique_ptr<DedupWriteQueue> dedup_writes_ = std::make_unique<DedupWriteQueue>();
     std::unique_ptr<persist::PersistWorker> persist_;   // started last in bootstrap()
+    struct RestoreSource {
+        std::shared_ptr<const persist::LoadedCheckpoint> ck;
+        std::string storage_id, slot_meta_path;
+    };
+    std::unique_ptr<RestoreSource> restore_src_;           // released after restore
+    std::unique_ptr<persist::RestoreReport> restore_report_;
 
     void start_evictor();
     void stop_evictor();

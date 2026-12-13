@@ -231,6 +231,7 @@ MetaCheck check_against_meta(const LoadedCheckpoint& ck, const SlotMetaArrays& m
     }
     const size_t records = ck.num_records();
     MetaCheck m;
+    m.checkpoint_crc32c = ck.file_crc32c();
     m.kept.assign(records, 0);
     m.first_block.assign(records, 0);
     m.mamba_kept.assign(records, 0);

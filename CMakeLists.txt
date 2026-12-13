@@ -55,6 +55,7 @@ set(_radixshmem_sources
     src/indexer/persist/failpoint.cpp
     src/indexer/persist/persist_worker.cpp
     src/indexer/persist/slot_meta.cpp
+    src/indexer/persist/restore.cpp
     # component match semantics (Full/SWA/Mamba), shared by local + RDMA walkers
     src/indexer/component/component_set.cpp
     src/indexer/component/swa_component.cpp
@@ -396,6 +397,8 @@ set(_core_unit_tests
     test_persist_slot_meta
     # Persistence: mempool rebuild and a tree created without its magic.
     test_persist_rebuild
+    # Persistence: restore the tree and its slots before serving requests.
+    test_persist_restore
     # Consolidated query_components coverage (match/pin/facade and the remote sections).
     test_component_query
     # Aux chain lifecycle (EV1): publish/touch/split/merge/cascade/reuse.
