@@ -104,7 +104,8 @@ public:
 
     // Before bootstrap(), which then restores the tree from `ck` (design 6.4 steps 4-8) instead
     // of starting empty. `ck` passed check_structure with this config's pool sizes; storage_id
-    // and slot_meta_path are this run's. Standalone only. Throws std::logic_error after bootstrap().
+    // and slot_meta_path (absolute) are this run's. Standalone only. Throws std::logic_error after
+    // bootstrap().
     void set_restore(std::shared_ptr<const persist::LoadedCheckpoint> ck, std::string storage_id,
                      std::string slot_meta_path);
     // After bootstrap(): what the restore did; nullptr when set_restore() was not called.

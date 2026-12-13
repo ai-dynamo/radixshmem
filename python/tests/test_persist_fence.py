@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from radixshmem import Geometry, RadixClient, RadixServer, _core, monitor, rpc
+from radixshmem import Geometry, RadixClient, RadixServer, _core, _geometry, monitor, rpc
 from radixshmem.persist import SlotMetaWriter, WriterLock
 from persist_client import FULL
 from test_persist_index_only import cfg, checkpoint, crash_server, running, seed, storage, wait_for
@@ -256,6 +256,37 @@ def test_close_cancels_fence_wait(cfg, storage):
     assert time.monotonic() - start < 10
     assert "cancelled" in server.last_error
     del held
+
+
+def test_failure_after_bootstrap_stops_persistence(cfg, storage, monkeypatch):
+    kept = []
+
+    def fail(*args):
+        kept.append(sys._getframe(1).f_locals["index"])   # as a traceback that outlives the bring-up
+        raise RuntimeError("after bootstrap")
+
+    seed(cfg, storage)
+    server = RadixServer(cfg).start()
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(_geometry, "check_attached", fail)
+            server.configure(storage.geometry())
+            with pytest.raises(RuntimeError, match="after bootstrap"):
+                server.wait_ready(5)
+        assert len(kept) == 1 and not Path("/dev/shm" + cfg.name).exists()
+        server.configure(storage.geometry())
+        server.wait_ready(5)
+        kept.clear()   # the old index must not checkpoint or unlink the new one
+        c = RadixClient(cfg.name, storage.geometry())
+        try:
+            c.wait_ready(5)
+            storage.check(c, [1], 1)
+        finally:
+            c.close()
+    finally:
+        server.close()
+    with running(cfg, storage.geometry()) as (_, c):
+        storage.check(c, [1], 1)
 
 
 def test_symlink_is_not_a_fence(cfg, tmp_path):

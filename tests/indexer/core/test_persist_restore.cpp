@@ -739,6 +739,8 @@ static void test_server() {
     {
         RadixServer srv(sc);
         assert(throws<std::invalid_argument>([&] { srv.set_restore(nullptr, kStore, meta_path); }));
+        for (const char* bad : {"", "slots.meta", "./slots.meta"})
+            assert(throws<std::invalid_argument>([&] { srv.set_restore(ck, kStore, bad); }));
     }
     ::unlink(("/dev/shm" + sc.name + ".lock").c_str());
     TEST_PASS();

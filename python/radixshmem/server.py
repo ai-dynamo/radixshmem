@@ -962,20 +962,27 @@ class RadixServer:
                 self._booting = None
         if not ok:
             raise RuntimeError("index bootstrap failed")
-        iclient = _core.RadixClient(index)
-        g["index_name"] = index.shm_name()      # a cluster node's name carries "_<node_name>"
-        store = None
-        if not c.index_only:
-            from radixshmem import _data
+        try:
+            iclient = _core.RadixClient(index)
+            g["index_name"] = index.shm_name()      # a cluster node's name carries "_<node_name>"
+            store = None
+            if not c.index_only:
+                from radixshmem import _data
 
-            _data.SlotStore.destroy(g["data_name"], g["hugepage_path"])
-            store = _data.SlotStore.create(_geometry.store_config(g, prefault=c.prefault))
-            _geometry.check_attached(g, iclient, store)
-        else:
-            _geometry.check_attached(g, iclient, None)
-        with self._cv:
-            self._index, self._iclient, self._store = index, iclient, store
-            self._index_uuid = index_uuid
+                _data.SlotStore.destroy(g["data_name"], g["hugepage_path"])
+                store = _data.SlotStore.create(_geometry.store_config(g, prefault=c.prefault))
+                _geometry.check_attached(g, iclient, store)
+            else:
+                _geometry.check_attached(g, iclient, None)
+            with self._cv:
+                self._index, self._iclient, self._store = index, iclient, store
+                self._index_uuid = index_uuid
+        except BaseException:
+            # The traceback keeps index alive past the return to waiting. Its destructor
+            # must not checkpoint or unlink while a retry bootstraps the same name.
+            if self._checkpoints:
+                _core._finish_persistence(index)
+            raise
         if store is not None and index.is_distributed():
             self._data_plane_up(index, store)
 

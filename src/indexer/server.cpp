@@ -593,6 +593,9 @@ void RadixServer::set_restore(std::shared_ptr<const persist::LoadedCheckpoint> c
                               std::string storage_id, std::string slot_meta_path) {
     if (tree_) throw std::logic_error("RadixServer: set_restore() after bootstrap()");
     if (!ck) throw std::invalid_argument("RadixServer: set_restore() without a checkpoint");
+    // A relative path would resolve against this process's working directory, not the client's.
+    if (slot_meta_path.empty() || slot_meta_path[0] != '/')
+        throw std::invalid_argument("RadixServer: slot_meta_path must be absolute");
     restore_src_ = std::make_unique<RestoreSource>(
         RestoreSource{std::move(ck), std::move(storage_id), std::move(slot_meta_path)});
 }

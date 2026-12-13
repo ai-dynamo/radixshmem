@@ -24,6 +24,7 @@ cluster must share (counts and names may differ); it is what goes to etcd.
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 from typing import Any, Dict, List
 
@@ -147,8 +148,9 @@ def plan(spec: Dict[str, Any], cfg: Any) -> Dict[str, Any]:
             sid, path = spec.get("storage_id"), spec.get("slot_meta_path")
             if not isinstance(sid, str) or not 1 <= len(sid.encode("utf-8")) <= 255:
                 raise ValueError("persistence requires storage_id of 1 to 255 UTF-8 bytes")
-            if not isinstance(path, str) or not path or "\0" in path:
-                raise ValueError("persistence requires a valid slot_meta_path")
+            # The server resolves a relative path against its own working directory.
+            if not isinstance(path, str) or not os.path.isabs(path) or "\0" in path:
+                raise ValueError("persistence requires an absolute slot_meta_path")
             out.update(storage_id=sid, slot_meta_path=path)
         for kind, pool in pools.items():
             n = int(pool.get("num_slots", 0))

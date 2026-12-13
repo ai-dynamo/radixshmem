@@ -81,7 +81,8 @@ def test_geometry(cfg, storage):
     assert off["storage_id"] == off["slot_meta_path"] == ""
     assert len(_geometry.plan(storage.geometry(storage_id="树" * 85).to_dict(), cfg)["storage_id"]) == 85
     for changes in (dict(storage_id=""), dict(storage_id="树" * 86), dict(slot_meta_path=""),
-                    dict(slot_meta_path="bad\x00suffix")):
+                    dict(slot_meta_path="/bad\x00suffix"), dict(slot_meta_path="slots.meta"),
+                    dict(slot_meta_path="./slots.meta")):
         with pytest.raises(ValueError):
             _geometry.plan(storage.geometry(**changes).to_dict(), cfg)
 

@@ -644,7 +644,7 @@ A data-mode server takes byte sizes and plans pools from `data_bytes`. An index-
 | Field | What to supply |
 |---|---|
 | `storage_id` | For [persistent storage](#57-persistent-index-only-storage), a stable string of 1–255 UTF-8 bytes shared by all clients of the same storage. Generate it once when provisioning storage. The server compares it with the saved geometry and slot meta header. |
-| `slot_meta_path` | For persistence, a nonempty path without NUL to a regular file readable by the server. An absolute path avoids differences in working directories. The path is excluded from geometry comparison, so the same file may move between restarts. A second Configure cannot redirect a running server to another file. |
+| `slot_meta_path` | For persistence, an absolute path without NUL to a regular file readable by the server. Configure rejects a relative path, which the server would resolve against its own working directory. The path is excluded from geometry comparison, so the same file may move between restarts. A second Configure cannot redirect a running server to another file. |
 | `hash_scheme` | A shared identifier for both the prefix hash algorithm and the KV content. The empty string selects `xxh64-v1`. The string labels the hashes supplied by the client. Setting it does not change how `compute_hashes` computes them. |
 
 With persistence enabled, Configure requires both `storage_id` and `slot_meta_path`. With persistence off, the server ignores both fields. A running server raises `GeometryMismatch` for a different storage ID when persistence is enabled, or a different hash scheme in either mode.
