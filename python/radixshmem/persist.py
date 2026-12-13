@@ -5,7 +5,8 @@
 file once per storage incarnation. Before reusing a slot, call
 `SlotMetaWriter.invalidate(component, slot)`, finish writing the data, call
 `publish(component, slot, hash)`, then insert the slot into the index.
-Restart writers with the server. Writer fencing is not available yet.
+Hold an attached client or WriterLock through the last write. All writers
+and the server must share /dev/shm and use the same index name.
 """
 
 import fcntl
@@ -15,9 +16,9 @@ import os
 import stat
 
 from radixshmem import _core, _geometry
-from radixshmem._core import SlotMetaWriter
+from radixshmem._core import SlotMetaWriter, WriterLock
 
-__all__ = ["create_slot_meta", "SlotMetaWriter"]
+__all__ = ["create_slot_meta", "SlotMetaWriter", "WriterLock"]
 log = logging.getLogger(__name__)
 
 

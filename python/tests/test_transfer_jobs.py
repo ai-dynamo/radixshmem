@@ -651,12 +651,17 @@ def test_close_releases_the_pins_of_unfinished_pushes_concurrently():
         c._pending[100 + i] = job
         pushes.append(job)
     pull = PullJob(99, c)
+    pins = []
+    pull._q = SimpleNamespace(finalize=lambda: pins.append(99))
     c._pending[7] = pull
     t0 = time.monotonic()
     c.close()
     assert time.monotonic() - t0 < 1.2
     assert sorted(released) == list(range(8))
-    assert list(c._pending.values()) == [pull] and not pull.done()
+    assert not c._pending and pull.done() and pull.cancelled
+    assert pins == [99] and pull._q is None
+    with pytest.raises(RuntimeError, match="cancelled"):
+        pull.wait(0)
     assert all(job.wait(0) == PushResult(3, 3, 0, 0, False) for job in pushes)
 
 

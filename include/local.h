@@ -15,7 +15,9 @@ namespace radixshmem {
 
 class LocalTreeConnector {
 public:
-    explicit LocalTreeConnector(const std::string& name);
+    explicit LocalTreeConnector(const std::string& name,
+                                const std::string& hugepage_path = "/dev/hugepages",
+                                bool writer_lock = true);
     ~LocalTreeConnector();
 
     LocalTreeConnector(LocalTreeConnector&& other) noexcept;

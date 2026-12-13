@@ -25,6 +25,7 @@
 #include "remote_op_factory.hpp"
 #include "etcd_registry.hpp"   // EtcdRegistry (sole bootstrap path)
 #include "checkpoint_format.hpp"
+#include "fence.hpp"
 #include "persist_worker.hpp"
 #include "restore.hpp"
 #include "slot_meta.hpp"
@@ -640,6 +641,12 @@ bool RadixServer::bootstrap() {
     if (distributed && !cfg_.node_name.empty())
         shm_name = cfg_.name + "_" + cfg_.node_name;
 
+    // Even a cold start can reuse an old writer's slots. Hold through publication so
+    // a client with cached READY cannot open the old tree after the fence.
+    std::optional<persist::WriterLock> fence;
+    if (cfg_.persist.enabled() || src)
+        fence.emplace(shm_name, cfg_.persist_fence_wait_s);
+
     // Design 6.4 step 4: the slot meta decides which blocks of the checkpoint stay.
     std::unique_ptr<persist::RestoreReport> report;
     std::optional<persist::MetaCheck> check;
@@ -691,6 +698,7 @@ bool RadixServer::bootstrap() {
     check.reset();
     restore_src_.reset();
     tree_->make_attachable();
+    fence.reset();  // our own clients take shared locks too
     // The evictor starts after the restore, which may leave the pools nearly full.
     if (cfg_.writeback_enabled)
         writeback_ = std::make_unique<WritebackQueue>(*tree_);
@@ -710,7 +718,7 @@ bool RadixServer::bootstrap() {
         }
         // rank + observed world size were written by the rendezvous into cfg_.
         const bool want_evict = cfg_.shm.background_evict_ratio > 0.0f;
-        svc_tree_ = std::make_unique<LocalTreeConnector>(shm_name);
+        svc_tree_ = std::make_unique<LocalTreeConnector>(shm_name, shm.hugepage_path);
         RadixClientConfig cc;
         cc.bootstrap_timeout_sec = cfg_.bootstrap_timeout_sec;
         cc.rht_only = true;

@@ -14,6 +14,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <stdexcept>
+#include <system_error>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -64,6 +65,7 @@ RadixShmemTree::~RadixShmemTree() { detach(); }
 RadixShmemTree::RadixShmemTree(RadixShmemTree&& o) noexcept
     : base_(o.base_), size_(o.size_), name_(std::move(o.name_)),
       is_owner_(o.is_owner_), is_hugepage_(o.is_hugepage_), fd_(o.fd_),
+      writer_lock_(std::move(o.writer_lock_)),
       nodes_(o.nodes_), data_(o.data_), child_table_(o.child_table_),
       mempool_(o.mempool_), swa_mempool_(o.swa_mempool_),
       mamba_mempool_(o.mamba_mempool_), swa_lru_(o.swa_lru_),
@@ -85,6 +87,7 @@ RadixShmemTree& RadixShmemTree::operator=(RadixShmemTree&& o) noexcept {
         is_owner_ = o.is_owner_;
         is_hugepage_ = o.is_hugepage_;
         fd_ = o.fd_;
+        writer_lock_ = std::move(o.writer_lock_);
         nodes_ = o.nodes_;
         data_ = o.data_;
         child_table_ = o.child_table_;
@@ -298,13 +301,17 @@ RadixShmemTree RadixShmemTree::create(const std::string& name,
     tree.size_ = layout.total_size;
 
     // ---------- Create shared memory ----------
+    // An old POSIX fallback must not remain attachable if huge pages work this time.
+    if (shm_unlink(name.c_str()) < 0 && errno != ENOENT)
+        throw std::system_error(errno, std::generic_category(), "unlink old index " + name);
     bool hugepage_ok = false;
     if (!config.hugepage_path.empty()) {
         tree.size_ = align_up(tree.size_, HUGEPAGE_SIZE);
         std::string base_name = (!name.empty() && name[0] == '/') ? name.substr(1) : name;
         std::string hp_path = config.hugepage_path + "/" + base_name;
-        ::unlink(hp_path.c_str());
-        int fd = ::open(hp_path.c_str(), O_CREAT | O_RDWR, 0666);
+        if (::unlink(hp_path.c_str()) < 0 && errno != ENOENT)
+            throw std::system_error(errno, std::generic_category(), "unlink old index " + hp_path);
+        int fd = ::open(hp_path.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0666);
         if (fd >= 0) {
             if (ftruncate(fd, tree.size_) == 0) {
                 void* p = mmap(nullptr, tree.size_, PROT_READ | PROT_WRITE,
@@ -331,19 +338,16 @@ RadixShmemTree RadixShmemTree::create(const std::string& name,
     }
 
     if (!hugepage_ok) {
-        shm_unlink(name.c_str());
-        tree.fd_ = shm_open(name.c_str(), O_CREAT | O_RDWR, 0666);
+        tree.fd_ = shm_open(name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0666);
         if (tree.fd_ < 0)
             throw std::runtime_error("shm_open create failed: " + name);
         if (ftruncate(tree.fd_, tree.size_) < 0) {
-            close(tree.fd_);
             shm_unlink(name.c_str());
             throw std::runtime_error("ftruncate failed");
         }
         tree.base_ = mmap(nullptr, tree.size_, PROT_READ | PROT_WRITE,
                            MAP_SHARED, tree.fd_, 0);
         if (tree.base_ == MAP_FAILED) {
-            close(tree.fd_);
             shm_unlink(name.c_str());
             throw std::runtime_error("mmap failed");
         }
@@ -528,15 +532,16 @@ void RadixShmemTree::rebuild_pool(ComponentType component, const int32_t* ids, s
 }
 
 RadixShmemTree RadixShmemTree::attach(const std::string& name,
-                                  const std::string& hugepage_path) {
+                                  const std::string& hugepage_path, bool writer_lock) {
     RadixShmemTree tree;
-    tree.is_owner_ = false;
+    // A descriptor opened before the lock could still point to the old inode after recovery.
+    if (writer_lock) tree.writer_lock_ = std::make_unique<persist::WriterLock>(name);
 
     // Try hugepage path first
     if (!hugepage_path.empty()) {
         std::string base_name = (!name.empty() && name[0] == '/') ? name.substr(1) : name;
         std::string hp_path = hugepage_path + "/" + base_name;
-        int fd = ::open(hp_path.c_str(), O_RDWR);
+        int fd = ::open(hp_path.c_str(), O_RDWR | O_CLOEXEC);
         if (fd >= 0) {
             struct stat st;
             if (fstat(fd, &st) == 0 && st.st_size > 0) {
@@ -565,18 +570,14 @@ RadixShmemTree RadixShmemTree::attach(const std::string& name,
             throw std::runtime_error("shm_open attach failed: " + name);
 
         struct stat st;
-        if (fstat(tree.fd_, &st) < 0) {
-            close(tree.fd_);
+        if (fstat(tree.fd_, &st) < 0)
             throw std::runtime_error("fstat failed");
-        }
         tree.size_ = st.st_size;
 
         tree.base_ = mmap(nullptr, tree.size_, PROT_READ | PROT_WRITE,
                            MAP_SHARED, tree.fd_, 0);
-        if (tree.base_ == MAP_FAILED) {
-            close(tree.fd_);
+        if (tree.base_ == MAP_FAILED)
             throw std::runtime_error("mmap attach failed");
-        }
     }
 
     ShmHeader* hdr = tree.header();
@@ -619,6 +620,7 @@ void RadixShmemTree::detach() {
         close(fd_);
         fd_ = -1;
     }
+    writer_lock_.reset();
 }
 
 void RadixShmemTree::destroy() {

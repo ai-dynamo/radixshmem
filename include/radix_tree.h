@@ -7,6 +7,7 @@
 #include "child_table.hpp"
 #include "component_types.h"
 #include "kvevent.h"
+#include "fence.hpp"
 #include "mempool.hpp"
 #include "slot_lru.hpp"
 #include "node_pool.hpp"
@@ -14,6 +15,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -114,7 +116,8 @@ public:
     // std::logic_error otherwise, and std::invalid_argument as Mempool::rebuild_with_used.
     void rebuild_pool(ComponentType component, const int32_t* ids, size_t num);
     static RadixShmemTree attach(const std::string& name,
-                               const std::string& hugepage_path = "/dev/hugepages");
+                               const std::string& hugepage_path = "/dev/hugepages",
+                               bool writer_lock = true);
 
     // Release every live PinRecord before detach(), destroy(), or reset().
     void detach();
@@ -311,6 +314,7 @@ private:
     bool is_owner_ = false;
     bool is_hugepage_ = false;
     int fd_ = -1;
+    std::unique_ptr<persist::WriterLock> writer_lock_;
 
     NodePool nodes_;
     DataPool data_;

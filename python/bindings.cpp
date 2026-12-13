@@ -273,6 +273,7 @@ PYBIND11_MODULE(_core, m) {
         .def(py::init<>())
         .def_readwrite("name", &RadixServerConfig::name)
         .def_readwrite("shm",  &RadixServerConfig::shm)
+        .def_readwrite("persist_fence_wait_s", &RadixServerConfig::persist_fence_wait_s)
         .def_readwrite("rank", &RadixServerConfig::rank)
         .def_readwrite("world_size", &RadixServerConfig::world_size)
         .def_readwrite("registry", &RadixServerConfig::registry)
@@ -648,14 +649,17 @@ PYBIND11_MODULE(_core, m) {
     // ==================== RadixClient ====================
 
     py::class_<RadixClient>(m, "RadixClient")
-        .def(py::init<const std::string&, bool>(),
+        .def(py::init<const std::string&, bool, bool, const std::string&>(),
              py::arg("name"), py::arg("local_read_only") = false,
+             py::arg("writer_lock") = true, py::arg("hugepage_path") = "/dev/hugepages",
+             py::call_guard<py::gil_scoped_release>(),
              "Attach to an existing shm region by name. local_read_only=True attaches "
              "the tree only (no etcd / RDMA / RHT plane even on a cluster region): "
              "query() is always local, is_distributed() is False, and insert / "
-             "allocate_slots / recycle_slots / reset raise RuntimeError.")
+             "allocate_slots / recycle_slots / reset raise RuntimeError. "
+             "Only a read-only monitor that never uses slots may pass writer_lock=False.")
         .def(py::init<RadixServer&>(),
-             py::arg("server"),
+             py::arg("server"), py::call_guard<py::gil_scoped_release>(),
              "Embed inside a same-process RadixServer (enables RDMA routing).")
 
         .def("insert", [](RadixClient& c,

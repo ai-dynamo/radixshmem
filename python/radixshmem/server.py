@@ -131,7 +131,7 @@ class ServerConfig:
     cluster: ClusterConfig = field(default_factory=ClusterConfig)
     persist_dir: str = ""
     persist_interval_s: float = 60
-    persist_fence_wait_s: float = 30   # reserved until writer fencing is available
+    persist_fence_wait_s: float = 30   # wait for old writers before reading slot meta
 
     def __post_init__(self) -> None:
         if self.persist_dir:
@@ -925,6 +925,8 @@ class RadixServer:
     def _core_config(self, shm, g) -> "_core.RadixServerConfig":
         cc = _core.RadixServerConfig()
         cc.name, cc.shm = self.cfg.name, shm
+        if self._checkpoints:
+            cc.persist_fence_wait_s = self.cfg.persist_fence_wait_s
         cc.register_chunk_tokens = int(g["register_chunk_tokens"])
         cc.writeback_enabled = self._wb_handler is not None
         cc.writeback_max_held_ratio = float(self.cfg.writeback_max_held_ratio)

@@ -26,8 +26,10 @@ from test_persist_checkpoint import ROOT, encode
 
 @pytest.fixture
 def cfg(tmp_path):
-    return ServerConfig(name="/py_persist_" + uuid.uuid4().hex[:12], persist_dir=str(tmp_path),
-                        background_evict_ratio=0)
+    config = ServerConfig(name="/py_persist_" + uuid.uuid4().hex[:12], persist_dir=str(tmp_path),
+                          background_evict_ratio=0)
+    yield config
+    Path("/dev/shm" + config.name + ".lock").unlink(missing_ok=True)
 
 
 @pytest.fixture
@@ -284,7 +286,7 @@ def test_intervening_run_without_persistence(cfg, storage):
 
 
 @contextmanager
-def crash_server(cfg, storage, failpoint="", interval=60):
+def crash_server(cfg, storage, failpoint="", interval=60, before_ready=None):
     """Start the CLI via exec so it reads its own failpoint table. Only kill our child."""
     path = Path(cfg.persist_dir) / "server.log"
     cmd = [sys.executable, "-m", "radixshmem.cli", "--name", cfg.name,
@@ -300,6 +302,8 @@ def crash_server(cfg, storage, failpoint="", interval=60):
             wait_for(listening)
             c = RadixClient(cfg.name, storage.geometry())
             try:
+                if before_ready:
+                    before_ready(path)
                 c.wait_ready(10)
                 yield c, path
             finally:

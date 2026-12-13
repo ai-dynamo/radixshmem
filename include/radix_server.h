@@ -73,6 +73,7 @@ struct RadixServerConfig {
 
     // Periodic checkpoints of the tree; off while persist.dir is empty. Standalone only for now.
     persist::WorkerConfig persist;
+    double persist_fence_wait_s = 30;
 };
 
 // Reservation lease of remote allocations that ask for one, in ms: RADIXSHMEM_ALLOC_LEASE_MS
@@ -114,6 +115,7 @@ public:
     int  rank()       const { return cfg_.rank; }
     int  world_size() const { return cfg_.world_size; }
     const std::string& shm_name() const;
+    const std::string& hugepage_path() const { return cfg_.shm.hugepage_path; }
     // etcd identity, resolved by bootstrap (auto "node<ip>" when unset).
     const std::string& node_name() const { return cfg_.node_name; }
     // etcd lease every key of this node hangs on; 0 when standalone.

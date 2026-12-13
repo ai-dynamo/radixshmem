@@ -180,7 +180,8 @@ class _Server:
         if self._index is None or self._attached != key:
             from radixshmem import _core
             self._index = None
-            self._index = _core.RadixClient(name, True)
+            self._index = _core.RadixClient(name, local_read_only=True, writer_lock=False,
+                                            hugepage_path=info.get("hugepage_path", ""))
             self._attached = key
         return self._index
 

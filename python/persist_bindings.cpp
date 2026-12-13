@@ -7,6 +7,7 @@
 #include <pybind11/stl.h>
 
 #include "checkpoint_file.hpp"
+#include "fence.hpp"
 #include "radix_server.h"
 #include "radix_tree.h"
 #include "slot_meta.hpp"
@@ -57,6 +58,11 @@ py::str utf8_lossy(const std::string& s) {
 } // namespace
 
 void bind_persist(py::module_& m) {
+    py::class_<WriterLock>(m, "WriterLock",
+                           "Shared lock for an I/O process without an index mapping. "
+                           "Verify the allocation's index_id after acquiring, drain writes before release.")
+        .def(py::init<const std::string&>(), py::arg("index_name"), py::call_guard<py::gil_scoped_release>());
+
     py::enum_<LoadStatus>(m, "CheckpointLoadStatus")
         .value("ABSENT", LoadStatus::ABSENT)
         .value("IO_ERROR", LoadStatus::IO_ERROR)

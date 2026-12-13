@@ -115,7 +115,8 @@ public:
     // is_distributed() is false, and insert / allocate_slots / recycle_slots /
     // reset throw, since topology changes made without the RHT plane would
     // leave peers routing to nodes this process never unpublished.
-    explicit RadixClient(const std::string& name, bool local_read_only = false);
+    explicit RadixClient(const std::string& name, bool local_read_only = false,
+                         bool writer_lock = true, const std::string& hugepage_path = "/dev/hugepages");
 
     // etcd-native form: discover shm via /shm/<node_name>, join cluster from etcd.
     explicit RadixClient(const RadixClientConfig& cfg);

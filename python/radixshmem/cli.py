@@ -100,11 +100,11 @@ def parse_args(argv=None) -> argparse.Namespace:
 
     g = p.add_argument_group("checkpoint persistence (standalone index-only)")
     g.add_argument("--persist-dir", default="", help="local checkpoint directory (default off). "
-                   "Requires client storage_id and slot_meta_path. Stop all writers before restart.")
+                   "Requires client storage_id and slot_meta_path. All writers must share /dev/shm.")
     g.add_argument("--persist-interval-s", type=float, default=60,
                    help="checkpoint interval in seconds, 1 to 31536000 (default 60)")
     g.add_argument("--persist-fence-wait-s", type=float, default=30,
-                   help="reserved for writer fencing (default 30). No writer isolation in this build.")
+                   help="seconds to wait for old writers before recovery (default 30, 0 tries once)")
 
     g = p.add_argument_group("data plane (--data-bytes selects the mode; the others need it)")
     g.add_argument("--data-bytes", type=parse_size, default=None,

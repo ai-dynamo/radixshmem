@@ -127,7 +127,7 @@ ShmRegion ShmRegion::create(const std::string& name, uint64_t bytes,
     if (!hugepage_path.empty() &&
         region_align_up_checked(bytes, SHM_REGION_HUGEPAGE_BYTES, &hp_bytes)) {
         const std::string path = hugepage_file(hugepage_path, name);
-        int fd = ::open(path.c_str(), O_CREAT | O_RDWR, 0666);
+        int fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0666);
         if (fd >= 0) {
             if (::ftruncate(fd, (off_t)hp_bytes) == 0) {
                 void* p = ::mmap(nullptr, hp_bytes, PROT_READ | PROT_WRITE,
@@ -181,7 +181,7 @@ ShmRegion ShmRegion::attach(const std::string& name, uint64_t min_bytes,
     int fd = -1;
     if (!hugepage_path.empty()) {
         const std::string path = hugepage_file(hugepage_path, name);
-        fd = ::open(path.c_str(), O_RDWR);
+        fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
         if (fd >= 0) {
             r.is_hugepage_ = true;
             r.path_ = path;
