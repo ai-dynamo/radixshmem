@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <stdexcept>
+#include <string>
 
 namespace radixshmem {
 
@@ -77,6 +79,33 @@ int Mempool::recycle(const int32_t* ids, int num) {
 void Mempool::reset() {
     if (!header_) return;
     init(header_, free_stack_, used_bitmap_, header_->total_blocks);
+}
+
+void Mempool::rebuild_with_used(const int32_t* ids, size_t num) {
+    if (!header_) {
+        if (num > 0) throw std::invalid_argument("rebuild_with_used: the pool is disabled");
+        return;
+    }
+    if (!ids && num > 0) {
+        reset();
+        throw std::invalid_argument("rebuild_with_used: missing slot ids");
+    }
+    const uint32_t total = header_->total_blocks;
+    std::memset(used_bitmap_, 0, bitmap_words(total) * sizeof(uint64_t));
+    for (size_t i = 0; i < num; i++) {
+        const int32_t id = ids[i];
+        if (id < 0 || (uint32_t)id >= total || is_used((uint32_t)id)) {
+            reset();
+            throw std::invalid_argument("rebuild_with_used: slot " + std::to_string(id) +
+                                        (id < 0 || (uint32_t)id >= total ? " is outside the pool"
+                                                                         : " is listed twice"));
+        }
+        mark_used((uint32_t)id);
+    }
+    uint32_t top = 0;
+    for (uint32_t id = 0; id < total; id++)
+        if (!is_used(id)) free_stack_[top++] = id;
+    header_->stack_top = top;
 }
 
 uint32_t Mempool::num_free() const {

@@ -239,12 +239,16 @@ ShmLayoutInfo RadixShmemTree::compute_layout(const ShmConfig& config) {
     uint64_t data_metadata  = align_up(buddy_hdr_size + bitmap_bytes + omap_bytes, 16);
     info.data_pool_size = data_metadata + blocks_size;
 
-    info.ht_bucket_count = next_power_of_2(
-        config.max_nodes / 2 > 0 ? config.max_nodes / 2 : 1);
+    // ChainHTEntry follows the u32 buckets and needs 8-byte alignment even for tiny trees.
+    info.ht_bucket_count = next_power_of_2(std::max(2u, config.max_nodes / 2));
     info.ht_entry_capacity = config.max_nodes;
     info.ht_size = (uint64_t)info.ht_bucket_count * sizeof(uint32_t)
                  + (uint64_t)info.ht_entry_capacity * sizeof(ChainHTEntry);
 
+    // Pad the end of the hash table to align the first pool. Each pool then pads its own tail.
+    const uint64_t ht_end = info.header_size + info.node_pool_size + info.component_state_size
+                          + info.data_pool_size + info.ht_size;
+    info.ht_size += align_up(ht_end, alignof(MempoolHeader)) - ht_end;
     info.mempool_size = Mempool::region_bytes(config.max_blocks);
     info.swa_mempool_size = Mempool::region_bytes(config.swa_max_blocks);
     info.mamba_mempool_size = Mempool::region_bytes(config.mamba_max_slots);
@@ -266,7 +270,7 @@ ShmLayoutInfo RadixShmemTree::compute_layout(const ShmConfig& config) {
 }
 
 RadixShmemTree RadixShmemTree::create(const std::string& name,
-                                  const ShmConfig& config) {
+                                  const ShmConfig& config, bool attachable) {
     validate_component_config(config.component_mask,
                               config.swa_window_blocks, "create");
     const int cs = config.effective_register_chunk_size();
@@ -347,7 +351,7 @@ RadixShmemTree RadixShmemTree::create(const std::string& name,
     memset(tree.base_, 0, tree.size_);
 
     // ---------- ShmHeader ----------
-    // magic is written last so attach() won't succeed until init is complete
+    // The magic is written by make_attachable(), so attach() fails until init is complete
     ShmHeader* hdr = tree.header();
     hdr->version = SHM_VERSION;
     hdr->node_pool_capacity = config.max_nodes;
@@ -500,11 +504,27 @@ RadixShmemTree RadixShmemTree::create(const std::string& name,
     // ---------- Root node ----------
     tree.alloc_root();
 
-    // Write magic last so concurrent attach() won't succeed until init is done
-    std::atomic_thread_fence(std::memory_order_release);
-    hdr->magic = SHM_MAGIC;
-
+    if (attachable) tree.make_attachable();
     return tree;
+}
+
+void RadixShmemTree::make_attachable() {
+    if (!base_ || !is_owner_)
+        throw std::logic_error("make_attachable: requires an attached owner");
+    // Pair with attach() so the reader sees the restored tree and pool state.
+    if (__atomic_load_n(&header()->magic, __ATOMIC_RELAXED) != SHM_MAGIC)
+        __atomic_store_n(&header()->magic, SHM_MAGIC, __ATOMIC_RELEASE);
+}
+
+void RadixShmemTree::rebuild_pool(ComponentType component, const int32_t* ids, size_t num) {
+    const ShmHeader* hdr = header();
+    if (!hdr || !is_owner_ || __atomic_load_n(&hdr->magic, __ATOMIC_RELAXED) == SHM_MAGIC ||
+        hdr->total_blocks.load(std::memory_order_relaxed) != 0)
+        throw std::logic_error("rebuild_pool: only on a new tree before make_attachable() "
+                               "and before the first insert");
+    Mempool* pool = try_component_pool(component);
+    if (pool == nullptr) throw std::invalid_argument("rebuild_pool: unknown component");
+    pool->rebuild_with_used(ids, num);
 }
 
 RadixShmemTree RadixShmemTree::attach(const std::string& name,
@@ -560,7 +580,7 @@ RadixShmemTree RadixShmemTree::attach(const std::string& name,
     }
 
     ShmHeader* hdr = tree.header();
-    if (hdr->magic != SHM_MAGIC)
+    if (__atomic_load_n(&hdr->magic, __ATOMIC_ACQUIRE) != SHM_MAGIC)
         throw std::runtime_error("Invalid magic number");
     if (hdr->version != SHM_VERSION)
         throw std::runtime_error("Version mismatch");

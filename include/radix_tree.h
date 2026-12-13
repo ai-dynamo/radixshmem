@@ -103,7 +103,15 @@ public:
     RadixShmemTree& operator=(const RadixShmemTree&) = delete;
 
     static ShmLayoutInfo compute_layout(const ShmConfig& config);
-    static RadixShmemTree create(const std::string& name, const ShmConfig& config);
+    // Without `attachable` the magic is not written: attach() fails until make_attachable().
+    static RadixShmemTree create(const std::string& name, const ShmConfig& config,
+                                 bool attachable = true);
+    // Publishes the completed region. Only the owner may call this, including repeated calls.
+    void make_attachable();
+    // Restore (design 6.4 step 6), on an owner's tree before make_attachable() and before the
+    // first insert: the component's pool gets `ids` used and every other slot free. Throws
+    // std::logic_error otherwise, and std::invalid_argument as Mempool::rebuild_with_used.
+    void rebuild_pool(ComponentType component, const int32_t* ids, size_t num);
     static RadixShmemTree attach(const std::string& name,
                                const std::string& hugepage_path = "/dev/hugepages");
 

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "types.h"
+#include <cstddef>
 #include <cstdint>
 
 namespace radixshmem {
@@ -20,6 +21,11 @@ public:
 
     // Return every slot to the free stack (dirty-memory safe).
     void reset();
+    // Restore only, while nothing else uses the pool: `ids` used, every other slot on the free
+    // stack in ascending order, so allocate() takes the highest free ids first, as after reset().
+    // Throws std::invalid_argument for missing, out-of-range or duplicate ids, or ids on a
+    // disabled pool, and then leaves every slot free.
+    void rebuild_with_used(const int32_t* ids, size_t num);
 
     uint32_t num_free() const;
     uint32_t num_used() const;
@@ -43,9 +49,10 @@ public:
     // Shared by compute_layout/create/attach for all component pools.
     static uint64_t region_bytes(uint32_t total_blocks) {
         if (total_blocks == 0) return 0;
-        return align_up(align_up(sizeof(MempoolHeader), 32)
-                            + (uint64_t)total_blocks * sizeof(uint32_t), 8)
-             + bitmap_words(total_blocks) * sizeof(uint64_t);
+        const uint64_t bitmap = align_up(sizeof(MempoolHeader)
+                                       + (uint64_t)total_blocks * sizeof(uint32_t), 8);
+        return align_up(bitmap + bitmap_words(total_blocks) * sizeof(uint64_t),
+                        alignof(MempoolHeader));
     }
     // Wire a Mempool over an existing region (attach path).
     static Mempool attach_region(void* region_base, uint32_t total_blocks);

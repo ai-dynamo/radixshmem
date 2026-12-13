@@ -394,6 +394,8 @@ set(_core_unit_tests
     test_persist_worker
     # Persistence: slot meta file and the check of checkpoint records against it.
     test_persist_slot_meta
+    # Persistence: mempool rebuild and a tree created without its magic.
+    test_persist_rebuild
     # Consolidated query_components coverage (match/pin/facade and the remote sections).
     test_component_query
     # Aux chain lifecycle (EV1): publish/touch/split/merge/cascade/reuse.
