@@ -29,7 +29,8 @@ def cfg(tmp_path):
     config = ServerConfig(name="/py_persist_" + uuid.uuid4().hex[:12], persist_dir=str(tmp_path),
                           background_evict_ratio=0)
     yield config
-    Path("/dev/shm" + config.name + ".lock").unlink(missing_ok=True)
+    for suffix in (".lock", "", ".sock"):   # a killed server leaves its region and socket
+        Path("/dev/shm" + config.name + suffix).unlink(missing_ok=True)
 
 
 @pytest.fixture
@@ -42,12 +43,12 @@ def checkpoint(cfg):
 
 
 @contextmanager
-def running(cfg, geometry):
+def running(cfg, geometry, wait=10):
     s = RadixServer(cfg).start()
     try:
         c = RadixClient(cfg.name, geometry)
         try:
-            c.wait_ready(10)
+            c.wait_ready(wait)
             yield s, c
         finally:
             c.close()
@@ -323,24 +324,6 @@ def test_periodic_checkpoint_after_sigkill(cfg, storage):
     with running(cfg, storage.geometry()) as (s, c):
         assert s.stats()["total_blocks"] == 4
         storage.check(c, [31, 32, 33, 34], 4, aux=True)
-
-
-@pytest.mark.parametrize("point", ["invalid", "partial", "data", "published", "pqp"])
-def test_writer_killed_during_reuse(cfg, storage, point):
-    old = seed(cfg, storage)
-    with crash_server(cfg, storage) as (c, _):
-        proc = subprocess.run([sys.executable, str(Path(__file__).with_name("persist_client.py")),
-                               cfg.persist_dir, cfg.name, point], timeout=15)
-        assert proc.returncode == -signal.SIGKILL
-        w = SlotMetaWriter(storage.meta)
-        changed = {slot for slot, h in old.items() if w.read(FULL, slot) != h}
-        assert len(changed) == 1
-        assert w.read(FULL, next(iter(changed))) == (900 if point == "published" else 0)
-    with running(cfg, storage.geometry()) as (s, c):
-        assert s.stats()["total_blocks"] == 7
-        for slot, h in old.items():
-            storage.check(c, [h], int(slot not in changed))
-        storage.check(c, [900], 0)
 
 
 @pytest.mark.parametrize("point", ["allocated", "io_error", "write_failed", "before_rename"])

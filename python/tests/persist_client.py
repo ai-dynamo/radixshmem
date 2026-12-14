@@ -21,31 +21,32 @@ COUNTS = (8, 4, 2)
 HEADER, SIZE = 32, 64
 
 
-def offset(kind, slot):
-    assert 0 <= slot < COUNTS[int(kind)]
-    return HEADER + SIZE * (sum(COUNTS[:int(kind)]) + slot)
-
-
 def payload(kind, h):
     return struct.pack("<QQ", int(h), int(kind)) * (SIZE // 16)
 
 
 class Storage:
-    def __init__(self, directory, create=False):
+    def __init__(self, directory, create=False, counts=COUNTS):
         self.data = Path(directory) / "storage.bin"
         self.meta = str(Path(directory) / "slots.meta")
         if create:
             storage_id = uuid.uuid4().hex
             with self.data.open("wb") as f:
                 f.write(storage_id.encode())
-                f.truncate(HEADER + SIZE * sum(COUNTS))
-            create_slot_meta(self.meta, storage_id, *COUNTS)
+                f.truncate(HEADER + SIZE * sum(counts))
+            create_slot_meta(self.meta, storage_id, *counts)
         with self.data.open("rb") as f:
             self.sid = f.read(HEADER).decode()
+        self.counts = tuple(SlotMetaWriter(self.meta).num_slots)
+
+    def offset(self, kind, slot):
+        assert 0 <= slot < self.counts[int(kind)]
+        return HEADER + SIZE * (sum(self.counts[:int(kind)]) + slot)
 
     def geometry(self, **changes):
-        fields = dict(block_size=4, full_slots=COUNTS[0], swa_slots=COUNTS[1], swa_window_blocks=2,
-                      mamba_slots=COUNTS[2], storage_id=self.sid, slot_meta_path=self.meta)
+        fields = dict(block_size=4, full_slots=self.counts[0], swa_slots=self.counts[1],
+                      swa_window_blocks=2, mamba_slots=self.counts[2], storage_id=self.sid,
+                      slot_meta_path=self.meta)
         return Geometry(**{**fields, **changes})
 
     def put(self, client, hashes, kind=FULL, slots=None, crash=None):
@@ -53,17 +54,24 @@ class Storage:
         if slots is None:
             slots = client.allocate_slots(n, kind)
         assert len(slots) == n
+        self.write(kind, slots, hashes[-n:], crash)
+        r = client.insert(np.asarray(hashes, dtype=np.uint64), slots, component=kind)
+        assert r.error == InsertError.OK and not len(r.unused_slots)
+        return slots
+
+    def write(self, kind, slots, hashes, crash=None):
+        """Writes hashes[i]'s bytes to slots[i] in the slot meta order: invalidate, data, hash."""
         w = SlotMetaWriter(self.meta)
-        assert w.storage_id == self.sid and list(w.num_slots) == list(COUNTS)
+        assert w.storage_id == self.sid and tuple(w.num_slots) == self.counts
 
         def point(where):
             if crash == where:
                 os.kill(os.getpid(), signal.SIGKILL)
 
         with self.data.open("r+b", buffering=0) as data:
-            for slot, h in zip(slots, hashes[-n:]):
+            for slot, h in zip(slots, hashes):
                 slot, h = int(slot), int(h)
-                pos = offset(kind, slot)
+                pos = self.offset(kind, slot)
                 if crash == "pqp":
                     # A complete write of Q, then a partial rewrite of the original P.
                     h = w.read(kind, slot)
@@ -83,9 +91,6 @@ class Storage:
                 point("data")
                 w.publish(kind, slot, h)
                 point("published")
-        r = client.insert(np.asarray(hashes, dtype=np.uint64), slots, component=kind)
-        assert r.error == InsertError.OK and not len(r.unused_slots)
-        return slots
 
     def check(self, client, hashes, count, aux=False):
         mask = COMPONENT_MASK_FULL
@@ -99,7 +104,7 @@ class Storage:
         with self.data.open("rb") as f:
             def verify(kind, slot, h):
                 assert w.read(kind, int(slot)) == h
-                assert os.pread(f.fileno(), SIZE, offset(kind, int(slot))) == payload(kind, h)
+                assert os.pread(f.fileno(), SIZE, self.offset(kind, int(slot))) == payload(kind, h)
             assert sum(len(slots) for _, _, slots in q.full_fragments) == count
             for _, start, slots in q.full_fragments:
                 for i, slot in enumerate(slots):
@@ -112,9 +117,11 @@ class Storage:
 
 
 if __name__ == "__main__":
-    directory, name, point = sys.argv[1:]
+    # <dir> <name> <kill point> [pool]: reuses one slot of the pool and dies at the point.
+    directory, name, point, *pool = sys.argv[1:]
+    kind = ComponentType(int(pool[0])) if pool else FULL
     storage = Storage(directory)
     client = RadixClient(name, storage.geometry())
     client.wait_ready(10)
-    storage.put(client, [900], crash=point)
+    storage.put(client, [900, 901] if kind == SWA else [900], kind, crash=point)
     raise AssertionError("kill point was not reached")
