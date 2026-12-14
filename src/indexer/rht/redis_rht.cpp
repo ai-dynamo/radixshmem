@@ -197,7 +197,7 @@ struct Server {
     std::atomic<uint32_t> gen{0};    // bumped each time the server goes down
     std::atomic<bool> slow{false};   // a lookup failed on it: read its replicas
     std::atomic<bool> synced{false}; // a replica seen in sync since it was listed or restarted
-    std::string run_id;              // last seen; maintenance thread only
+    std::string run_id;              // last seen as a master or a replica in sync; maintenance thread only
     std::string repl_run_id;         // as of the last sync check; maintenance thread only
     int slow_backoff_ms = 0;         // maintenance thread only; 0: PING it now
     Clock::time_point slow_next{};
@@ -300,7 +300,9 @@ private:
             lk.unlock();
             std::vector<int> down = down_serving(false);
             // While a master that owns slots is down, look for its failover every
-            // second; reload every 30 s anyway to keep the replica lists current.
+            // second; reload every 30 s anyway to keep the replica lists current,
+            // every 5 s while a server that went down is not listed, to see it back
+            // in its new role (a master that failed over returns as a replica).
             auto now = Clock::now();
             if ((stale_.load() || !down.empty() || now >= next_reload) && now >= next_refresh) {
                 stale_ = false;
@@ -309,7 +311,7 @@ private:
                 if (ok) down = down_serving(false);
                 backoff_ms = !ok ? std::min(backoff_ms * 2, 5000) : down.empty() ? 200 : 1000;
                 next_refresh = Clock::now() + std::chrono::milliseconds(backoff_ms);
-                next_reload = Clock::now() + std::chrono::seconds(30);
+                next_reload = Clock::now() + std::chrono::seconds(unlisted_down() ? 5 : 30);
             }
             for (int id : down_serving(true))
                 if (breaker_.gate(id) == PeerBreaker::Gate::PROBE) probe(id);
@@ -428,6 +430,13 @@ private:
         return ids;
     }
 
+    // Whether a server that is down owns no slots and is no listed replica.
+    bool unlisted_down() const {
+        int n = count_.load(std::memory_order_acquire), down_n = 0;
+        for (int id = 0; id < n; id++) down_n += down(id);
+        return down_n > (int)down_serving(true).size();
+    }
+
     // Seconds a PING over a new connection took, or -1 with the reason in err.
     double ping(int id, std::string& err) {
         SigpipeBlock pipe;
@@ -484,8 +493,9 @@ private:
         }
     }
 
-    // A master that answers with a new run_id restarted, without persistence
-    // empty; once it takes writes again its slots go to restarted_.
+    // A master that answers with a run_id it had neither as a master nor as a
+    // replica in sync restarted, without persistence empty; once it takes writes
+    // again its slots go to restarted_.
     void watch() {
         const std::shared_ptr<const Topology> t = topology();
         std::vector<std::vector<int>> owned(count_.load(std::memory_order_acquire));
@@ -558,6 +568,7 @@ private:
                 if (syncing) synced = false;
                 else if (link_up) synced = true;
                 s.synced.store(synced, std::memory_order_release);
+                if (synced) s.run_id = run_id;   // taking over later, it holds its master's data
             }
     }
 

@@ -805,6 +805,63 @@ static void test_slow_replica_of_down_master() {
     TEST_PASS();
 }
 
+static void test_planned_failover() {
+    TEST_BEGIN("a master back as a synced replica that takes over again is not taken for restarted; a restart still is");
+    for (int i = 0; i < kNodes; i++)   // the tests above leave nodes down
+        if (!reachable(g_port[i])) {
+            if (g_pid[i] > 0) ::waitpid(g_pid[i], nullptr, WNOHANG);
+            g_pid[i] = start_node(i);
+        }
+    for (int t = 0; t < 600 && !(cluster_ok().empty() && all_listed() && replicas_synced()); t++) pause_for(0.1);
+    int m = -1;   // a master with a replica
+    for (int n = 0; n < kNodes && m < 0; n++)
+        if (cli(n, "role").rfind("master", 0) == 0 && replica_of(n) >= 0) m = n;
+    assert(m >= 0);
+    const int r = replica_of(m);
+    const std::string prefix = prefix_of("planned");
+    std::vector<RhtInsertEntry> mine(kKeys);
+    for (int i = 0; i < kKeys; i++) mine[i] = {key_of(i), 1, (uint32_t)i, 4};
+    std::atomic<int> resent{0};
+    RedisRhtConfig cfg{g_seeds, prefix, 50};
+    cfg.routes = [&] { resent++; return mine; };
+    auto rht = make_redis_rht(cfg, 1, nullptr);
+    rht->insert_batch(mine.data(), kKeys);
+    rht->flush();
+    // Requests keep rht's view current, as live traffic does: it learns of every change.
+    auto busy = [&](double secs, const std::function<bool()>& done) {
+        for (int t = 0; t < (int)(secs * 10) && !done(); t++) {
+            rht->insert_batch(mine.data(), kKeys);
+            rht->flush();
+            pause_for(0.1);
+        }
+    };
+    busy(30, [&] { return replica_synced(m); });
+    busy(1.5, [] { return false; });   // rht has seen m's run_id as a master
+    // m dies and r takes over; m comes back with a new run_id as r's replica and syncs.
+    ::kill(g_pid[m], SIGKILL);
+    ::waitpid(g_pid[m], nullptr, 0);
+    busy(20, [&] { return cli(r, "role").rfind("master", 0) == 0; });
+    assert(cli(r, "role").rfind("master", 0) == 0);
+    g_pid[m] = start_node(m);
+    busy(30, [&] { return replica_of(r) == m && replica_synced(r); });
+    assert(replica_of(r) == m && replica_synced(r));
+    busy(10, [] { return false; });   // rht lists m within a 5 s reload, probes it, then sees it in sync
+    const int before = resent.load();
+    assert(cli(m, "cluster failover").find("OK") != std::string::npos);
+    for (int i = 0; i < 100 && cli(m, "role").rfind("master", 0) != 0; i++) pause_for(0.1);
+    assert(cli(m, "role").rfind("master", 0) == 0);
+    busy(6.5, [] { return false; });
+    printf("  routes sent again: %d before the planned failover, %d after it\n", before, resent.load() - before);
+    assert(resent.load() == before);
+    ::kill(g_pid[m], SIGKILL);
+    ::waitpid(g_pid[m], nullptr, 0);
+    g_pid[m] = start_node(m);   // back within the node timeout, the master of its slots, empty
+    for (int t = 0; t < 150 && resent.load() == before; t++) pause_for(0.1);
+    printf("  after it restarted empty: %d\n", resent.load() - before);
+    assert(resent.load() > before);
+    TEST_PASS();
+}
+
 int main() {
     printf("=== test_rht_redis_faults ===\n\n");
     const char* bin = std::getenv("RADIXSHMEM_TEST_REDIS_BIN");
@@ -843,6 +900,7 @@ int main() {
     test_slow_master_alone();
     test_resyncing_replica();   // leaves node 0 a replica
     test_slow_replica_of_down_master();
+    test_planned_failover();
     stop_cluster();
     return tests_report();
 }
