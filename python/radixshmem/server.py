@@ -752,6 +752,7 @@ class RadixServer:
             return NodeInfo(
                 mode=self._mode,
                 data_plane=not c.index_only,
+                persist_enabled=bool(c.persist_dir),
                 index_name=idx.shm_name() if idx else (g["index_name"] if g else c.name),
                 data_name=c.resolved_data_name,
                 hugepage_path=c.hugepage_path,

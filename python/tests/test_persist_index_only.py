@@ -88,6 +88,21 @@ def test_geometry(cfg, storage):
             _geometry.plan(storage.geometry(**changes).to_dict(), cfg)
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_describe_persistence_before_configure(cfg, storage, enabled):
+    server = RadixServer(cfg if enabled else replace(cfg, persist_dir="")).start()
+    try:
+        client = RadixClient(cfg.name)
+        try:
+            assert client.info.mode == "waiting" and client.info.persist_enabled is enabled
+            client.configure(storage.geometry())
+            assert client.wait_ready(10).persist_enabled is enabled
+        finally:
+            client.close()
+    finally:
+        server.close()
+
+
 def test_cli_and_modes(cfg, monkeypatch):
     args = ["--persist-dir", cfg.persist_dir, "--persist-interval-s", "11", "--persist-fence-wait-s", "3"]
     c = cli.build_config(cli.parse_args(args))

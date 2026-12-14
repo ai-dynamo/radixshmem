@@ -653,6 +653,8 @@ With persistence enabled, Configure requires both `storage_id` and `slot_meta_pa
 
 `NodeInfo` exposes `mode`, `data_plane`, `index_name`, `data_name`, `hugepage_path`, `geometry`, `rank`, `world_size`, `node_name`, `segment`, `data_bytes`, `last_error`, `swa_ratio`, `mamba_ratio`, `role` and `index_id`. The last field is `"<uuid>.<reset generation>"`, or `""` before the index is up. It identifies the index lifetime. The storage can survive a change of UUID.
 
+`NodeInfo.persist_enabled` reports whether this server was started with `--persist-dir`, even before the first Configure. Read it with `RadixClient(name).info` to provision slot metadata before supplying the geometry. Keep maintaining existing slot metadata even if the server later runs without persistence.
+
 Keep the ID for the attached index. Local tree operations use shared memory and can continue on an old mapping after a server crash. Poll `client.status()` for a fresh Describe over RPC. Use `client.index_changed()` when checking only for replacement after attach.
 
 | Observation relative to the attached index | Client action |

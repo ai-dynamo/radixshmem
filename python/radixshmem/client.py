@@ -79,6 +79,7 @@ class NodeInfo:
     role: str = "prefill"           # PD disaggregation role: "prefill" | "decode"
     # New whenever the index starts over (new region, reconfiguration, reset); "" before it is up.
     index_id: str = ""
+    persist_enabled: bool = False  # available before Configure
 
 
 _NODE_INFO_FIELDS = frozenset(NodeInfo.__dataclass_fields__)
