@@ -805,17 +805,100 @@ static void test_slow_replica_of_down_master() {
     TEST_PASS();
 }
 
-static void test_planned_failover() {
-    TEST_BEGIN("a master back as a synced replica that takes over again is not taken for restarted; a restart still is");
-    for (int i = 0; i < kNodes; i++)   // the tests above leave nodes down
+// Starts the nodes the tests above left down and waits for a full cluster; a master with a replica.
+static int heal_cluster() {
+    for (int i = 0; i < kNodes; i++)
         if (!reachable(g_port[i])) {
             if (g_pid[i] > 0) ::waitpid(g_pid[i], nullptr, WNOHANG);
             g_pid[i] = start_node(i);
         }
     for (int t = 0; t < 600 && !(cluster_ok().empty() && all_listed() && replicas_synced()); t++) pause_for(0.1);
-    int m = -1;   // a master with a replica
-    for (int n = 0; n < kNodes && m < 0; n++)
-        if (cli(n, "role").rfind("master", 0) == 0 && replica_of(n) >= 0) m = n;
+    for (int n = 0; n < kNodes; n++)
+        if (cli(n, "role").rfind("master", 0) == 0 && replica_of(n) >= 0) return n;
+    return -1;
+}
+
+// n keys of prefix in the first slot range node m owns.
+static std::vector<uint64_t> keys_of_node(int m, const std::string& prefix, int n) {
+    const std::string id = node_id(g_port[m]), nodes = "\n" + cli(m, "cluster nodes");
+    const size_t at = nodes.find("\n" + id + " ");   // its own line, not a replica's naming it
+    assert(at != std::string::npos);
+    const std::string line = nodes.substr(at + 1, nodes.find('\n', at + 1) - at - 1);
+    int lo = -1, hi = -1;
+    for (size_t p = 0; (p = line.find(' ', p)) != std::string::npos; p++)
+        if (std::sscanf(line.c_str() + p + 1, "%d-%d", &lo, &hi) == 2 && line[p + 1] != '-') break;
+    assert(lo >= 0 && hi >= lo);
+    std::vector<uint64_t> keys(n);
+    uint64_t i = 1u << 20;
+    for (auto& k : keys) k = key_of(i = index_in_slots(prefix, lo, hi, i + 1));
+    return keys;
+}
+
+static void test_moves_while_master_hangs() {
+    TEST_BEGIN("route writes sent while their master hangs, by a writer that never looks up too, all land");
+    const int m = heal_cluster();
+    assert(m >= 0);
+    const int r = replica_of(m);
+    const std::string prefix = prefix_of("hangmove");
+    const int n = 3000;
+    const std::vector<uint64_t> keys = keys_of_node(m, prefix, n);
+    auto r1 = make_redis_rht({g_seeds, prefix, 50}, 1, nullptr);   // removes rank 1's routes and looks up
+    auto r2 = make_redis_rht({g_seeds, prefix, 50}, 2, nullptr);   // writes rank 2's routes only
+    std::vector<RhtInsertEntry> e(n);
+    for (int i = 0; i < n; i++) e[i] = {keys[i], 1, (uint32_t)i, 4};
+    r1->insert_batch(e.data(), n);
+    r1->flush();
+    for (int i = 0; i < 300 && !replica_synced(m); i++) pause_for(0.1);
+    pause_for(1.5);
+    std::atomic<bool> stop{false};
+    std::thread looker([&] {
+        std::vector<std::vector<RHTValue>> res(8);
+        for (int i = 0; !stop; i = (i + 8) % (n - 8)) {
+            r1->lookup_batch(&keys[i], 8, res.data());
+            pause_for(0.005);
+        }
+    });
+    // Each key moves from rank 1 to rank 2, 200 a second, from the hang through its failover and wake-up.
+    signal_nodes(SIGSTOP, m, 1);
+    const auto t0 = Clock::now();
+    bool woke = false;
+    for (int next = 0; next < n;) {
+        for (int j = 0; j < 10; j++, next++) {
+            RhtInsertEntry in{keys[next], 2, (uint32_t)next, 4};
+            RhtRemoveEntry rm{keys[next], 1, (uint32_t)next};
+            r2->insert_batch(&in, 1);
+            r1->remove_batch(&rm, 1);
+        }
+        if (!woke && Clock::now() - t0 > std::chrono::seconds(12)) {
+            assert(cli(r, "role").rfind("master", 0) == 0);
+            signal_nodes(SIGCONT, m, 1);
+            woke = true;
+        }
+        pause_for(0.05);
+    }
+    stop = true;
+    looker.join();
+    r1->flush();
+    r2->flush();
+    for (int i = 0; i < 300 && !(replica_of(r) == m && replica_synced(r)); i++) pause_for(0.1);
+    auto check = make_redis_rht({g_seeds, prefix, 1000}, 3, nullptr);
+    std::vector<std::vector<RHTValue>> res(n);
+    check->lookup_batch(keys.data(), n, res.data());
+    long missing = 0, stale = 0;
+    for (auto& v : res) {
+        bool f1 = false, f2 = false;
+        for (auto& x : v) { f1 |= x.node_id == 1; f2 |= x.node_id == 2; }
+        missing += !f2;
+        stale += f1;
+    }
+    printf("  of %d moves: rank 2's route missing %ld, rank 1's still there %ld\n", n, missing, stale);
+    assert(missing == 0 && stale == 0);
+    TEST_PASS();
+}
+
+static void test_planned_failover() {
+    TEST_BEGIN("a master back as a synced replica that takes over again is not taken for restarted; a restart still is");
+    const int m = heal_cluster();
     assert(m >= 0);
     const int r = replica_of(m);
     const std::string prefix = prefix_of("planned");
@@ -900,6 +983,7 @@ int main() {
     test_slow_master_alone();
     test_resyncing_replica();   // leaves node 0 a replica
     test_slow_replica_of_down_master();
+    test_moves_while_master_hangs();
     test_planned_failover();
     stop_cluster();
     return tests_report();

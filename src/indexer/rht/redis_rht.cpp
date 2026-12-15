@@ -659,6 +659,7 @@ struct Node {
     std::vector<Cmd> cmds;   // parallel to tags
     size_t next = 0;
     std::deque<Cmd> owed;
+    Clock::time_point waiting{};   // since owed got its oldest command or its last reply
 };
 
 // n commands of op that got no successful reply from server m (-1: none).
@@ -801,6 +802,27 @@ public:
         n.cmds.push_back(cmd);
     }
 
+    // Writer, before a batch: drops the connections of servers that failed since
+    // (their owed writes go back to the caller before a late reply could count
+    // them done) and fails one whose owed writes got no reply for the timeout.
+    void expire(Op op) {
+        const auto now = Clock::now();
+        for (size_t m = 0; m < nodes_.size(); m++) {
+            Node& n = nodes_[m];
+            if (!n.c) continue;
+            if (n.gen != view_.generation((int)m)) {
+                close((int)m, op);
+                continue;
+            }
+            if (n.owed.empty()) continue;
+            absorb((int)m, op);
+            if (n.c && !n.owed.empty() && now - n.waiting > std::chrono::milliseconds(timeout_ms_)) {
+                t0_ = n.waiting;
+                fail((int)m, "timeout", op);
+            }
+        }
+    }
+
     // Sends this batch; with wait its replies go to on_reply, else they are
     // owed and read as they arrive, waiting only once kMaxOwed pile up.
     void send(Op op, bool wait, const OnReply& on_reply) {
@@ -822,6 +844,7 @@ public:
                 } else if (wait) {
                     live.push_back(m);
                 } else {
+                    if (n.owed.empty()) n.waiting = Clock::now();
                     for (Cmd& x : n.cmds) {
                         x.op = op;
                         n.owed.push_back(x);
@@ -942,6 +965,7 @@ private:
             if (!n.owed.empty()) {
                 if (err) unanswered(m, n.owed.front().op, n.owed.front(), moved);
                 n.owed.pop_front();
+                n.waiting = Clock::now();
             } else {
                 if (!err && on_reply) on_reply(n.tags[n.next], r);
                 if (err) unanswered(m, op, n.cmds[n.next], moved);
@@ -1164,6 +1188,8 @@ private:
         std::lock_guard<std::mutex> g(write_mu_);
         Conn& w = writer_;
         w.begin();
+        w.expire(op);
+        settle(w);
         replay(w);
         for (int i = 0; i < count; i++) {
             const Held h = to_held(e[i]);
