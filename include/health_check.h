@@ -9,6 +9,7 @@
 namespace radixshmem {
 
 class RadixShmemTree;
+struct PersistCounters;
 
 // Bit flags returned by check_health(); 0 == healthy.
 enum HealthFlag : uint32_t {
@@ -70,6 +71,9 @@ struct HealthReport {
     // One line per failed check; "healthy" when ok().
     std::string describe() const;
 };
+
+// The checkpoint counters without the full audit.
+HealthReport::Persist read_persist_counters(const PersistCounters& pc);
 
 // Audit `tree` without taking any lock. Returns the report; report.flags is
 // the failure code (0 == success).

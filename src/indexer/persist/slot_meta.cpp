@@ -56,65 +56,25 @@ void validate_meta_config(const std::string& id, const PoolSlots& num_slots, con
                                             (unsigned long long)META_MAX_SLOTS));
 }
 
-MetaLoadResult load_failure(MetaStatus s, int err, std::string reason) {
+MetaLoadResult load_failure(MetaStatus s, std::string reason) {
     MetaLoadResult r;
     r.status = s;
-    r.err = err;
     r.reason = std::move(reason);
     return r;
 }
 
 MetaLoadResult io_error(int e, const std::string& what) {
-    return load_failure(MetaStatus::IO_ERROR, e, what + ": " + strerror(e));
+    return load_failure(MetaStatus::IO_ERROR, what + ": " + strerror(e));
 }
 
 MetaLoadResult mismatch(std::string why) {
-    return load_failure(MetaStatus::MISMATCH, 0, std::move(why));
+    return load_failure(MetaStatus::MISMATCH, std::move(why));
 }
 
-enum class HeaderUse { RESTORE, WRITER };
-
-MetaLoadResult read_meta_header(int fd, const std::string& path, MetaHeader& out, HeaderUse use) {
-    const bool restore = use == HeaderUse::RESTORE;
-    const auto failed = [&](int e, const std::string& what) {
-        if (restore) return io_error(e, what);
-        throw std::system_error(e, std::generic_category(), what);
-    };
-    struct stat st;
-    if (const int e = sys::fstat_fd(fd, st, restore ? fp::META_FSTAT : nullptr))
-        return failed(e, "fstat " + path);
-    if (!S_ISREG(st.st_mode))
-        return load_failure(MetaStatus::IO_ERROR, EINVAL, path + " is not a regular file");
-    const uint64_t size = (uint64_t)st.st_size;
-    uint8_t hdr[META_HEADER_LEN];
-    if (size < sizeof(hdr))
-        return mismatch(path + ": " + std::to_string(size) + " bytes, shorter than the header");
-    const int e = sys::pread_all(fd, hdr, sizeof(hdr), 0, restore ? fp::META_READ : nullptr);
-    if (e == sys::SHORT_READ) return mismatch(path + ": the file shrank while it was read");
-    if (e != 0) return failed(e, "read " + path);
-    const std::string why = parse_meta_header(hdr, size, out);
-    if (!why.empty()) return mismatch(path + ": " + why);
-    MetaLoadResult result;
-    result.status = MetaStatus::OK;
-    return result;
-}
-
-} // namespace
-
-const char* meta_status_name(MetaStatus s) {
-    switch (s) {
-        case MetaStatus::ABSENT:   return "ABSENT";
-        case MetaStatus::IO_ERROR: return "IO_ERROR";
-        case MetaStatus::MISMATCH: return "MISMATCH";
-        case MetaStatus::OK:       return "OK";
-    }
-    return "?";
-}
-
+// The caller checks that the file holds the whole header. Returns '' on success.
 std::string parse_meta_header(const uint8_t* hdr, uint64_t file_size, MetaHeader& out) {
     out = MetaHeader{};
     MetaDiskHeader h;
-    if (file_size < sizeof(h)) return "shorter than the header";
     std::memcpy(&h, hdr, sizeof(h));   // hdr may be unaligned
     if (std::memcmp(h.magic, META_MAGIC, sizeof(h.magic)) != 0) return "bad magic";
     if (h.format_version != META_FORMAT_VERSION)
@@ -171,6 +131,45 @@ std::string parse_meta_header(const uint8_t* hdr, uint64_t file_size, MetaHeader
     return "";
 }
 
+enum class HeaderUse { RESTORE, WRITER };
+
+MetaLoadResult read_meta_header(int fd, const std::string& path, MetaHeader& out, HeaderUse use) {
+    const bool restore = use == HeaderUse::RESTORE;
+    const auto failed = [&](int e, const std::string& what) {
+        if (restore) return io_error(e, what);
+        throw std::system_error(e, std::generic_category(), what);
+    };
+    struct stat st;
+    if (const int e = sys::fstat_fd(fd, st, restore ? fp::META_FSTAT : nullptr))
+        return failed(e, "fstat " + path);
+    if (!S_ISREG(st.st_mode))
+        return load_failure(MetaStatus::IO_ERROR, path + " is not a regular file");
+    const uint64_t size = (uint64_t)st.st_size;
+    uint8_t hdr[META_HEADER_LEN];
+    if (size < sizeof(hdr))
+        return mismatch(path + ": " + std::to_string(size) + " bytes, shorter than the header");
+    const int e = sys::pread_all(fd, hdr, sizeof(hdr), 0, restore ? fp::META_READ : nullptr);
+    if (e == sys::SHORT_READ) return mismatch(path + ": the file shrank while it was read");
+    if (e != 0) return failed(e, "read " + path);
+    const std::string why = parse_meta_header(hdr, size, out);
+    if (!why.empty()) return mismatch(path + ": " + why);
+    MetaLoadResult result;
+    result.status = MetaStatus::OK;
+    return result;
+}
+
+} // namespace
+
+const char* meta_status_name(MetaStatus s) {
+    switch (s) {
+        case MetaStatus::ABSENT:   return "ABSENT";
+        case MetaStatus::IO_ERROR: return "IO_ERROR";
+        case MetaStatus::MISMATCH: return "MISMATCH";
+        case MetaStatus::OK:       return "OK";
+    }
+    return "?";
+}
+
 MetaLoadResult load_slot_meta(const std::string& path, const std::string& storage_id,
                               const PoolSlots& num_slots) {
     validate_meta_config(storage_id, num_slots, "load_slot_meta");
@@ -178,7 +177,7 @@ MetaLoadResult load_slot_meta(const std::string& path, const std::string& storag
     // Avoid blocking on a FIFO before fstat.
     if (const int e =
             sys::open_file(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK, 0, file.fd, fp::META_OPEN)) {
-        if (e == ENOENT) return load_failure(MetaStatus::ABSENT, 0, path + " does not exist");
+        if (e == ENOENT) return load_failure(MetaStatus::ABSENT, path + " does not exist");
         return io_error(e, "open " + path);
     }
     MetaHeader h;
@@ -209,12 +208,6 @@ MetaLoadResult load_slot_meta(const std::string& path, const std::string& storag
         if (e != 0) return io_error(e, "read " + path);
     }
     return r;
-}
-
-uint64_t MetaDrops::total() const {
-    uint64_t t = zero_hash;
-    for (int k = 0; k < NUM_COMPONENT_TYPES; k++) t += mismatch[k] + cascade[k];
-    return t;
 }
 
 MetaCheck check_against_meta(const CheckpointReader& ck, const SlotMetaArrays& meta) {

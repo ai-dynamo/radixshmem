@@ -5,12 +5,14 @@
 
 #include <charconv>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <unistd.h>
@@ -30,6 +32,15 @@ constexpr const char* kSites[] = {OPEN,          FSTAT,        READ,          WR
                                   DIR_FSYNC,     META_OPEN,    META_FSTAT,    META_READ,
                                   EXPORT,        BEFORE_RENAME, AFTER_RENAME, AFTER_FAILURE,
                                   ATTACH_UNLOCKED, META_CLEAR};
+
+enum class Action : uint8_t { ERROR, EXIT, SLEEP };
+
+struct Spec {
+    Action   action = Action::ERROR;
+    int      value = 0;     // errno, exit status or milliseconds
+    uint32_t skip = 0;      // initial hits to skip
+    uint32_t times = 0;     // 0 means unlimited
+};
 
 struct Entry {
     Spec     spec;
@@ -113,6 +124,20 @@ std::pair<std::string, Spec> parse_entry(std::string_view text) {
     return {site, spec};
 }
 
+// Reject unknown sites and invalid values. Validate all entries before arming any.
+void set_from_string(const std::string& text) {
+    std::vector<std::pair<std::string, Spec>> parsed;
+    std::string_view rest = text;
+    while (!rest.empty()) {
+        const size_t semi = rest.find(';');
+        const std::string_view entry = trim(rest.substr(0, semi));
+        if (!entry.empty()) parsed.push_back(parse_entry(entry));
+        rest = semi == std::string_view::npos ? std::string_view() : rest.substr(semi + 1);
+    }
+    std::lock_guard<std::mutex> g(g_mu);
+    for (const auto& [site, spec] : parsed) set_locked(site, spec);
+}
+
 struct EnvLoader {
     EnvLoader() {
         const char* v = ::getenv("RADIXSHMEM_FAILPOINTS");
@@ -129,41 +154,6 @@ struct EnvLoader {
 const EnvLoader g_env_loader;   // must follow g_mu and g_table
 
 } // namespace
-
-void set(const std::string& site, const Spec& spec) {
-    check(site, spec);
-    std::lock_guard<std::mutex> g(g_mu);
-    set_locked(site, spec);
-}
-
-void clear(const std::string& site) {
-    std::lock_guard<std::mutex> g(g_mu);
-    if (auto it = g_table.find(site); it != g_table.end()) erase_locked(it);
-}
-
-void clear_all() {
-    std::lock_guard<std::mutex> g(g_mu);
-    while (!g_table.empty()) erase_locked(g_table.begin());
-}
-
-uint64_t fired(const std::string& site) {
-    std::lock_guard<std::mutex> g(g_mu);
-    const auto it = g_table.find(site);
-    return it == g_table.end() ? 0 : it->second.fired;
-}
-
-void set_from_string(const std::string& text) {
-    std::vector<std::pair<std::string, Spec>> parsed;
-    std::string_view rest = text;
-    while (!rest.empty()) {
-        const size_t semi = rest.find(';');
-        const std::string_view entry = trim(rest.substr(0, semi));
-        if (!entry.empty()) parsed.push_back(parse_entry(entry));
-        rest = semi == std::string_view::npos ? std::string_view() : rest.substr(semi + 1);
-    }
-    std::lock_guard<std::mutex> g(g_mu);
-    for (const auto& [site, spec] : parsed) set_locked(site, spec);
-}
 
 namespace detail {
 

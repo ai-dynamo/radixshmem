@@ -5,8 +5,6 @@
 
 #pragma once
 
-#include "checkpoint_store.hpp"
-#include "export.hpp"
 #include "radix_tree.h"
 
 #include <atomic>
@@ -28,9 +26,7 @@ struct WorkerConfig {
     std::string stem;                   // <dir>/<stem>.ckpt
     uint64_t    interval_ms = 60'000;
     std::string geometry;               // opaque JSON
-    std::string index_id;
-    uint64_t    first_seq = 1;
-    bool        append_reset_generation = false;   // for server UUIDs
+    std::string index_uuid;             // header index_id is <index_uuid>.<reset generation>
 
     bool enabled() const { return !dir.empty(); }
 };
@@ -38,7 +34,10 @@ struct WorkerConfig {
 // Disabled configs skip validation.
 void validate(const WorkerConfig& cfg);
 
-struct Attempt {
+class PersistWorker {
+public:
+    static constexpr std::chrono::milliseconds kResetPoll{100};
+
     enum class Outcome : uint8_t {
         SKIPPED,         // unchanged mod_count
         WRITTEN,
@@ -46,16 +45,6 @@ struct Attempt {
         WRITE_FAILED,
         GAVE_UP,         // cancelled while waiting for the read lock
     };
-    Outcome          outcome = Outcome::SKIPPED;
-    CheckpointExport exp;
-    IoResult         io;       // failed write operation
-    uint64_t         seq = 0;
-    uint64_t         nodes = 0, blocks = 0;
-};
-
-class PersistWorker {
-public:
-    static constexpr std::chrono::milliseconds kResetPoll{100};
 
     PersistWorker(RadixShmemTree& tree, WorkerConfig cfg);
     ~PersistWorker();
@@ -67,16 +56,13 @@ public:
     void stop();
 
     // Serialize with the worker. GAVE_UP does not count as a failure.
-    Attempt run_once(const std::function<bool()>& give_up = {});
+    Outcome run_once(const std::function<bool()>& give_up = {});
     // Stop first. The timeout applies only to acquiring the read lock.
-    Attempt final_checkpoint(std::chrono::milliseconds lock_wait = std::chrono::seconds(5));
-
-    // Last saved mod_count, or false before the first checkpoint.
-    bool saved_count(uint64_t* out) const;
+    Outcome final_checkpoint(std::chrono::milliseconds lock_wait = std::chrono::seconds(5));
 
 private:
     void loop();
-    Attempt run_locked(const std::function<bool()>& give_up);
+    Outcome run_locked(const std::function<bool()>& give_up);
     void count_failure(int err);
 
     RadixShmemTree& tree_;
@@ -84,9 +70,9 @@ private:
     const WorkerConfig cfg_;
     const std::string  path_;
 
-    mutable std::mutex run_mu_;   // guards saved_count_ and next_seq_
+    std::mutex run_mu_;   // guards saved_count_ and next_seq_
     std::optional<uint64_t> saved_count_;
-    uint64_t next_seq_;
+    uint64_t next_seq_ = 1;   // counts from 1 per server start
 
     std::mutex              stop_mu_;
     std::condition_variable stop_cv_;

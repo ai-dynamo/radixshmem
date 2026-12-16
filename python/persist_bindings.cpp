@@ -7,6 +7,7 @@
 
 #include "checkpoint_store.hpp"
 #include "fence.hpp"
+#include "health_check.h"
 #include "radix_server.h"
 #include "radix_tree.h"
 #include "slot_meta.hpp"
@@ -28,10 +29,10 @@ namespace {
 using SlotIds = py::array_t<int64_t, py::array::c_style>;
 using SlotHashes = py::array_t<uint64_t, py::array::c_style>;
 
-// The mutex protects fields that check_structure() updates without the GIL.
+// Serializes check_structure() and _set_restore(), which run without the GIL.
 struct PyCheckpoint {
     std::shared_ptr<CheckpointReader> ckpt;
-    mutable std::mutex mu;
+    std::mutex mu;
 };
 
 struct PyLoadResult {
@@ -40,13 +41,6 @@ struct PyLoadResult {
     std::string reason;
     std::shared_ptr<PyCheckpoint> checkpoint;
 };
-
-template <class F>
-auto locked(const PyCheckpoint& c, F f) {
-    py::gil_scoped_release nogil;
-    std::lock_guard<std::mutex> g(c.mu);
-    return f(*c.ckpt);
-}
 
 // The log-only index_id may contain invalid UTF-8.
 py::str utf8_lossy(const std::string& s) {
@@ -97,13 +91,6 @@ void bind_persist(py::module_& m) {
             const std::string_view g = c.ckpt->geometry();
             return py::bytes(g.data(), g.size());
         }, "The geometry bytes stored in the header; C++ does not parse them.")
-        .def_property_readonly("file_size", [](const PyCheckpoint& c) { return c.ckpt->file_size(); })
-        .def_property_readonly("structure_checked", [](const PyCheckpoint& c) {
-            return locked(c, [](const CheckpointReader& k) { return k.structure_checked(); });
-        })
-        .def_property_readonly("num_records", [](const PyCheckpoint& c) {
-            return locked(c, [](const CheckpointReader& k) { return k.num_records(); });
-        }, "0 until check_structure() passes.")
         .def("check_structure",
              [](PyCheckpoint& c, uint32_t full_slots, uint32_t swa_slots, uint32_t mamba_slots) {
                  py::gil_scoped_release nogil;
@@ -163,9 +150,8 @@ void bind_persist(py::module_& m) {
     });
     m.def("_configure_persistence", [](RadixServerConfig& cfg, const std::string& dir,
                                       const std::string& stem, uint64_t interval_ms,
-                                      const std::string& geometry, const std::string& index_uuid,
-                                      uint64_t first_seq) {
-        cfg.persist = {dir, stem, interval_ms, geometry, index_uuid, first_seq, true};
+                                      const std::string& geometry, const std::string& index_uuid) {
+        cfg.persist = {dir, stem, interval_ms, geometry, index_uuid};
         validate(cfg.persist);
     });
     m.def("_set_restore", [](RadixServer& s, PyCheckpoint& c, const std::string& id,
@@ -178,13 +164,13 @@ void bind_persist(py::module_& m) {
     m.def("_cancel_bootstrap", &RadixServer::cancel_bootstrap);
     m.def("_persist_stats", [](const RadixServer& s) {
         // Skip the full health audit for Stats.
-        const auto& p = static_cast<const ShmHeader*>(s.tree().shm_base())->persist;
+        const auto p = read_persist_counters(static_cast<const ShmHeader*>(s.tree().shm_base())->persist);
         py::dict out;
-        out["written"] = p.written.load(std::memory_order_relaxed);
-        out["failed"] = p.failed.load(std::memory_order_relaxed);
-        out["failed_in_row"] = p.failed_in_row.load(std::memory_order_relaxed);
-        out["last_errno"] = p.last_errno.load(std::memory_order_relaxed);
-        out["restore_dropped_blocks"] = p.restore_dropped_blocks.load(std::memory_order_relaxed);
+        out["written"] = p.written;
+        out["failed"] = p.failed;
+        out["failed_in_row"] = p.failed_in_row;
+        out["last_errno"] = p.last_errno;
+        out["restore_dropped_blocks"] = p.restore_dropped_blocks;
         return out;
     });
 

@@ -41,14 +41,6 @@ bool test_and_set(std::vector<uint64_t>& bits, uint32_t i) {
 
 } // namespace
 
-ByteBuffer ByteBuffer::copy_of(const void* data, size_t len) {
-    ByteBuffer b;
-    uint8_t* p = b.grow(len);
-    if (p == nullptr) throw std::bad_alloc();
-    if (len) std::memcpy(p, data, len);
-    return b;
-}
-
 bool ByteBuffer::reserve(size_t cap) {
     if (cap <= cap_) return true;
     std::unique_ptr<uint8_t[]> q(new (std::nothrow) uint8_t[cap]);

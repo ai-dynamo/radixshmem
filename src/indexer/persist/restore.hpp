@@ -33,6 +33,7 @@ struct RestoreReport {
 };
 
 // Replay in file order and rebuild LRUs before publishing the tree.
+// `check` must come from check_against_meta() for the same `ck`.
 RestoreReport restore_tree(RadixShmemTree& tree, const CheckpointReader& ck, const MetaCheck& check);
 
 } // namespace radixshmem::persist

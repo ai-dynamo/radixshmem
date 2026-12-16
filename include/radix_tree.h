@@ -25,7 +25,6 @@ namespace radixshmem {
 struct MatchedNodeSpanView;
 class HealthAuditor;   // src/indexer/health_check.cpp (read-only audit)
 struct CheckpointExport;
-class ExportWorkspace;
 namespace persist { class CheckpointBuilder; }
 
 // A node by its RHT key (block-0 hash), its id and its length.
@@ -229,12 +228,10 @@ public:
     // Every node holding blocks, i.e. what this tree has routes for in the RHT.
     std::vector<NodeHead> node_heads();
 
-    // Prefault the image and DFS buffers before locking.
-    CheckpointExport prepare_export(persist::CheckpointBuilder& img, ExportWorkspace& work) const;
-
-    // Export in DFS preorder under one read lock. Call img.complete() after success.
-    // Poll give_up every 100 ms if set. Non-timeout lock errors throw std::system_error.
-    CheckpointExport export_checkpoint(persist::CheckpointBuilder& img, ExportWorkspace work,
+    // Prefault the image and DFS buffers, then export in DFS preorder under one read lock.
+    // Call img.complete() after success. Poll give_up every 100 ms if set. Non-timeout
+    // lock errors throw std::system_error.
+    CheckpointExport export_checkpoint(persist::CheckpointBuilder& img,
                                        const std::function<bool()>& give_up = {});
 
     // Stats

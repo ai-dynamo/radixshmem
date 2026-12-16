@@ -94,9 +94,8 @@ class _Checkpoints:
 
     def index(self, config, geometry, index_uuid):
         ck = self._load(geometry)
-        seq = (ck.header.checkpoint_seq + 1) % (1 << 64) if ck else 1
         _core._configure_persistence(config, self.dir, self.stem, self.interval_ms,
-                                     json.dumps(geometry, separators=(",", ":")), index_uuid, seq)
+                                     json.dumps(geometry, separators=(",", ":")), index_uuid)
         index = _core.RadixServer(config)
         if ck is not None:
             _core._set_restore(index, ck, geometry["storage_id"], geometry["slot_meta_path"])

@@ -31,7 +31,7 @@ struct CkptDiskHeader {
     uint32_t header_len;
     uint64_t records_len;
     uint64_t created_ms;
-    uint64_t checkpoint_seq;
+    uint64_t checkpoint_seq;   // diagnostic; counts from 1 per server start
     char     index_id[64];
     uint64_t node_count;
     uint64_t block_count;
@@ -74,7 +74,6 @@ public:
         cap_ = std::exchange(o.cap_, 0);
         return *this;
     }
-    static ByteBuffer copy_of(const void* data, size_t len);
 
     bool reserve(size_t cap);          // false on allocation failure
     void touch_spare();                // prefault unused capacity
@@ -164,7 +163,6 @@ public:
     CkptRecord record(size_t i) const;
     uint64_t used_slot_count(ComponentType c) const { return used_count_[(int)c]; }
     uint32_t pool_slots(ComponentType c) const { return limit_[(int)c]; }
-    uint64_t file_size() const { return file_.size(); }
     uint32_t file_crc32c() const;   // verified trailer
 
 private:

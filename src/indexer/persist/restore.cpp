@@ -67,8 +67,6 @@ RestoreReport restore_tree(RadixShmemTree& tree, const CheckpointReader& ck, con
             if (ck.pool_slots((ComponentType)k) != pools[k])
                 throw std::invalid_argument(bad("the checkpoint was checked against other pool sizes"));
             rep.checkpoint[k] = ck.used_slot_count((ComponentType)k);
-            if (rep.kept[k] > rep.checkpoint[k])
-                throw std::invalid_argument(bad("invalid retained slot count"));
             used[k].reserve(rep.kept[k]);
         }
         uint64_t first = 0;
@@ -90,9 +88,6 @@ RestoreReport restore_tree(RadixShmemTree& tree, const CheckpointReader& ck, con
                 if (check.swa_kept[check.first_block[r] + i]) used[SWA].push_back(rec.swa_slots[i]);
             if (check.mamba_kept[r]) used[MAMBA].push_back(rec.mamba_slot);
         }
-        for (int k = 0; k < NUM_COMPONENT_TYPES; k++)
-            if (used[k].size() != rep.kept[k])
-                throw std::invalid_argument(bad("the meta check is for another checkpoint"));
         for (int k = 0; k < NUM_COMPONENT_TYPES; k++)
             tree.rebuild_pool((ComponentType)k, used[k].data(), used[k].size());
     }

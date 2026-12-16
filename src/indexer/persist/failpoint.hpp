@@ -8,8 +8,6 @@
 
 #if RADIXSHMEM_ENABLE_FAILPOINTS
 #include <atomic>
-#include <cstdint>
-#include <string>
 #endif
 
 namespace radixshmem::persist::fp {
@@ -37,23 +35,6 @@ inline constexpr const char* AFTER_FAILURE = "ckpt.after_failure";  // after cou
 inline constexpr const char* ATTACH_UNLOCKED = "fence.attach_unlocked";  // before opening shm
 
 #if RADIXSHMEM_ENABLE_FAILPOINTS
-
-enum class Action : uint8_t { ERROR, EXIT, SLEEP };
-
-struct Spec {
-    Action   action = Action::ERROR;
-    int      value = 0;     // errno, exit status or milliseconds
-    uint32_t skip = 0;      // initial hits to skip
-    uint32_t times = 0;     // 0 means unlimited
-};
-
-// Reject unknown sites and invalid values.
-void set(const std::string& site, const Spec& spec);
-void clear(const std::string& site);
-void clear_all();
-uint64_t fired(const std::string& site);   // since the last set()
-// Validate all entries before arming any.
-void set_from_string(const std::string& text);
 
 namespace detail {
 extern std::atomic<int> g_armed;   // armed site count

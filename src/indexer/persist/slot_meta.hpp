@@ -67,9 +67,6 @@ struct MetaHeader {
     PoolSlots   array_offset{};
 };
 
-// Returns an empty string on success.
-std::string parse_meta_header(const uint8_t* hdr, uint64_t file_size, MetaHeader& out);
-
 // ABSENT and MISMATCH skip recovery. IO_ERROR aborts startup.
 enum class MetaStatus : uint8_t {
     ABSENT,
@@ -85,7 +82,6 @@ struct SlotMetaArrays {
 
 struct MetaLoadResult {
     MetaStatus     status = MetaStatus::ABSENT;
-    int            err = 0;       // errno for IO_ERROR
     std::string    reason;
     SlotMetaArrays arrays;        // OK only
 };
@@ -98,7 +94,6 @@ struct MetaDrops {
     PoolSlots mismatch{};
     uint64_t  zero_hash = 0;  // FULL slots with a zero hash at the cut
     PoolSlots cascade{};      // slots lost to prefix truncation
-    uint64_t total() const;
 };
 
 struct MetaCheck {

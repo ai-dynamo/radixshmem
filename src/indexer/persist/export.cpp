@@ -17,6 +17,7 @@
 #include <string>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 namespace radixshmem {
 
@@ -26,6 +27,10 @@ using Status = CheckpointExport::Status;
 namespace {
 
 constexpr long kLockPollNs = 100'000'000;
+
+struct Frame {
+    uint32_t id, parent_record, parent_node;
+};
 
 // manylinux_2_28 lacks clockrdlock. Recompute the wall-clock deadline each poll.
 bool read_lock_polling(pthread_rwlock_t* rw, const std::function<bool()>& give_up) {
@@ -68,37 +73,23 @@ CheckpointExport bad_node(uint32_t id, const char* what) {
     return failed(Status::BAD_TREE, "node " + std::to_string(id) + " " + what);
 }
 
-void require_new_image(const CheckpointBuilder& img) {
-    if (img.is_complete() || img.node_count() != 0)
-        throw std::invalid_argument("export_checkpoint: the image is not new");
-}
-
 } // namespace
 
-CheckpointExport RadixShmemTree::prepare_export(CheckpointBuilder& img, ExportWorkspace& work) const try {
-    require_new_image(img);
-    work.visited.clear();
+CheckpointExport RadixShmemTree::export_checkpoint(CheckpointBuilder& img,
+                                                   const std::function<bool()>& give_up) try {
+    if (img.is_complete() || img.node_count() != 0)
+        throw std::invalid_argument("export_checkpoint: the image is not new");
     // Allow for inserts before the read lock.
     uint64_t nodes = nodes_.size(), blocks = total_blocks();
     nodes += nodes / 8 + 16;
     blocks += blocks / 8 + 64;
     if (!img.reserve(nodes, blocks))
         return failed(Status::NO_MEMORY, "cannot reserve the checkpoint image");
-    work.stack.resize(nodes);
-    work.stack.clear();
-    work.visited.assign((node_pool_capacity() + 63ull) / 64, 0);
-    return {};
-} catch (const std::bad_alloc&) {
-    return failed(Status::NO_MEMORY, "out of memory while preparing export");
-}
-
-CheckpointExport RadixShmemTree::export_checkpoint(CheckpointBuilder& img, ExportWorkspace work,
-                                                   const std::function<bool()>& give_up) try {
-    require_new_image(img);
-    if (work.visited.size() * 64 < node_pool_capacity())
-        throw std::invalid_argument("export_checkpoint: workspace is not prepared for this tree");
-    auto& stack = work.stack;
-    auto& visited = work.visited;
+    std::vector<Frame> stack(nodes);
+    stack.clear();
+    // The node pool capacity is fixed when the tree is created.
+    const uint32_t capacity = header()->node_pool_capacity;
+    std::vector<uint64_t> visited((capacity + 63ull) / 64, 0);
     if (!read_lock_polling(rwlock(), give_up))
         return failed(Status::GAVE_UP, "gave up waiting for the read lock");
     ReadLockGuard lock(*this);
@@ -108,7 +99,6 @@ CheckpointExport RadixShmemTree::export_checkpoint(CheckpointBuilder& img, Expor
     CheckpointExport r;
     r.mod_count = hdr->mod_count.load(std::memory_order_relaxed);
     r.reset_generation = hdr->reset_generation.load(std::memory_order_relaxed);
-    const uint32_t capacity = hdr->node_pool_capacity;
     const bool swa_lane = data_.has_swa_lane();
     const uint64_t data_lo = hdr->data_pool_offset;
     const uint64_t data_hi = std::min<uint64_t>(data_lo + hdr->data_pool_total_size, size_);
@@ -153,7 +143,6 @@ CheckpointExport RadixShmemTree::export_checkpoint(CheckpointBuilder& img, Expor
         }
         if (!push_children(f.id, (uint32_t)index)) return bad_node(f.id, "has a bad child chain");
     }
-    r.locked_ns = now_ts() - now;
     return r;
 } catch (const std::bad_alloc&) {
     return failed(Status::NO_MEMORY, "out of memory while exporting");

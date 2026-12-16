@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "persist_worker.hpp"
+#include "checkpoint_store.hpp"
+#include "export.hpp"
 #include "failpoint.hpp"
 
 #include <algorithm>
@@ -15,7 +17,7 @@
 
 namespace radixshmem::persist {
 
-using Outcome = Attempt::Outcome;
+using Outcome = PersistWorker::Outcome;
 using Status = CheckpointExport::Status;
 using steady = std::chrono::steady_clock;
 
@@ -47,10 +49,8 @@ PersistWorker::PersistWorker(RadixShmemTree& tree, WorkerConfig cfg)
     : tree_(tree),
       counters_(static_cast<ShmHeader*>(tree.shm_base())->persist),
       cfg_(std::move(cfg)),
-      path_(ckpt_paths(cfg_.dir, cfg_.stem).ckpt),
-      next_seq_(cfg_.first_seq) {
+      path_(ckpt_paths(cfg_.dir, cfg_.stem).ckpt) {
     if (!cfg_.enabled()) throw std::invalid_argument("PersistWorker: persistence is off");
-    validate(cfg_);
 }
 
 PersistWorker::~PersistWorker() { stop(); }
@@ -90,15 +90,13 @@ void PersistWorker::loop() {
     }
 }
 
-Attempt PersistWorker::run_once(const std::function<bool()>& give_up) {
+Outcome PersistWorker::run_once(const std::function<bool()>& give_up) {
     std::lock_guard<std::mutex> g(run_mu_);
     try {
         return run_locked(give_up);
     } catch (...) {   // protect the worker loop and server destructor
         fprintf(stderr, "[radixshmem] checkpoint %s failed: unexpected exception\n", path_.c_str());
-        Attempt a;
-        a.outcome = Outcome::EXPORT_FAILED;
-        return a;
+        return Outcome::EXPORT_FAILED;
     }
 }
 
@@ -108,97 +106,88 @@ void PersistWorker::count_failure(int err) {
     if (err != 0) counters_.last_errno.store(err, std::memory_order_relaxed);
 }
 
-Attempt PersistWorker::run_locked(const std::function<bool()>& give_up) {
-    Attempt a;
+Outcome PersistWorker::run_locked(const std::function<bool()>& give_up) {
     const auto* hdr = static_cast<const ShmHeader*>(tree_.shm_base());
-    if (saved_count_ == hdr->mod_count.load(std::memory_order_relaxed)) return a;
+    if (saved_count_ == hdr->mod_count.load(std::memory_order_relaxed)) return Outcome::SKIPPED;
 
+    Outcome outcome = Outcome::SKIPPED;
+    CheckpointExport exp;
     // Avoid allocations when reporting out-of-memory errors.
     int err = 0;
     char why[512] = "";
+    uint64_t nodes = 0, blocks = 0;
     try {
         CheckpointBuilder img(cfg_.geometry.size());
-        ExportWorkspace work;
-        a.exp = tree_.prepare_export(img, work);
-        if (a.exp.status == Status::OK)
-            a.exp = tree_.export_checkpoint(img, std::move(work), give_up);
-        switch (a.exp.status) {
+        exp = tree_.export_checkpoint(img, give_up);
+        switch (exp.status) {
             case Status::GAVE_UP:
-                a.outcome = Outcome::GAVE_UP;
-                return a;
+                return Outcome::GAVE_UP;
             case Status::NO_MEMORY:
                 err = ENOMEM;
                 [[fallthrough]];
             case Status::BAD_TREE:
-                a.outcome = Outcome::EXPORT_FAILED;
-                snprintf(why, sizeof(why), "export: %s", a.exp.reason.c_str());
+                outcome = Outcome::EXPORT_FAILED;
+                snprintf(why, sizeof(why), "export: %s", exp.reason.c_str());
                 break;
             case Status::OK:
                 // A no-op eviction may have rolled back mod_count.
-                if (saved_count_ == a.exp.mod_count) return a;
-                std::string id = cfg_.index_id;
-                if (cfg_.append_reset_generation) id += "." + std::to_string(a.exp.reset_generation);
+                if (saved_count_ == exp.mod_count) return Outcome::SKIPPED;
+                const std::string id =
+                    cfg_.index_uuid + "." + std::to_string(exp.reset_generation);
                 img.complete(CkptMeta{cfg_.geometry, id, wall_ms(), next_seq_});
-                a.io = write_checkpoint(cfg_.dir, cfg_.stem, img.data(), img.size());
-                if (a.io.ok()) {
-                    a.outcome = Outcome::WRITTEN;
-                    a.nodes = img.node_count();
-                    a.blocks = img.block_count();
+                const IoResult io = write_checkpoint(cfg_.dir, cfg_.stem, img.data(), img.size());
+                if (io.ok()) {
+                    outcome = Outcome::WRITTEN;
+                    nodes = img.node_count();
+                    blocks = img.block_count();
                 } else {
-                    a.outcome = Outcome::WRITE_FAILED;
-                    err = a.io.err;
-                    snprintf(why, sizeof(why), "%s: %s", io_operation_name(a.io.failed),
+                    outcome = Outcome::WRITE_FAILED;
+                    err = io.err;
+                    snprintf(why, sizeof(why), "%s: %s", io_operation_name(io.failed),
                              strerror(err));
                 }
                 break;
         }
     } catch (const std::bad_alloc&) {
-        a.outcome = Outcome::EXPORT_FAILED;
-        a.exp.status = Status::NO_MEMORY;
+        outcome = Outcome::EXPORT_FAILED;
         err = ENOMEM;
         snprintf(why, sizeof(why), "out of memory");
     } catch (const std::system_error& e) {
-        a.outcome = Outcome::EXPORT_FAILED;
+        outcome = Outcome::EXPORT_FAILED;
         err = e.code().value();
         snprintf(why, sizeof(why), "%s", e.what());
     } catch (const std::exception& e) {
-        a.outcome = Outcome::EXPORT_FAILED;
+        outcome = Outcome::EXPORT_FAILED;
         snprintf(why, sizeof(why), "%s", e.what());
     }
 
-    if (a.outcome != Outcome::WRITTEN) {
+    if (outcome != Outcome::WRITTEN) {
         count_failure(err);
         fprintf(stderr, "[radixshmem] checkpoint %s failed (%llu in a row): %s\n", path_.c_str(),
                 (unsigned long long)counters_.failed_in_row.load(std::memory_order_relaxed), why);
         fp::hit(fp::AFTER_FAILURE);
-        return a;
+        return outcome;
     }
     // Update only on success to allow retries.
-    saved_count_ = a.exp.mod_count;
-    a.seq = next_seq_++;
+    saved_count_ = exp.mod_count;
+    const uint64_t seq = next_seq_++;
     const uint64_t streak = counters_.failed_in_row.exchange(0, std::memory_order_relaxed);
     const uint64_t n = counters_.written.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n == 1 || streak != 0)
         fprintf(stderr, "[radixshmem] checkpoint %s written: %llu nodes, %llu blocks, seq %llu\n",
-                path_.c_str(), (unsigned long long)a.nodes, (unsigned long long)a.blocks,
-                (unsigned long long)a.seq);
-    return a;
+                path_.c_str(), (unsigned long long)nodes, (unsigned long long)blocks,
+                (unsigned long long)seq);
+    return outcome;
 }
 
-Attempt PersistWorker::final_checkpoint(std::chrono::milliseconds lock_wait) {
+Outcome PersistWorker::final_checkpoint(std::chrono::milliseconds lock_wait) {
     stop();
     const auto until = steady::now() + lock_wait;
-    const Attempt a = run_once([until] { return steady::now() >= until; });
-    if (a.outcome == Outcome::GAVE_UP)
+    const Outcome outcome = run_once([until] { return steady::now() >= until; });
+    if (outcome == Outcome::GAVE_UP)
         fprintf(stderr, "[radixshmem] final checkpoint %s timed out waiting %lld ms for the read lock\n",
                 path_.c_str(), (long long)lock_wait.count());
-    return a;
-}
-
-bool PersistWorker::saved_count(uint64_t* out) const {
-    std::lock_guard<std::mutex> g(run_mu_);
-    if (saved_count_ && out) *out = *saved_count_;
-    return saved_count_.has_value();
+    return outcome;
 }
 
 } // namespace radixshmem::persist
