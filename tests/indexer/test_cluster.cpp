@@ -325,13 +325,12 @@ int run_split_remote_process(const radixshmem::RadixClientConfig& cc0,
     }
 }
 
-// Simulate the result of restore without enabling cluster persistence. adopt()
-// updates the tree but leaves the shared prefix and both suffixes out of the RHT.
+// As in recovery, adopt() populates the tree before RHT publication.
 void check_restored_routes(const radixshmem::RadixClientConfig& cc0, radixshmem::RadixClient& reader) {
     using namespace radixshmem;
     constexpr int n = 256, shared = 37;
     LocalTreeConnector local(shm_name_for(0), "");
-    RadixClient publisher(cc0, &local);   // same RHT-only client as the server
+    RadixClient publisher(cc0, &local);  // match the server's RHT-only client
     auto& tree = local.tree();
     std::vector<int64_t> tokens(n);
     std::iota(tokens.begin(), tokens.end(), int64_t{99000});
@@ -356,10 +355,14 @@ void check_restored_routes(const radixshmem::RadixClientConfig& cc0, radixshmem:
 
     if (reader.query(hashes[0].data(), n, COMPONENT_MASK_FULL).common_hit != 0)
         throw std::runtime_error("unexpected route before publication");
-    // Query immediately: an intervening RPC can hide writes still in flight.
     publisher.publish_restored_routes();
     for (int branch = 0; branch < 2; ++branch) {
         auto hit = reader.query(hashes[branch].data(), n, COMPONENT_MASK_FULL);
+        // XRC routes may arrive after flush().
+        for (int i = 0; i < 10 && hit.status == RemoteStatus::OK && hit.common_hit < n; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            hit = reader.query(hashes[branch].data(), n, COMPONENT_MASK_FULL);
+        }
         if (hit.common_hit != n || remote_src(hit) != 0 ||
             hit.full_fragments.size() != 1 || hit.full_fragments[0].slot_ids != slots[branch]) {
             fprintf(stderr, "[rht_probe] branch=%d hit=%d source=%d reads=%d local_nodes=%zu\n",

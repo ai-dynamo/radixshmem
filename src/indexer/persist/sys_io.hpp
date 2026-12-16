@@ -1,9 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-// Syscall helpers for the persistence files. Each returns 0 or an errno; pread_all can also return
-// SHORT_READ. open, pread, pwrite, ftruncate, fsync and fdatasync retry EINTR. Each first fires the
-// failpoint `site` (nullptr = none), whose error fails the call without doing it.
+// Return zero or errno. pread_all also reports SHORT_READ at early EOF.
+// A null site disables fault injection.
 
 #pragma once
 
@@ -21,7 +20,7 @@
 namespace radixshmem::persist::sys {
 
 inline constexpr size_t IO_CHUNK = size_t(1) << 30;
-inline constexpr int SHORT_READ = -1;   // pread_all: the file ended before len bytes
+inline constexpr int SHORT_READ = -1;
 
 inline int open_file(const std::string& path, int flags, mode_t mode, int& fd, const char* site) {
     fd = -1;
@@ -88,7 +87,7 @@ inline int fdatasync_fd(int fd, const char* site) {
     return 0;
 }
 
-// Closes fd even when the failpoint injects an error; Linux has closed it even on EINTR.
+// Always close, even on injected errors. Linux releases the fd on EINTR.
 inline int close_fd(int fd, const char* site) {
     const int injected = fp::hit(site);
     if (::close(fd) != 0 && errno != EINTR) return errno;
@@ -105,7 +104,7 @@ inline int unlink_file(const std::string& path, const char* site) {
     return ::unlink(path.c_str()) != 0 ? errno : 0;
 }
 
-// The failpoint fires once, at the open.
+// Inject only at open.
 inline int fsync_dir(const std::string& dir, const char* site) {
     int fd = -1;
     if (const int e = open_file(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0, fd, site)) return e;
@@ -114,7 +113,6 @@ inline int fsync_dir(const std::string& dir, const char* site) {
     return e;
 }
 
-// The directory part of path, "." when there is none.
 inline std::string dir_of(const std::string& path) {
     const size_t slash = path.find_last_of('/');
     if (slash == std::string::npos) return ".";

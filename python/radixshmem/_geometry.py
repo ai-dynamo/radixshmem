@@ -57,8 +57,8 @@ class Geometry:
     slot_align: int = 0
     register_chunk_tokens: int = 0
     hash_scheme: str = ""
-    storage_id: str = ""       # stable for this storage, change on recreation
-    slot_meta_path: str = ""   # server-local path to the storage owner's slot meta file
+    storage_id: str = ""       # new ID on storage recreation
+    slot_meta_path: str = ""   # absolute path on the server
 
     def to_dict(self) -> Dict[str, Any]:
         pools: Dict[str, Dict[str, int]] = {}
@@ -148,7 +148,6 @@ def plan(spec: Dict[str, Any], cfg: Any) -> Dict[str, Any]:
             sid, path = spec.get("storage_id"), spec.get("slot_meta_path")
             if not isinstance(sid, str) or not 1 <= len(sid.encode("utf-8")) <= 255:
                 raise ValueError("persistence requires storage_id of 1 to 255 UTF-8 bytes")
-            # The server resolves a relative path against its own working directory.
             if not isinstance(path, str) or not os.path.isabs(path) or "\0" in path:
                 raise ValueError("persistence requires an absolute slot_meta_path")
             out.update(storage_id=sid, slot_meta_path=path)

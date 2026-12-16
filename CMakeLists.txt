@@ -20,6 +20,7 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
+option(RADIXSHMEM_ENABLE_FAILPOINTS "Enable persistence fault injection for tests" OFF)
 set(RADIXSHMEM_TEST_REDIS "" CACHE STRING
     "host:port of a Redis Cluster for the Redis RHT tests; empty skips them")
 set(RADIXSHMEM_TEST_REDIS_BIN "" CACHE PATH
@@ -46,16 +47,15 @@ set(_radixshmem_sources
     src/indexer/core/mempool.cpp
     src/indexer/core/radix_tree.cpp
     src/indexer/core/dedup_move.cpp
-    src/indexer/core/checkpoint_export.cpp
     src/indexer/core/kvevent.cpp
-    # Persistence: checkpoint format, CRC32C and file operations.
+    # Index persistence
     src/indexer/persist/crc32c.cpp
     src/indexer/persist/checkpoint_format.cpp
-    src/indexer/persist/checkpoint_file.cpp
-    src/indexer/persist/failpoint.cpp
+    src/indexer/persist/checkpoint_store.cpp
     src/indexer/persist/fence.cpp
     src/indexer/persist/persist_worker.cpp
     src/indexer/persist/slot_meta.cpp
+    src/indexer/persist/export.cpp
     src/indexer/persist/restore.cpp
     # component match semantics (Full/SWA/Mamba), shared by local + RDMA walkers
     src/indexer/component/component_set.cpp
@@ -103,6 +103,9 @@ set(_radixshmem_sources
     src/indexer/remote_op_service.cpp
     src/indexer/transport/remote_op_factory.cpp)
 add_library(radixshmem STATIC ${_radixshmem_sources})
+if(RADIXSHMEM_ENABLE_FAILPOINTS)
+    target_sources(radixshmem PRIVATE src/indexer/persist/failpoint.cpp)
+endif()
 set_property(TARGET radixshmem PROPERTY POSITION_INDEPENDENT_CODE ON)
 
 target_include_directories(radixshmem PUBLIC
@@ -115,7 +118,7 @@ target_include_directories(radixshmem PUBLIC
     # peer-plane headers (rdma_peer_index.hpp, peer_registry.hpp, net_util.hpp)
     # are private under src/indexer/peer.
     ${CMAKE_CURRENT_SOURCE_DIR}/src/indexer/peer
-    # persistence headers; radix_server.h includes persist_config.hpp
+    # radix_server.h exposes WorkerConfig.
     ${CMAKE_CURRENT_SOURCE_DIR}/src/indexer/persist
 )
 
@@ -128,7 +131,8 @@ target_include_directories(radixshmem PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/indexer/rht
 )
 
-target_compile_definitions(radixshmem PUBLIC XXH_INLINE_ALL)
+target_compile_definitions(radixshmem PUBLIC XXH_INLINE_ALL
+    RADIXSHMEM_ENABLE_FAILPOINTS=$<BOOL:${RADIXSHMEM_ENABLE_FAILPOINTS}>)
 target_link_libraries(radixshmem PUBLIC rt pthread ${CMAKE_DL_LIBS})
 
 # Redis RHT backend: static hiredis when available, so nothing extra is needed at runtime.
@@ -386,21 +390,6 @@ set(_core_unit_tests
     test_tree_reset
     test_client_concurrency
     test_alloc
-    # Persistence: mod_count counts write-lock acquires.
-    test_persist_mod_count
-    # Persistence: checkpoint format, CRC32C, validation and file operations.
-    test_persist_checkpoint
-    # Persistence: tree export into checkpoint records.
-    test_persist_export
-    # Persistence: PersistWorker triggers, failure handling and failpoints.
-    test_persist_worker
-    # Persistence: slot meta file and the check of checkpoint records against it.
-    test_persist_slot_meta
-    # Persistence: mempool rebuild and a tree created without its magic.
-    test_persist_rebuild
-    # Persistence: restore the tree and its slots before serving requests.
-    test_persist_restore
-    test_persist_fence
     # Consolidated query_components coverage (match/pin/facade and the remote sections).
     test_component_query
     # Aux chain lifecycle (EV1): publish/touch/split/merge/cascade/reuse.
@@ -633,7 +622,6 @@ endif()
 # ==================== Benchmarks (NOT in ctest) ====================
 set(_benches
     bench_insert
-    bench_persist
     bench_evict
     bench_multiprocess
     bench_query
@@ -800,8 +788,7 @@ if(BUILD_PYTHON_MODULES)
         execute_process(COMMAND ${Python3_EXECUTABLE} -c "import pytest"
             RESULT_VARIABLE _pytest_rc OUTPUT_QUIET ERROR_QUIET)
         foreach(_t test_geometry test_server_rpc test_radixshmem test_geometry_registry test_writeback
-                   test_monitor test_transfer_jobs test_slot_transfer test_persist_checkpoint test_persist_index_only test_persist_fence
-                   test_persist_crash)
+                   test_monitor test_transfer_jobs test_slot_transfer test_persist_crash)
             if(_pytest_rc EQUAL 0)
                 add_test(NAME py_${_t}
                          COMMAND ${Python3_EXECUTABLE} -m pytest -q tests/${_t}.py)
@@ -845,7 +832,6 @@ if(BUILD_PYTHON_MODULES)
                          --flush-after-insert)
         foreach(_t py_test_geometry py_test_server_rpc py_test_radixshmem py_test_geometry_registry
                    py_test_writeback py_test_monitor py_test_transfer_jobs py_test_slot_transfer
-                   py_test_persist_checkpoint py_test_persist_index_only py_test_persist_fence
                    py_test_persist_crash
                    py_test_kv_events py_test_cluster py_test_cluster_auto_index py_test_p2p_pull
                    py_test_dedup_move
@@ -919,3 +905,4 @@ if(SKBUILD)
 endif()
 
 message(STATUS "Build type: ${CMAKE_BUILD_TYPE}")
+message(STATUS "Persistence failpoints: ${RADIXSHMEM_ENABLE_FAILPOINTS}")

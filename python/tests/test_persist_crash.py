@@ -1,11 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Crash tests of index-only persistence: SIGKILL the server at each checkpoint point while a
-writer rewrites slots of all three pools, and SIGKILL a writer between the steps of the slot meta
-protocol. After each restart the restored blocks must be exactly what the checkpoint on disk and
-the slot meta allow (persist_audit.expected), and each must hold the bytes of its hash.
-"""
+"""Verify restored paths and bytes after clean restarts and server or writer crashes."""
 
 import json
 import os
@@ -13,32 +9,113 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 from collections import Counter
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from radixshmem.persist import SlotMetaWriter
+from radixshmem import RadixClient, RadixServer, ServerConfig, _core
+
 import persist_workload
 from persist_audit import ALL, bad_blocks, blocks, check_tree, decode, expected, per_pool
-from persist_client import Storage, FULL, SWA, MAMBA
-from test_persist_index_only import cfg, checkpoint, crash_server, running, storage, wait_for
+from persist_client import Storage, FULL, SWA, MAMBA, slot_hashes
 
 HERE = Path(__file__).parent
 
-# The first three checkpoints are written; the writer pins its prefixes before the third. The
-# fourth stops at the site until the server is killed.
+# Pin prefixes before checkpoint 3 and pause checkpoint 4 until SIGKILL.
 SERVER_POINTS = {
-    "export": ("ckpt.export", "ckpt.export=sleep:60000@3"),   # holds the read lock
+    "export": ("ckpt.export", "ckpt.export=sleep:60000@3"),
     "before_rename": ("ckpt.before_rename", "ckpt.before_rename=sleep:60000@3"),
     "after_rename": ("ckpt.after_rename", "ckpt.after_rename=sleep:60000@3"),
     "after_failure": ("ckpt.after_failure", "ckpt.write=error:28@3*1;ckpt.after_failure=sleep:60000"),
 }
 
 
+@pytest.fixture
+def cfg(tmp_path):
+    config = ServerConfig(name="/py_persist_" + uuid.uuid4().hex[:12], persist_dir=str(tmp_path),
+                          background_evict_ratio=0)
+    yield config
+    for suffix in (".lock", "", ".sock"):
+        Path("/dev/shm" + config.name + suffix).unlink(missing_ok=True)
+
+
+@pytest.fixture
+def storage(tmp_path):
+    return Storage(tmp_path, create=True)
+
+
+def checkpoint(cfg):
+    return Path(cfg.persist_dir) / (cfg.name.lstrip("/") + ".ckpt")
+
+
+@contextmanager
+def running(cfg, storage, wait=10):
+    with closing(RadixServer(cfg).start()) as server, closing(RadixClient(cfg.name, storage.geometry())) as client:
+        client.wait_ready(wait)
+        yield server, client
+
+
+def wait_for(predicate, timeout=10):
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < deadline, "timed out waiting for server"
+        time.sleep(0.02)
+
+
+@contextmanager
+def crash_server(cfg, storage, failpoint="", interval=60):
+    """Run the server with isolated failpoints and kill it on exit."""
+    if failpoint and not _core._failpoints_enabled:
+        pytest.skip("requires RADIXSHMEM_ENABLE_FAILPOINTS=ON")
+    path = Path(cfg.persist_dir) / "server.log"
+    cmd = [sys.executable, "-m", "radixshmem.cli", "--name", cfg.name,
+           "--persist-dir", cfg.persist_dir, "--persist-interval-s", str(interval),
+           "--background-evict-ratio", "0", "--transfer-log", ""]
+    with path.open("wb") as output:
+        p = subprocess.Popen(cmd, env=dict(os.environ, RADIXSHMEM_FAILPOINTS=failpoint),
+                             stdout=output, stderr=subprocess.STDOUT)
+        try:
+            def listening():
+                assert p.poll() is None, path.read_text()
+                return "Waiting for a client" in path.read_text()
+            wait_for(listening)
+            with closing(RadixClient(cfg.name, storage.geometry())) as client:
+                client.wait_ready(10)
+                yield path
+        finally:
+            if p.poll() is None:
+                p.kill()
+            assert p.wait(timeout=10) == -signal.SIGKILL, path.read_text()
+
+
+def test_graceful_restart_and_reset(cfg, storage):
+    hashes = [1, 2, 3, 4]
+    with running(cfg, storage) as (server, client):
+        first = client.status().index_id
+        for kind in (FULL, SWA, MAMBA):
+            storage.put(client, hashes, kind)
+        old_index = server.index  # keep the index alive past close()
+    assert checkpoint(cfg).is_file()
+
+    with running(cfg, storage) as (_, client):
+        del old_index  # must leave the new index attachable
+        assert client.status().index_id != first
+        storage.check(client, hashes, 4, aux=True)
+        client.reset()
+        storage.put(client, [42, 43])
+
+    with running(cfg, storage) as (server, client):
+        storage.check(client, hashes, 0)
+        storage.check(client, [42, 43], 2)
+        assert server.stats()["persist"]["restore_dropped_blocks"] == 0
+
+
 class Writer:
-    """persist_workload in a child process. Only this child is killed."""
+    """Control the writer subprocess."""
 
     def __init__(self, directory, name, ctl, post=False):
         ctl.mkdir()
@@ -60,7 +137,7 @@ class Writer:
         return int(path.read_text()) if path.exists() else 0
 
     def blocked(self, quiet=1.0):
-        """The writer is alive and has finished no operation for `quiet` seconds."""
+        """Wait for a live writer to stall for `quiet` seconds."""
         last = [self.ops(), time.monotonic()]
         def still():
             n = self.ops()
@@ -85,32 +162,30 @@ def test_server_killed_while_slots_are_reused(cfg, tmp_path, point):
     storage = Storage(tmp_path, create=True, counts=persist_workload.COUNTS)
     writer = None
     try:
-        # The export point cannot wait for rewrites before the kill, so it gets two seconds of
-        # writes between its checkpoints.
+        # Export holds the read lock, so allow extra time for rewrites beforehand.
         interval = 2 if point == "export" else 1
-        with crash_server(cfg, storage, failpoints, interval=interval) as (_, log):
+        with crash_server(cfg, storage, failpoints, interval=interval) as log:
             writer = Writer(tmp_path, cfg.name, tmp_path / "w1")
             wait_for(lambda: writer.has("ready"))
             wait_for(lambda: f"failpoint {site}: sleep" in log.read_text(), timeout=30)
             saved = checkpoint(cfg).read_bytes()
             seq, _, records = decode(saved)
             if point == "export":
-                writer.blocked()   # on the tree lock the export holds
-            else:                  # the writer goes on rewriting slots the checkpoint holds
+                writer.blocked()
+            else:
                 def rewritten():
-                    writer.ops()   # asserts the writer is alive
+                    writer.ops()  # check liveness
                     return min(expected(records, storage.meta)[1]) >= 2
                 wait_for(rewritten, timeout=30)
             tmp_left = Path(f"{checkpoint(cfg)}.tmp").exists()
-        if point == "export":   # it would wait forever for the lock the dead server held
+        if point == "export":  # the dead server left the tree locked
             assert writer.kill() == -signal.SIGKILL
         assert seq == (4 if point == "after_rename" else 3)
         assert tmp_left == (point == "before_rename")
         held = blocks(records)
 
-        with running(replace(cfg, persist_interval_s=1), storage.geometry(), wait=30) as (s, c):
-            # Restore read the slot meta after the writer let go of the old index; it writes
-            # again only after "go".
+        with running(replace(cfg, persist_interval_s=1), storage, wait=30) as (s, c):
+            # Slot metadata stays stable from writer detach until "go".
             want, mismatched = expected(records, storage.meta)
             if point != "export":
                 wait_for(lambda: writer.has("reattached"), timeout=30)
@@ -126,7 +201,7 @@ def test_server_killed_while_slots_are_reused(cfg, tmp_path, point):
             for hashes in persist_workload.ANCHORS:
                 assert c.query(hashes, update_meta=False).common_hit == len(hashes)
             assert s.stats()["persist"]["restore_dropped_blocks"] == len(held) - len(got)
-            assert all(mismatched), mismatched   # each pool rewrote slots of that checkpoint
+            assert all(mismatched), mismatched  # require reuse in every pool
             print(f"\n{point}: checkpoint seq {seq} FULL/SWA/MAMBA {per_pool(held)}, restored "
                   f"{per_pool(got)}, dropped for their meta {mismatched}, bad 0")
             if point == "export":
@@ -135,9 +210,9 @@ def test_server_killed_while_slots_are_reused(cfg, tmp_path, point):
                 (writer.ctl / "go").touch()
             assert writer.finish()["reattached"] == (point != "export")
 
-        # A clean stop after more reuse on the restored index: everything comes back.
+        # A clean restart must retain every slot from the final checkpoint.
         _, _, final = decode(checkpoint(cfg).read_bytes())
-        with running(cfg, storage.geometry()) as (s, c):
+        with running(cfg, storage) as (s, c):
             assert s.stats()["persist"]["restore_dropped_blocks"] == 0
             check_tree(c, blocks(final))
         assert not bad_blocks(storage, blocks(final))
@@ -146,42 +221,36 @@ def test_server_killed_while_slots_are_reused(cfg, tmp_path, point):
             writer.kill()
 
 
-# Fills the three pools: FULL 8 = 4 x 2, SWA 4 = 2 x 2, Mamba 2. Each pool evicts [1, 2] first,
-# so reusing one of its FULL slots also drops its SWA window and Mamba state with the cut node.
+# All pools evict [1, 2] first. Reusing a FULL slot also drops its SWA and Mamba data.
 SEED = [([1, 2], (SWA, MAMBA)), ([3, 4], (SWA,)), ([5, 6], (MAMBA,)), ([7, 8], ())]
 NAMES = {FULL: "full", SWA: "swa", MAMBA: "mamba"}
-
-
-def meta(storage):
-    w = SlotMetaWriter(storage.meta)
-    return {(k, s): w.read(k, s) for k in (FULL, SWA, MAMBA) for s in range(storage.counts[int(k)])}
 
 
 @pytest.mark.parametrize("kind", NAMES, ids=list(NAMES.values()))
 @pytest.mark.parametrize("point", ["invalid", "partial", "data", "published", "pqp"])
 def test_writer_killed_while_reusing_a_slot(cfg, storage, kind, point):
-    with running(cfg, storage.geometry()) as (_, c):
+    with running(cfg, storage) as (_, c):
         for hashes, aux in SEED:
             for k in (FULL, *aux):
                 storage.put(c, hashes, k)
     saved = checkpoint(cfg).read_bytes()
-    before = meta(storage)
+    before = slot_hashes(storage.meta)
     with crash_server(cfg, storage):
         proc = subprocess.run([sys.executable, str(HERE / "persist_client.py"), cfg.persist_dir,
                                cfg.name, point, str(int(kind))], timeout=15)
         assert proc.returncode == -signal.SIGKILL
-    after = meta(storage)
+    after = slot_hashes(storage.meta)
     changed = [key for key in before if after[key] != before[key]]
     assert len(changed) == 1 and changed[0][0] == kind
     assert after[changed[0]] == (900 if point == "published" else 0)
     _, _, records = decode(saved)
     held = blocks(records)
-    # The checkpoint holds the reused slot with its old hash.
+    # The checkpoint still names the old hash.
     assert [p[-1] for k, s, p in held if (k, s) == changed[0]] == [before[changed[0]]]
 
     want, mismatched = expected(records, storage.meta)
     assert mismatched == [int(k == kind) for k in (FULL, SWA, MAMBA)]
-    with running(cfg, storage.geometry()) as (s, c):
+    with running(cfg, storage) as (s, c):
         assert s.stats()["persist"]["restore_dropped_blocks"] == len(held) - len(want) > 0
         check_tree(c, want)
     _, _, now = decode(checkpoint(cfg).read_bytes())

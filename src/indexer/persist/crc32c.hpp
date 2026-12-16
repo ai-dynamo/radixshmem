@@ -8,7 +8,7 @@
 
 namespace radixshmem::persist {
 
-// CRC32C (Castagnoli, as SSE4.2 crc32); chains: crc32c(crc32c(0, a), b) == crc32c(0, a + b).
+// Start with zero or pass the previous CRC32C to continue.
 uint32_t crc32c(uint32_t crc, const void* data, size_t len);
 
 } // namespace radixshmem::persist

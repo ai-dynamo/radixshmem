@@ -1,13 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Per-node index-only persistence. The storage owner creates the slot meta
-file once per storage incarnation. Before reusing a slot, call
-`SlotMetaWriter.invalidate(component, slot)`, finish writing the data, call
-`publish(component, slot, hash)`, then insert the slot into the index.
-Hold an attached client or WriterLock through the last write. All writers
-and the server must share /dev/shm and use the same index name.
-"""
+"""Per-node index persistence. Hold an attached client or WriterLock through the last SSD write."""
 
 import fcntl
 import json
@@ -44,7 +38,7 @@ class _Checkpoints:
             raise ValueError(f"--persist-dir cannot be on hugetlbfs: {self.dir}")
         self.path = os.path.join(self.dir, self.stem + ".ckpt")
         lock = self.path + ".lock"
-        # A leftover FIFO must not block start. Never follow a symlink to another lock.
+        # Avoid blocking on FIFOs or following symlinks.
         self._lock = open(lock, "ab", opener=lambda p, flags:
                           os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK))
         try:
@@ -59,7 +53,7 @@ class _Checkpoints:
             raise
 
     def close(self):
-        self._lock.close()   # keep the lock file so all contenders lock the same inode
+        self._lock.close()   # all writers must lock the same inode
 
     def _quarantine(self, reason):
         result = _core.quarantine_checkpoint(self.dir, self.stem)
@@ -86,7 +80,7 @@ class _Checkpoints:
         except (ValueError, AttributeError, TypeError, OverflowError, RecursionError) as exc:
             self._quarantine(f"invalid geometry ({exc})")
             return None
-        # A different storage or model can legitimately reference slots outside our pools.
+        # A valid checkpoint may use different pool sizes.
         if diffs:
             log.warning("Starting empty, checkpoint %s has different geometry (%s)",
                         self.path, ", ".join(diffs))
@@ -99,8 +93,6 @@ class _Checkpoints:
         return ck
 
     def index(self, config, geometry, index_uuid):
-        if not geometry.get("storage_id") or not geometry.get("slot_meta_path"):
-            raise ValueError("persistence requires storage_id and slot_meta_path")
         ck = self._load(geometry)
         seq = (ck.header.checkpoint_seq + 1) % (1 << 64) if ck else 1
         _core._configure_persistence(config, self.dir, self.stem, self.interval_ms,

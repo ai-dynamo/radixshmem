@@ -49,8 +49,7 @@ ComponentType kind_of(const py::handle& h) {
 
 py::memoryview view_of(SlotStore& store, void* p, uint64_t n, const char* what) {
     if (p == nullptr) throw std::out_of_range(what);
-    // A sliced view or np.frombuffer can outlive the original memoryview. Keep the
-    // mapping on the buffer exporter so every derived view retains it and its fence.
+    // Derived views must retain the mapping and its writer lock.
     auto owner = py::cast(&store, py::return_value_policy::reference);
     return py::memoryview(py::array_t<uint8_t>((py::ssize_t)n, static_cast<uint8_t*>(p), owner));
 }

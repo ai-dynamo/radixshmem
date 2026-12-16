@@ -24,7 +24,9 @@ namespace radixshmem {
 
 struct MatchedNodeSpanView;
 class HealthAuditor;   // src/indexer/health_check.cpp (read-only audit)
-namespace persist { class CheckpointImage; }
+struct CheckpointExport;
+class ExportWorkspace;
+namespace persist { class CheckpointBuilder; }
 
 // A node by its RHT key (block-0 hash), its id and its length.
 struct NodeHead {
@@ -67,17 +69,6 @@ struct MergeOutcome {
     uint64_t new_leaf_hash = 0;                 // partial only: leaf's new first_hash
 };
 
-// What export_checkpoint() returns. On failure the image holds part of the tree; discard it.
-struct CheckpointExport {
-    // GAVE_UP: the give_up callback returned true before the read lock was taken.
-    enum class Status : uint8_t { OK, NO_MEMORY, BAD_TREE, GAVE_UP };
-    Status      status = Status::OK;
-    uint64_t    mod_count = 0;   // read under the same read lock as the records
-    uint64_t    reset_generation = 0;   // part of index_id, captured with the records
-    uint64_t    locked_ns = 0;   // how long the read lock was held
-    std::string reason;          // why it failed
-};
-
 struct ShmLayoutInfo {
     uint64_t total_size;
     uint64_t header_size;
@@ -106,15 +97,14 @@ public:
     RadixShmemTree& operator=(const RadixShmemTree&) = delete;
 
     static ShmLayoutInfo compute_layout(const ShmConfig& config);
-    // Without `attachable` the magic is not written: attach() fails until make_attachable().
+    // With attachable=false, attach() fails until make_attachable().
     static RadixShmemTree create(const std::string& name, const ShmConfig& config,
                                  bool attachable = true);
-    // Publishes the completed region. Only the owner may call this, including repeated calls.
+    // Only the owner can publish. Repeated calls are safe.
     void make_attachable();
-    // Restore (design 6.4 step 6), on an owner's tree before make_attachable() and before the
-    // first insert: the component's pool gets `ids` used and every other slot free. Throws
-    // std::logic_error otherwise, and std::invalid_argument as Mempool::rebuild_with_used.
+    // Reserve only the listed slots before the first insert and publication.
     void rebuild_pool(ComponentType component, const int32_t* ids, size_t num);
+    void rebuild_lru();
     static RadixShmemTree attach(const std::string& name,
                                const std::string& hugepage_path = "/dev/hugepages",
                                bool writer_lock = true);
@@ -164,10 +154,10 @@ public:
     // Unpins the plan; with `commit`, drops its subtree unless it changed. Returns blocks
     // freed, or -1 after a reset(): the plan's slots may hold other data by now.
     int finish_dedup(DedupPlan& plan, bool commit);
-    // Publishes a moved path [0, n) and leaves what is already there untouched; new
-    // entries take now - age as their access time. Slots not taken go to `unused`.
+    // Adopt only missing entries. Nonzero restore_now defers LRU ordering.
     InsertResult adopt(const uint64_t* hashes, int n, const MovedPath& p,
-                       std::vector<int32_t> unused[NUM_COMPONENT_TYPES], uint64_t generation);
+                       std::vector<int32_t> unused[NUM_COMPONENT_TYPES], uint64_t generation,
+                       uint64_t restore_now = 0);
 
     std::vector<NodeBoundary> get_node_boundaries(const uint64_t* hashes, int n);
 
@@ -239,12 +229,12 @@ public:
     // Every node holding blocks, i.e. what this tree has routes for in the RHT.
     std::vector<NodeHead> node_heads();
 
-    // Copies every node into `img`, which must be new (no records, not finished), as one
-    // record each in DFS preorder; ages are taken against one now_ts(). The caller fills the
-    // header with img.finish() after this returns, without the lock. While the read lock is not
-    // available, `give_up` is called every 100 ms; without one it waits indefinitely. Throws
-    // std::system_error when taking the lock fails other than by timing out.
-    CheckpointExport export_checkpoint(persist::CheckpointImage& img,
+    // Prefault the image and DFS buffers before locking.
+    CheckpointExport prepare_export(persist::CheckpointBuilder& img, ExportWorkspace& work) const;
+
+    // Export in DFS preorder under one read lock. Call img.complete() after success.
+    // Poll give_up every 100 ms if set. Non-timeout lock errors throw std::system_error.
+    CheckpointExport export_checkpoint(persist::CheckpointBuilder& img, ExportWorkspace work,
                                        const std::function<bool()>& give_up = {});
 
     // Stats
@@ -286,7 +276,7 @@ public:
 
 private:
     friend class RadixServer;
-    void unlink_name();   // retire this instance's name without unmapping outstanding references
+    void unlink_name();   // keep existing mappings valid
 
     friend class HealthAuditor;
     friend class TreeDumper;
@@ -306,7 +296,7 @@ private:
                              const int32_t* ext_slots, int ext_num_slots,
                              int start, bool auto_recycle,
                              const uint64_t* ts = nullptr,
-                             const uint64_t* generation = nullptr);
+                             const uint64_t* generation = nullptr, bool defer_lru = false);
 
     void* base_ = nullptr;
     size_t size_ = 0;
@@ -402,15 +392,6 @@ private:
     pthread_rwlock_t* rwlock() const;
     void lru_lock();
     void lru_unlock();
-
-    // DFS stack entry of export_checkpoint(): a node, its parent's record index and node id.
-    struct ExportFrame {
-        uint32_t id, parent_record, parent_node;
-    };
-    // The part of export_checkpoint() that holds the read lock.
-    CheckpointExport export_locked(persist::CheckpointImage& img, std::vector<ExportFrame>& stack,
-                                   std::vector<uint64_t>& visited,
-                                   const std::function<bool()>& give_up);
 
     QueryInternalDetail query_internal(const uint64_t* hashes, int n, uint64_t ts,
                                        bool touch = true);

@@ -19,8 +19,7 @@ namespace {
 
 enum class Mode { IF_PRESENT, SHARED, EXCLUSIVE };
 
-// With fs.protected_regular, O_CREAT on another user's file in sticky /dev/shm fails
-// with EACCES, so only a missing file is opened with O_CREAT.
+// fs.protected_regular can reject O_CREAT on existing files in /dev/shm.
 int open_lock(const std::string& path, bool create, int& fd) {
     const int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
     for (;;) {
@@ -40,12 +39,12 @@ std::string lock_path(const std::string& region) {
     return "/dev/shm/" + stem + ".lock";
 }
 
-// Returns -1 only for IF_PRESENT when the file does not exist.
+// Only IF_PRESENT returns -1 for a missing file.
 int acquire(const std::string& region, Mode mode, double wait_s, const std::atomic<bool>* cancel) {
     const std::string path = lock_path(region);
     if (!std::isfinite(wait_s) || wait_s < 0)
         throw std::invalid_argument("persist_fence_wait_s must be finite and nonnegative");
-    // Unlike the region this inode must survive every restart.
+    // Keep the lock inode across restarts.
     sys::FdCloser file{-1};
     if (int e = open_lock(path, mode != Mode::IF_PRESENT, file.fd)) {
         if (e == ENOENT && mode == Mode::IF_PRESENT) return -1;

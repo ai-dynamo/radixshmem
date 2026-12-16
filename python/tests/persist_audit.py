@@ -1,12 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Checks a restored index against the checkpoint it came from and the storage of persist_client.
+"""Verify recovery independently from checkpoint bytes and slot metadata.
 
-A block is (kind, slot, path). path holds the hashes from the root through the block, or through
-the end of its node for a Mamba state, so a block restored under another parent does not match.
-The checkpoint is decoded here from the file format, and the expected restore follows the slot
-meta rules of the design (6.4 step 4) independently of C++.
+Each block includes its full hash path to detect restoration under the wrong parent.
 """
 
 import os
@@ -16,15 +13,23 @@ from collections import Counter
 import numpy as np
 
 from radixshmem import COMPONENT_MASK_FULL, COMPONENT_MASK_MAMBA, COMPONENT_MASK_SWA
-from radixshmem.persist import SlotMetaWriter
-from persist_client import FULL, SWA, MAMBA, SIZE, payload
-from test_persist_checkpoint import ROOT, crc32c
+from persist_client import FULL, SWA, MAMBA, SIZE, payload, slot_hashes
 
+ROOT = 0xFFFFFFFF
 ALL = COMPONENT_MASK_FULL | COMPONENT_MASK_SWA | COMPONENT_MASK_MAMBA
 
 
+def crc32c(data: bytes) -> int:
+    crc = 0xFFFFFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0x82F63B78 if crc & 1 else 0)
+    return crc ^ 0xFFFFFFFF
+
+
 def decode(data: bytes):
-    """(checkpoint_seq, index_id, records); a record is (parent, hashes, full, swa, mamba)."""
+    """Decode the checkpoint sequence, index ID and records."""
     (magic, _, header_len, records_len, _, seq, index_id, nodes, total, _,
      _) = struct.unpack_from("<8sIIQQQ64sQQII", data)
     assert magic == b"RSCKPT01" and len(data) == header_len + records_len + 4
@@ -42,7 +47,7 @@ def decode(data: bytes):
 
 
 def _paths(records):
-    """For each record: (path through its last block, depth of its first block)."""
+    """Pair each record's full path with its starting depth."""
     out = []
     for parent, hashes, *_ in records:
         base = out[parent][0] if parent != ROOT else ()
@@ -61,26 +66,25 @@ def blocks(records):
 
 
 def expected(records, meta_path):
-    """(kept, mismatched): the blocks a restore keeps under the slot meta file as it is now, and
-    per pool the blocks dropped for their own meta entry rather than with a cut node or parent."""
-    w = SlotMetaWriter(meta_path)
+    """Return retained blocks and direct metadata mismatch counts per pool."""
+    meta = slot_hashes(meta_path)
     whole, out, mismatched = [], [], [0, 0, 0]
     for (path, at), (parent, hashes, full, swa, mamba) in zip(_paths(records), records):
         kept = 0
         if parent == ROOT or whole[parent]:
-            while kept < len(hashes) and hashes[kept] and w.read(FULL, full[kept]) == hashes[kept]:
+            while kept < len(hashes) and hashes[kept] and meta[FULL, full[kept]] == hashes[kept]:
                 kept += 1
             mismatched[0] += kept < len(hashes)
         whole.append(kept == len(hashes))
         out += [(FULL, full[i], path[:at + i + 1]) for i in range(kept)]
         for i in range(kept):
             if swa[i] >= 0:
-                if w.read(SWA, swa[i]) == hashes[i]:
+                if meta[SWA, swa[i]] == hashes[i]:
                     out.append((SWA, swa[i], path[:at + i + 1]))
                 else:
                     mismatched[1] += 1
         if mamba >= 0 and whole[-1]:
-            if w.read(MAMBA, mamba) == hashes[-1]:
+            if meta[MAMBA, mamba] == hashes[-1]:
                 out.append((MAMBA, mamba, path))
             else:
                 mismatched[2] += 1
@@ -93,20 +97,19 @@ def per_pool(found):
 
 
 def bad_blocks(storage, found):
-    """The blocks whose meta entry or bytes are not those of their hash."""
-    w = SlotMetaWriter(storage.meta)
+    """Find blocks with stale metadata or incorrect bytes."""
+    meta = slot_hashes(storage.meta)
     bad = []
     with storage.data.open("rb") as f:
         for kind, slot, path in found:
             data = os.pread(f.fileno(), SIZE, storage.offset(kind, slot))
-            if w.read(kind, slot) != path[-1] or data != payload(kind, path[-1]):
+            if meta[kind, slot] != path[-1] or data != payload(kind, path[-1]):
                 bad.append((kind, slot, path[-1]))
     return bad
 
 
 def check_tree(client, found):
-    """The live tree holds exactly `found`. Queries read back the slot of every FULL block, of
-    every SWA cell in a complete window and of every Mamba state."""
+    """Check live pool counts and queryable slots against the expected paths."""
     assert len({(k, s) for k, s, _ in found}) == len(found), "a slot is used twice"
     slot = {(k, p): s for k, s, p in found}
     assert len(slot) == len(found), "a path is held twice in one pool"

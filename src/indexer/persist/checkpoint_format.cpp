@@ -14,12 +14,12 @@
 namespace radixshmem::persist {
 namespace {
 
-uint32_t rd32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
-int32_t  rdi32(const uint8_t* p) { int32_t v; std::memcpy(&v, p, 4); return v; }
-uint64_t rd64(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); return v; }
-void wr32(uint8_t* p, uint32_t v) { std::memcpy(p, &v, 4); }
-void wri32(uint8_t* p, int32_t v) { std::memcpy(p, &v, 4); }
-void wr64(uint8_t* p, uint64_t v) { std::memcpy(p, &v, 8); }
+template <class T>
+T read_value(const uint8_t* p) {
+    T value;
+    std::memcpy(&value, p, sizeof(value));
+    return value;
+}
 
 std::string fmt(const char* f, ...) __attribute__((format(printf, 1, 2)));
 std::string fmt(const char* f, ...) {
@@ -71,157 +71,138 @@ uint8_t* ByteBuffer::grow(size_t n) {
     return p;
 }
 
-CheckpointImage::CheckpointImage(size_t geometry_len)
+CheckpointBuilder::CheckpointBuilder(size_t geometry_len)
     : geometry_len_(geometry_len), header_len_(ckpt_header_len(geometry_len)) {
     if (geometry_len > CKPT_MAX_GEOMETRY)
         throw std::invalid_argument("checkpoint geometry is larger than 1 MiB");
     if (buf_.grow(header_len_) == nullptr) throw std::bad_alloc();
 }
 
-bool CheckpointImage::reserve(uint64_t nodes, uint64_t blocks) {
-    if (!buf_.reserve(header_len_ + CKPT_RECORD_HEAD * nodes + 16 * blocks + CKPT_TRAILER))
+bool CheckpointBuilder::reserve(uint64_t nodes, uint64_t blocks) {
+    if (!buf_.reserve(header_len_ + sizeof(CkptRecordHeader) * nodes + 16 * blocks + sizeof(uint32_t)))
         return false;
     buf_.touch_spare();
     return true;
 }
 
-uint8_t* CheckpointImage::add_record(uint32_t parent_index, uint32_t num_blocks, uint64_t age_ns,
-                                     int32_t mamba_slot) {
+uint8_t* CheckpointBuilder::add_record(uint32_t parent_index, uint32_t num_blocks, uint64_t age_ns,
+                                       int32_t mamba_slot) {
     uint8_t* rec = buf_.grow(ckpt_record_len(num_blocks));
     if (rec == nullptr) throw std::bad_alloc();
-    wr32(rec + CKPT_REC_OFF_PARENT, parent_index);
-    wr32(rec + CKPT_REC_OFF_NUM_BLOCKS, num_blocks);
-    wr64(rec + CKPT_REC_OFF_AGE, age_ns);
-    wri32(rec + CKPT_REC_OFF_MAMBA, mamba_slot);
-    wr32(rec + CKPT_REC_OFF_RESERVED, 0);
+    const CkptRecordHeader h{parent_index, num_blocks, age_ns, mamba_slot, 0};
+    std::memcpy(rec, &h, sizeof(h));
     nodes_++;
     blocks_ += num_blocks;
-    return rec + CKPT_RECORD_HEAD;
+    return rec + sizeof(h);
 }
 
-void CheckpointImage::finish(const CkptMeta& meta) {
-    if (finished_) throw std::invalid_argument("checkpoint image already finished");
+void CheckpointBuilder::complete(const CkptMeta& meta) {
+    if (complete_) throw std::invalid_argument("checkpoint already complete");
     if (meta.geometry.size() != geometry_len_)
         throw std::invalid_argument("checkpoint geometry length differs from the constructor's");
-    uint8_t* h = buf_.data();
-    std::memset(h, 0, header_len_);
-    std::memcpy(h, CKPT_MAGIC, sizeof(CKPT_MAGIC));
-    wr32(h + CKPT_OFF_VERSION, CKPT_FORMAT_VERSION);
-    wr32(h + CKPT_OFF_HEADER_LEN, header_len_);
-    wr64(h + CKPT_OFF_RECORDS_LEN, buf_.size() - header_len_);
-    wr64(h + CKPT_OFF_CREATED_MS, meta.created_ms);
-    wr64(h + CKPT_OFF_SEQ, meta.checkpoint_seq);
-    std::memcpy(h + CKPT_OFF_INDEX_ID, meta.index_id.data(),
-                std::min<size_t>(meta.index_id.size(), CKPT_INDEX_ID_LEN - 1));
-    wr64(h + CKPT_OFF_NODE_COUNT, nodes_);
-    wr64(h + CKPT_OFF_BLOCK_COUNT, blocks_);
-    wr32(h + CKPT_OFF_GEOMETRY_LEN, (uint32_t)geometry_len_);
-    if (geometry_len_) std::memcpy(h + CKPT_FIXED_HEADER, meta.geometry.data(), geometry_len_);
+    CkptDiskHeader h{};
+    std::memcpy(h.magic, CKPT_MAGIC, sizeof(h.magic));
+    h.format_version = CKPT_FORMAT_VERSION;
+    h.header_len = header_len_;
+    h.records_len = buf_.size() - header_len_;
+    h.created_ms = meta.created_ms;
+    h.checkpoint_seq = meta.checkpoint_seq;
+    std::memcpy(h.index_id, meta.index_id.data(), std::min(meta.index_id.size(), sizeof(h.index_id) - 1));
+    h.node_count = nodes_;
+    h.block_count = blocks_;
+    h.geometry_len = (uint32_t)geometry_len_;
+
+    std::memcpy(buf_.data(), &h, sizeof(h));
+    uint8_t* geometry = buf_.data() + sizeof(h);
+    std::memcpy(geometry, meta.geometry.data(), geometry_len_);
+    std::memset(geometry + geometry_len_, 0, header_len_ - sizeof(h) - geometry_len_);
     const uint32_t crc = crc32c(0, buf_.data(), buf_.size());
-    uint8_t* t = buf_.grow(CKPT_TRAILER);
-    if (t == nullptr) throw std::bad_alloc();
-    wr32(t, crc);
-    finished_ = true;
+    uint8_t* trailer = buf_.grow(sizeof(crc));
+    if (trailer == nullptr) throw std::bad_alloc();
+    std::memcpy(trailer, &crc, sizeof(crc));
+    complete_ = true;
 }
 
-std::string check_magic_and_size(const uint8_t* p, size_t avail, uint64_t file_size) {
-    if (file_size < CKPT_OFF_HEADER_LEN || avail < CKPT_OFF_HEADER_LEN)
+std::string check_magic_and_size(const CkptDiskHeader& h, uint64_t file_size) {
+    if (file_size < offsetof(CkptDiskHeader, header_len))
         return "file is shorter than magic and format_version";
-    if (std::memcmp(p, CKPT_MAGIC, sizeof(CKPT_MAGIC)) != 0) return "bad magic";
-    const uint32_t ver = rd32(p + CKPT_OFF_VERSION);
-    if (ver != CKPT_FORMAT_VERSION) return fmt("unknown format_version %u", ver);
-    if (file_size < CKPT_SIZE_FIELDS_END || avail < CKPT_SIZE_FIELDS_END)
+    if (std::memcmp(h.magic, CKPT_MAGIC, sizeof(h.magic)) != 0) return "bad magic";
+    if (h.format_version != CKPT_FORMAT_VERSION) return fmt("unknown format_version %u", h.format_version);
+    if (file_size < offsetof(CkptDiskHeader, created_ms))
         return "file is shorter than header_len and records_len";
-    const uint64_t header_len = rd32(p + CKPT_OFF_HEADER_LEN);
-    const uint64_t records_len = rd64(p + CKPT_OFF_RECORDS_LEN);
-    if (header_len > file_size || records_len > file_size ||
-        header_len + records_len + CKPT_TRAILER != file_size)
-        return fmt("file size %llu is not header_len %llu + records_len %llu + 4",
-                   (unsigned long long)file_size, (unsigned long long)header_len,
-                   (unsigned long long)records_len);
+    if (h.header_len > file_size || h.records_len > file_size ||
+        h.header_len + h.records_len + sizeof(uint32_t) != file_size)
+        return fmt("file size %llu is not header_len %u + records_len %llu + 4",
+                   (unsigned long long)file_size, h.header_len, (unsigned long long)h.records_len);
     return "";
 }
 
-LoadedCheckpoint& LoadedCheckpoint::operator=(LoadedCheckpoint&& o) noexcept {
+CheckpointReader& CheckpointReader::operator=(CheckpointReader&& o) noexcept {
     if (this == &o) return *this;
     file_ = std::move(o.file_);
-    hdr_ = std::move(o.hdr_);
-    o.hdr_ = CkptHeader();
-    geometry_len_ = std::exchange(o.geometry_len_, 0);
-    parsed_ = std::exchange(o.parsed_, false);
+    hdr_ = std::exchange(o.hdr_, {});
     structure_ok_ = std::exchange(o.structure_ok_, false);
-    offsets_ = std::move(o.offsets_);
-    o.offsets_.clear();
-    for (int k = 0; k < NUM_COMPONENT_TYPES; k++) {
-        used_[k] = std::move(o.used_[k]);
-        o.used_[k].clear();
-        limit_[k] = std::exchange(o.limit_[k], 0);
-    }
+    offsets_ = std::exchange(o.offsets_, {});
+    used_count_ = std::exchange(o.used_count_, {});
+    limit_ = std::exchange(o.limit_, {});
     return *this;
 }
 
-std::string LoadedCheckpoint::parse(ByteBuffer file) {
-    *this = LoadedCheckpoint();
+std::string CheckpointReader::parse(ByteBuffer file) {
+    *this = CheckpointReader();
     const uint8_t* p = file.data();
-    const uint64_t size = file.size();
-    std::string why = check_magic_and_size(p, size, size);
+    const size_t size = file.size();
+    CkptDiskHeader h{};
+    if (size) std::memcpy(&h, p, std::min(size, sizeof(h)));
+    std::string why = check_magic_and_size(h, size);
     if (!why.empty()) return why;
-    if (crc32c(0, p, size - CKPT_TRAILER) != rd32(p + size - CKPT_TRAILER))
-        return "crc32c mismatch";
+    const size_t body = size - sizeof(uint32_t);
+    if (crc32c(0, p, body) != read_value<uint32_t>(p + body)) return "crc32c mismatch";
 
-    // Header fields are trusted only from here on.
-    const uint32_t header_len = rd32(p + CKPT_OFF_HEADER_LEN);
-    if (header_len < CKPT_FIXED_HEADER || header_len % 8 != 0)
-        return fmt("bad header_len %u", header_len);
-    const uint32_t glen = rd32(p + CKPT_OFF_GEOMETRY_LEN);
-    if (glen > header_len - CKPT_FIXED_HEADER || ckpt_header_len(glen) != header_len)
-        return fmt("geometry_json_len %u does not fit header_len %u", glen, header_len);
-    if (rd32(p + CKPT_OFF_RESERVED) != 0) return "reserved header field is not 0";
-    for (uint32_t i = CKPT_FIXED_HEADER + glen; i < header_len; i++)
+    if (h.header_len < sizeof(h) || h.header_len % 8 != 0)
+        return fmt("bad header_len %u", h.header_len);
+    if (h.geometry_len > h.header_len - sizeof(h) || ckpt_header_len(h.geometry_len) != h.header_len)
+        return fmt("geometry_json_len %u does not fit header_len %u", h.geometry_len, h.header_len);
+    if (h.reserved != 0) return "reserved header field is not 0";
+    for (size_t i = sizeof(h) + h.geometry_len; i < h.header_len; i++)
         if (p[i] != 0) return "header padding is not 0";
-    CkptHeader h;
-    h.format_version = CKPT_FORMAT_VERSION;
-    h.header_len = header_len;
-    h.records_len = rd64(p + CKPT_OFF_RECORDS_LEN);
-    h.created_ms = rd64(p + CKPT_OFF_CREATED_MS);
-    h.checkpoint_seq = rd64(p + CKPT_OFF_SEQ);
-    const char* id = reinterpret_cast<const char*>(p + CKPT_OFF_INDEX_ID);
-    h.index_id.assign(id, strnlen(id, CKPT_INDEX_ID_LEN));
-    h.node_count = rd64(p + CKPT_OFF_NODE_COUNT);
-    h.block_count = rd64(p + CKPT_OFF_BLOCK_COUNT);
     if (h.node_count >= CKPT_ROOT_PARENT)
         return fmt("node_count %llu does not fit a u32 parent_index",
                    (unsigned long long)h.node_count);
-    if (h.node_count > h.records_len / CKPT_RECORD_HEAD)
+    if (h.node_count > h.records_len / sizeof(CkptRecordHeader))
         return fmt("records_len %llu is too small for node_count %llu",
                    (unsigned long long)h.records_len, (unsigned long long)h.node_count);
 
+    hdr_.format_version = h.format_version;
+    hdr_.header_len = h.header_len;
+    hdr_.records_len = h.records_len;
+    hdr_.created_ms = h.created_ms;
+    hdr_.checkpoint_seq = h.checkpoint_seq;
+    hdr_.index_id.assign(h.index_id, strnlen(h.index_id, sizeof(h.index_id)));
+    hdr_.node_count = h.node_count;
+    hdr_.block_count = h.block_count;
+    hdr_.geometry_len = h.geometry_len;
     file_ = std::move(file);
-    hdr_ = std::move(h);
-    geometry_len_ = glen;
-    parsed_ = true;
     return "";
 }
 
-std::string LoadedCheckpoint::check_structure(uint32_t full_slots, uint32_t swa_slots,
+std::string CheckpointReader::check_structure(uint32_t full_slots, uint32_t swa_slots,
                                               uint32_t mamba_slots) {
     structure_ok_ = false;
     offsets_.clear();
-    for (auto& u : used_) u.clear();
-    for (auto& l : limit_) l = 0;
-    if (!parsed_) return "checkpoint is not parsed";
+    used_count_ = {};
+    limit_ = {};
+    if (!parsed()) return "checkpoint is not parsed";
     auto fail = [&](std::string why) {
         offsets_.clear();
-        for (auto& u : used_) u.clear();
         return why;
     };
-    const uint32_t limit[NUM_COMPONENT_TYPES] = {full_slots, swa_slots, mamba_slots};
+    const std::array<uint32_t, NUM_COMPONENT_TYPES> limit{full_slots, swa_slots, mamba_slots};
+    std::array<uint64_t, NUM_COMPONENT_TYPES> counts{};
     std::vector<uint64_t> seen[NUM_COMPONENT_TYPES];
     for (int k = 0; k < NUM_COMPONENT_TYPES; k++) seen[k].assign((limit[k] + 63ull) / 64, 0);
-    offsets_.reserve(hdr_.node_count);   // parse() bounded it by records_len / 24
-    used_[(int)ComponentType::FULL].reserve(std::min(hdr_.block_count, hdr_.records_len / 16));
+    offsets_.reserve(hdr_.node_count);
 
-    // Range and uniqueness of one slot; "" when it is fine.
     auto take = [&](ComponentType c, int32_t s, uint64_t r) -> std::string {
         const int k = (int)c;
         if (s < 0 || (uint32_t)s >= limit[k])
@@ -230,7 +211,7 @@ std::string LoadedCheckpoint::check_structure(uint32_t full_slots, uint32_t swa_
         if (test_and_set(seen[k], (uint32_t)s))
             return fmt("record %llu: %s slot %d appears twice", (unsigned long long)r,
                        component_type_name(c), s);
-        used_[k].push_back(s);
+        ++counts[k];
         return "";
     };
 
@@ -243,33 +224,31 @@ std::string LoadedCheckpoint::check_structure(uint32_t full_slots, uint32_t swa_
         if (r >= hdr_.node_count)
             return fail(fmt("records hold more than node_count %llu",
                             (unsigned long long)hdr_.node_count));
-        if (end - pos < CKPT_RECORD_HEAD)
+        if (end - pos < sizeof(CkptRecordHeader))
             return fail(fmt("record %llu: head crosses the end of the records", rn));
-        const uint8_t* rec = base + pos;
-        const uint32_t parent = rd32(rec + CKPT_REC_OFF_PARENT);
-        const uint32_t n = rd32(rec + CKPT_REC_OFF_NUM_BLOCKS);
-        const int32_t mamba = rdi32(rec + CKPT_REC_OFF_MAMBA);
+        const auto h = read_value<CkptRecordHeader>(base + pos);
+        const uint32_t n = h.num_blocks;
         if (n == 0) return fail(fmt("record %llu: num_blocks is 0", rn));
-        if (rd32(rec + CKPT_REC_OFF_RESERVED) != 0)
-            return fail(fmt("record %llu: reserved is not 0", rn));
-        if ((end - pos - CKPT_RECORD_HEAD) / 16 < n)
+        if (h.reserved != 0) return fail(fmt("record %llu: reserved is not 0", rn));
+        if (ckpt_record_len(n) > end - pos)
             return fail(fmt("record %llu: crosses the end of the records", rn));
-        if (parent != CKPT_ROOT_PARENT && parent >= r)
-            return fail(fmt("record %llu: parent_index %u is not an earlier record", rn, parent));
-        const uint8_t* full = rec + CKPT_RECORD_HEAD + 8ull * n;
-        const uint8_t* swa = rec + CKPT_RECORD_HEAD + 12ull * n;
+        if (h.parent_index != CKPT_ROOT_PARENT && h.parent_index >= r)
+            return fail(fmt("record %llu: parent_index %u is not an earlier record", rn, h.parent_index));
+        const uint8_t* tail = base + pos + sizeof(h);
+        const uint8_t* full = tail + 8ull * n;
+        const uint8_t* swa = tail + 12ull * n;
         for (uint32_t i = 0; i < n; i++) {
-            std::string why = take(ComponentType::FULL, rdi32(full + 4ull * i), r);
+            std::string why = take(ComponentType::FULL, read_value<int32_t>(full + 4ull * i), r);
             if (!why.empty()) return fail(std::move(why));
         }
         for (uint32_t i = 0; i < n; i++) {
-            const int32_t s = rdi32(swa + 4ull * i);
+            const int32_t s = read_value<int32_t>(swa + 4ull * i);
             if (s == INVALID_COMPONENT_SLOT) continue;
             std::string why = take(ComponentType::SWA, s, r);
             if (!why.empty()) return fail(std::move(why));
         }
-        if (mamba != INVALID_COMPONENT_SLOT) {
-            std::string why = take(ComponentType::MAMBA, mamba, r);
+        if (h.mamba_slot != INVALID_COMPONENT_SLOT) {
+            std::string why = take(ComponentType::MAMBA, h.mamba_slot, r);
             if (!why.empty()) return fail(std::move(why));
         }
         offsets_.push_back(pos);
@@ -282,29 +261,29 @@ std::string LoadedCheckpoint::check_structure(uint32_t full_slots, uint32_t swa_
     if (blocks != hdr_.block_count)
         return fail(fmt("block_count is %llu but the records hold %llu",
                         (unsigned long long)hdr_.block_count, (unsigned long long)blocks));
-    for (int k = 0; k < NUM_COMPONENT_TYPES; k++) limit_[k] = limit[k];
+    used_count_ = counts;
+    limit_ = limit;
     structure_ok_ = true;
     return "";
 }
 
-uint32_t LoadedCheckpoint::file_crc32c() const {
-    return parsed_ ? rd32(file_.data() + file_.size() - CKPT_TRAILER) : 0;
+uint32_t CheckpointReader::file_crc32c() const {
+    return parsed() ? read_value<uint32_t>(file_.data() + file_.size() - sizeof(uint32_t)) : 0;
 }
 
-std::string_view LoadedCheckpoint::geometry() const {
-    if (!parsed_) return {};
-    return {reinterpret_cast<const char*>(file_.data() + CKPT_FIXED_HEADER), geometry_len_};
+std::string_view CheckpointReader::geometry() const {
+    if (!parsed()) return {};
+    return {reinterpret_cast<const char*>(file_.data() + sizeof(CkptDiskHeader)), hdr_.geometry_len};
 }
 
-CkptRecord LoadedCheckpoint::record(size_t i) const {
+CkptRecord CheckpointReader::record(size_t i) const {
     const uint8_t* rec = file_.data() + offsets_.at(i);
-    const uint32_t n = rd32(rec + CKPT_REC_OFF_NUM_BLOCKS);
-    // Records start 8-aligned in a 16-aligned buffer, so the lanes are aligned for their types.
-    return CkptRecord{rd32(rec + CKPT_REC_OFF_PARENT), n, rd64(rec + CKPT_REC_OFF_AGE),
-                      rdi32(rec + CKPT_REC_OFF_MAMBA),
-                      reinterpret_cast<const uint64_t*>(rec + CKPT_RECORD_HEAD),
-                      reinterpret_cast<const int32_t*>(rec + CKPT_RECORD_HEAD + 8ull * n),
-                      reinterpret_cast<const int32_t*>(rec + CKPT_RECORD_HEAD + 12ull * n)};
+    const auto h = read_value<CkptRecordHeader>(rec);
+    const uint8_t* tail = rec + sizeof(h);
+    return CkptRecord{h.parent_index, h.num_blocks, h.age_ns, h.mamba_slot,
+                      reinterpret_cast<const uint64_t*>(tail),
+                      reinterpret_cast<const int32_t*>(tail + 8ull * h.num_blocks),
+                      reinterpret_cast<const int32_t*>(tail + 12ull * h.num_blocks)};
 }
 
 } // namespace radixshmem::persist

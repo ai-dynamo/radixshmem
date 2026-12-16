@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-// RadixShmemTree::export_checkpoint(): the tree's nodes as checkpoint records, copied under the read lock.
+#include "export.hpp"
 
-#include "radix_tree.h"
 #include "checkpoint_format.hpp"
 #include "failpoint.hpp"
+#include "radix_tree.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -16,20 +16,18 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
-#include <vector>
+#include <utility>
 
 namespace radixshmem {
 
-using persist::CheckpointImage;
+using persist::CheckpointBuilder;
 using Status = CheckpointExport::Status;
 
 namespace {
 
 constexpr long kLockPollNs = 100'000'000;
 
-// Waits for the read lock in 100 ms steps; false when `give_up` returns true after one.
-// timedrdlock, not clockrdlock (glibc 2.30), for the manylinux_2_28 wheels; a wall-clock jump
-// only changes the length of one step.
+// manylinux_2_28 lacks clockrdlock. Recompute the wall-clock deadline each poll.
 bool read_lock_polling(pthread_rwlock_t* rw, const std::function<bool()>& give_up) {
     for (;;) {
         timespec until;
@@ -47,7 +45,7 @@ bool read_lock_polling(pthread_rwlock_t* rw, const std::function<bool()>& give_u
     }
 }
 
-// Takes over a held read lock; releases it on every return, and when a growing image throws.
+// Adopts an already held read lock.
 class ReadLockGuard {
 public:
     explicit ReadLockGuard(RadixShmemTree& t) : t_(t) {}
@@ -70,34 +68,37 @@ CheckpointExport bad_node(uint32_t id, const char* what) {
     return failed(Status::BAD_TREE, "node " + std::to_string(id) + " " + what);
 }
 
+void require_new_image(const CheckpointBuilder& img) {
+    if (img.is_complete() || img.node_count() != 0)
+        throw std::invalid_argument("export_checkpoint: the image is not new");
+}
+
 } // namespace
 
-CheckpointExport RadixShmemTree::export_checkpoint(CheckpointImage& img,
-                                                   const std::function<bool()>& give_up) {
-    if (img.finished() || img.node_count() != 0)
-        throw std::invalid_argument("export_checkpoint: the image is not new");
-    // Sized before the lock; the slack covers inserts that finish before it is taken.
+CheckpointExport RadixShmemTree::prepare_export(CheckpointBuilder& img, ExportWorkspace& work) const try {
+    require_new_image(img);
+    work.visited.clear();
+    // Allow for inserts before the read lock.
     uint64_t nodes = nodes_.size(), blocks = total_blocks();
     nodes += nodes / 8 + 16;
     blocks += blocks / 8 + 64;
-    std::vector<ExportFrame> stack;
-    std::vector<uint64_t> visited;
-    try {
-        // Every page is written here, so the copy under the lock does not page-fault.
-        if (!img.reserve(nodes, blocks))
-            return failed(Status::NO_MEMORY, "cannot reserve the checkpoint image");
-        stack.resize(nodes);
-        stack.clear();
-        visited.assign((header()->node_pool_capacity + 63ull) / 64, 0);
-        return export_locked(img, stack, visited, give_up);
-    } catch (const std::bad_alloc&) {
-        return failed(Status::NO_MEMORY, "out of memory while exporting");
-    }
+    if (!img.reserve(nodes, blocks))
+        return failed(Status::NO_MEMORY, "cannot reserve the checkpoint image");
+    work.stack.resize(nodes);
+    work.stack.clear();
+    work.visited.assign((node_pool_capacity() + 63ull) / 64, 0);
+    return {};
+} catch (const std::bad_alloc&) {
+    return failed(Status::NO_MEMORY, "out of memory while preparing export");
 }
 
-CheckpointExport RadixShmemTree::export_locked(CheckpointImage& img, std::vector<ExportFrame>& stack,
-                                               std::vector<uint64_t>& visited,
-                                               const std::function<bool()>& give_up) {
+CheckpointExport RadixShmemTree::export_checkpoint(CheckpointBuilder& img, ExportWorkspace work,
+                                                   const std::function<bool()>& give_up) try {
+    require_new_image(img);
+    if (work.visited.size() * 64 < node_pool_capacity())
+        throw std::invalid_argument("export_checkpoint: workspace is not prepared for this tree");
+    auto& stack = work.stack;
+    auto& visited = work.visited;
     if (!read_lock_polling(rwlock(), give_up))
         return failed(Status::GAVE_UP, "gave up waiting for the read lock");
     ReadLockGuard lock(*this);
@@ -116,13 +117,12 @@ CheckpointExport RadixShmemTree::export_locked(CheckpointImage& img, std::vector
             nodes_.get(id), [&](uint32_t c) { stack.push_back({c, record, id}); });
     };
 
-    // A sound tree passes every check below; they keep a corrupt one from looping or reading
-    // out of bounds while the lock is held, as tree_dump does.
+    // Guard against cycles and out-of-bounds reads in a corrupt tree.
     const uint32_t root = hdr->root_node_id;
     if (root >= capacity) return failed(Status::BAD_TREE, "root id is outside the node pool");
     if (!push_children(root, persist::CKPT_ROOT_PARENT)) return bad_node(root, "has a bad child chain");
     while (!stack.empty()) {
-        const ExportFrame f = stack.back();
+        const auto f = stack.back();
         stack.pop_back();
         if (f.id >= capacity) return bad_node(f.id, "is outside the node pool");
         uint64_t& seen = visited[f.id >> 6];
@@ -139,11 +139,11 @@ CheckpointExport RadixShmemTree::export_locked(CheckpointImage& img, std::vector
 
         const uint64_t index = img.node_count();
         const uint64_t t = nd->last_access_time.load(std::memory_order_relaxed);
-        // A query under a concurrent read lock can touch a node after `now`.
+        // Concurrent readers can set last_access_time after `now`.
         uint8_t* tail = img.add_record(f.parent_record, n, now > t ? now - t : 0,
                                        has_mamba_ ? nd->mamba_checkpoint_slot
                                                   : INVALID_COMPONENT_SLOT);
-        // The DataPool payload has the record tail's layout: hashes, full, then swa lane.
+        // DataPool stores hashes, FULL and optional SWA in record order.
         const auto* lanes = reinterpret_cast<const uint8_t*>(data_.get_hashes(off));
         if (swa_lane) {
             std::memcpy(tail, lanes, 16ull * n);
@@ -155,6 +155,8 @@ CheckpointExport RadixShmemTree::export_locked(CheckpointImage& img, std::vector
     }
     r.locked_ns = now_ts() - now;
     return r;
+} catch (const std::bad_alloc&) {
+    return failed(Status::NO_MEMORY, "out of memory while exporting");
 }
 
 } // namespace radixshmem

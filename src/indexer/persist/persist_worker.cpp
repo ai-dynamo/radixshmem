@@ -43,17 +43,6 @@ void validate(const WorkerConfig& c) {
                                     std::to_string(CKPT_MAX_GEOMETRY) + " bytes");
 }
 
-const char* outcome_name(Outcome o) {
-    switch (o) {
-        case Outcome::SKIPPED:       return "skipped";
-        case Outcome::WRITTEN:       return "written";
-        case Outcome::EXPORT_FAILED: return "export_failed";
-        case Outcome::WRITE_FAILED:  return "write_failed";
-        case Outcome::GAVE_UP:       return "gave_up";
-    }
-    return "?";
-}
-
 PersistWorker::PersistWorker(RadixShmemTree& tree, WorkerConfig cfg)
     : tree_(tree),
       counters_(static_cast<ShmHeader*>(tree.shm_base())->persist),
@@ -90,7 +79,7 @@ void PersistWorker::loop() {
     while (!stopping()) {
         stop_cv_.wait_until(lk, std::min(steady::now() + kResetPoll, due), stopping);
         if (stopping()) break;
-        // Read without the lock: a reset checkpoints the empty tree at once.
+        // A reset bypasses the normal interval.
         const uint64_t g = tree_.reset_generation();
         if (g == gen && steady::now() < due) continue;
         gen = g;
@@ -105,7 +94,7 @@ Attempt PersistWorker::run_once(const std::function<bool()>& give_up) {
     std::lock_guard<std::mutex> g(run_mu_);
     try {
         return run_locked(give_up);
-    } catch (...) {   // the loop and ~RadixServer must not see an exception
+    } catch (...) {   // protect the worker loop and server destructor
         fprintf(stderr, "[radixshmem] checkpoint %s failed: unexpected exception\n", path_.c_str());
         Attempt a;
         a.outcome = Outcome::EXPORT_FAILED;
@@ -122,14 +111,17 @@ void PersistWorker::count_failure(int err) {
 Attempt PersistWorker::run_locked(const std::function<bool()>& give_up) {
     Attempt a;
     const auto* hdr = static_cast<const ShmHeader*>(tree_.shm_base());
-    if (have_saved_ && hdr->mod_count.load(std::memory_order_relaxed) == saved_count_) return a;
+    if (saved_count_ == hdr->mod_count.load(std::memory_order_relaxed)) return a;
 
-    // Fixed buffers: the failure path must not allocate, since it also handles out of memory.
+    // Avoid allocations when reporting out-of-memory errors.
     int err = 0;
     char why[512] = "";
     try {
-        CheckpointImage img(cfg_.geometry.size());
-        a.exp = tree_.export_checkpoint(img, give_up);
+        CheckpointBuilder img(cfg_.geometry.size());
+        ExportWorkspace work;
+        a.exp = tree_.prepare_export(img, work);
+        if (a.exp.status == Status::OK)
+            a.exp = tree_.export_checkpoint(img, std::move(work), give_up);
         switch (a.exp.status) {
             case Status::GAVE_UP:
                 a.outcome = Outcome::GAVE_UP;
@@ -142,11 +134,11 @@ Attempt PersistWorker::run_locked(const std::function<bool()>& give_up) {
                 snprintf(why, sizeof(why), "export: %s", a.exp.reason.c_str());
                 break;
             case Status::OK:
-                // Unchanged under the lock: an evictor round that evicted nothing was in flight.
-                if (have_saved_ && a.exp.mod_count == saved_count_) return a;
+                // A no-op eviction may have rolled back mod_count.
+                if (saved_count_ == a.exp.mod_count) return a;
                 std::string id = cfg_.index_id;
                 if (cfg_.append_reset_generation) id += "." + std::to_string(a.exp.reset_generation);
-                img.finish(CkptMeta{cfg_.geometry, id, wall_ms(), next_seq_});
+                img.complete(CkptMeta{cfg_.geometry, id, wall_ms(), next_seq_});
                 a.io = write_checkpoint(cfg_.dir, cfg_.stem, img.data(), img.size());
                 if (a.io.ok()) {
                     a.outcome = Outcome::WRITTEN;
@@ -181,20 +173,15 @@ Attempt PersistWorker::run_locked(const std::function<bool()>& give_up) {
         fp::hit(fp::AFTER_FAILURE);
         return a;
     }
-    // Only now: a failed write must not make the next period skip.
-    have_saved_ = true;
+    // Update only on success to allow retries.
     saved_count_ = a.exp.mod_count;
     a.seq = next_seq_++;
     const uint64_t streak = counters_.failed_in_row.exchange(0, std::memory_order_relaxed);
     const uint64_t n = counters_.written.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n == 1 || streak != 0) {
-        char after[48] = "";
-        if (streak != 0)
-            snprintf(after, sizeof(after), ", after %llu failures", (unsigned long long)streak);
-        fprintf(stderr, "[radixshmem] checkpoint %s written: %llu nodes, %llu blocks, seq %llu%s\n",
+    if (n == 1 || streak != 0)
+        fprintf(stderr, "[radixshmem] checkpoint %s written: %llu nodes, %llu blocks, seq %llu\n",
                 path_.c_str(), (unsigned long long)a.nodes, (unsigned long long)a.blocks,
-                (unsigned long long)a.seq, after);
-    }
+                (unsigned long long)a.seq);
     return a;
 }
 
@@ -202,34 +189,16 @@ Attempt PersistWorker::final_checkpoint(std::chrono::milliseconds lock_wait) {
     stop();
     const auto until = steady::now() + lock_wait;
     const Attempt a = run_once([until] { return steady::now() >= until; });
-    const char* path = path_.c_str();
-    switch (a.outcome) {
-        case Outcome::WRITTEN:
-            fprintf(stderr, "[radixshmem] final checkpoint %s: %llu nodes, %llu blocks, seq %llu\n",
-                    path, (unsigned long long)a.nodes, (unsigned long long)a.blocks,
-                    (unsigned long long)a.seq);
-            break;
-        case Outcome::SKIPPED:
-            fprintf(stderr, "[radixshmem] final checkpoint %s: no change since the last one\n", path);
-            break;
-        case Outcome::GAVE_UP:
-            fprintf(stderr,
-                    "[radixshmem] final checkpoint %s skipped: the read lock was not free within "
-                    "%lld ms\n",
-                    path, (long long)lock_wait.count());
-            break;
-        case Outcome::EXPORT_FAILED:
-        case Outcome::WRITE_FAILED:
-            fprintf(stderr, "[radixshmem] final checkpoint %s failed; see above\n", path);
-            break;
-    }
+    if (a.outcome == Outcome::GAVE_UP)
+        fprintf(stderr, "[radixshmem] final checkpoint %s timed out waiting %lld ms for the read lock\n",
+                path_.c_str(), (long long)lock_wait.count());
     return a;
 }
 
 bool PersistWorker::saved_count(uint64_t* out) const {
     std::lock_guard<std::mutex> g(run_mu_);
-    if (have_saved_ && out != nullptr) *out = saved_count_;
-    return have_saved_;
+    if (saved_count_ && out) *out = *saved_count_;
+    return saved_count_.has_value();
 }
 
 } // namespace radixshmem::persist

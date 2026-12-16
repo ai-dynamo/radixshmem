@@ -1,13 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-// Checkpoint bindings (load, structure check, quarantine), part of radixshmem._core.
-
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
-#include "checkpoint_file.hpp"
+#include "checkpoint_store.hpp"
 #include "fence.hpp"
 #include "radix_server.h"
 #include "radix_tree.h"
@@ -30,10 +28,9 @@ namespace {
 using SlotIds = py::array_t<int64_t, py::array::c_style>;
 using SlotHashes = py::array_t<uint64_t, py::array::c_style>;
 
-// check_structure() runs without the GIL and rewrites the structure fields, so the mutex orders it
-// against their getters. parse() fixed the header, geometry and size, which need no lock.
+// The mutex protects fields that check_structure() updates without the GIL.
 struct PyCheckpoint {
-    std::shared_ptr<LoadedCheckpoint> ckpt;
+    std::shared_ptr<CheckpointReader> ckpt;
     mutable std::mutex mu;
 };
 
@@ -41,10 +38,9 @@ struct PyLoadResult {
     LoadStatus  status = LoadStatus::ABSENT;
     int         err = 0;
     std::string reason;
-    std::shared_ptr<PyCheckpoint> checkpoint;   // OK only
+    std::shared_ptr<PyCheckpoint> checkpoint;
 };
 
-// Waits for the mutex without the GIL, so a running check_structure() does not stop other threads.
 template <class F>
 auto locked(const PyCheckpoint& c, F f) {
     py::gil_scoped_release nogil;
@@ -52,7 +48,7 @@ auto locked(const PyCheckpoint& c, F f) {
     return f(*c.ckpt);
 }
 
-// index_id is raw bytes from the file and only goes to logs, so invalid UTF-8 is replaced.
+// The log-only index_id may contain invalid UTF-8.
 py::str utf8_lossy(const std::string& s) {
     PyObject* o = PyUnicode_DecodeUTF8(s.data(), (Py_ssize_t)s.size(), "replace");
     if (o == nullptr) throw py::error_already_set();
@@ -62,10 +58,11 @@ py::str utf8_lossy(const std::string& s) {
 } // namespace
 
 void bind_persist(py::module_& m) {
+    m.attr("_failpoints_enabled") = bool(RADIXSHMEM_ENABLE_FAILPOINTS);
+
     py::class_<WriterLock>(m, "WriterLock",
-                           "Shared lock for an I/O process without an index mapping; creates the lock file "
-                           "if it is missing. Verify the allocation's index_id after acquiring, drain writes "
-                           "before release.")
+                           "Shared lock for an I/O process without an index mapping. "
+                           "Drain writes before releasing it.")
         .def(py::init<const std::string&>(), py::arg("index_name"), py::call_guard<py::gil_scoped_release>());
 
     py::enum_<LoadStatus>(m, "CheckpointLoadStatus")
@@ -94,7 +91,7 @@ void bind_persist(py::module_& m) {
         .def_readonly("node_count", &CkptHeader::node_count)
         .def_readonly("block_count", &CkptHeader::block_count);
 
-    py::class_<PyCheckpoint, std::shared_ptr<PyCheckpoint>>(m, "LoadedCheckpoint")
+    py::class_<PyCheckpoint, std::shared_ptr<PyCheckpoint>>(m, "CheckpointReader")
         .def_property_readonly("header", [](const PyCheckpoint& c) { return c.ckpt->header(); })
         .def_property_readonly("geometry", [](const PyCheckpoint& c) {
             const std::string_view g = c.ckpt->geometry();
@@ -102,16 +99,16 @@ void bind_persist(py::module_& m) {
         }, "The geometry bytes stored in the header; C++ does not parse them.")
         .def_property_readonly("file_size", [](const PyCheckpoint& c) { return c.ckpt->file_size(); })
         .def_property_readonly("structure_checked", [](const PyCheckpoint& c) {
-            return locked(c, [](const LoadedCheckpoint& k) { return k.structure_checked(); });
+            return locked(c, [](const CheckpointReader& k) { return k.structure_checked(); });
         })
         .def_property_readonly("num_records", [](const PyCheckpoint& c) {
-            return locked(c, [](const LoadedCheckpoint& k) { return k.num_records(); });
+            return locked(c, [](const CheckpointReader& k) { return k.num_records(); });
         }, "0 until check_structure() passes.")
         .def("check_structure",
              [](PyCheckpoint& c, uint32_t full_slots, uint32_t swa_slots, uint32_t mamba_slots) {
                  py::gil_scoped_release nogil;
                  std::lock_guard<std::mutex> g(c.mu);
-                 // bootstrap may be reading the offsets without the GIL.
+                 // Restore reads these offsets without the mutex.
                  if (c.ckpt.use_count() != 1)
                      throw std::logic_error("checkpoint in use for restore");
                  return c.ckpt->check_structure(full_slots, swa_slots, mamba_slots);
@@ -124,7 +121,7 @@ void bind_persist(py::module_& m) {
         .def_readonly("status", &PyLoadResult::status)
         .def_readonly("errno", &PyLoadResult::err)
         .def_readonly("reason", &PyLoadResult::reason)
-        .def_readonly("checkpoint", &PyLoadResult::checkpoint, "A LoadedCheckpoint when OK, else None.");
+        .def_readonly("checkpoint", &PyLoadResult::checkpoint, "A CheckpointReader when OK, else None.");
 
     m.def("load_checkpoint",
           [](const std::string& dir, const std::string& stem) {
@@ -180,7 +177,7 @@ void bind_persist(py::module_& m) {
           py::call_guard<py::gil_scoped_release>());
     m.def("_cancel_bootstrap", &RadixServer::cancel_bootstrap);
     m.def("_persist_stats", [](const RadixServer& s) {
-        // Avoid a full health audit on every Stats RPC.
+        // Skip the full health audit for Stats.
         const auto& p = static_cast<const ShmHeader*>(s.tree().shm_base())->persist;
         py::dict out;
         out["written"] = p.written.load(std::memory_order_relaxed);
@@ -217,6 +214,5 @@ void bind_persist(py::module_& m) {
         .def("invalidate_all", &SlotMetaWriter::invalidate_all, py::call_guard<py::gil_scoped_release>(),
              "Clear every pool in place after draining writers and before resetting the index.")
         .def("publish", &SlotMetaWriter::publish, py::call_guard<py::gil_scoped_release>())
-        .def("read", &SlotMetaWriter::read, py::call_guard<py::gil_scoped_release>())
         .def("sync", &SlotMetaWriter::sync, py::call_guard<py::gil_scoped_release>());
 }

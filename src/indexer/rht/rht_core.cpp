@@ -400,7 +400,7 @@ bool RhtEngine::write_slot(int shard, uint32_t bucket, uint32_t slot,
         fault(shard, "RHT write", e, t0);
         return false;
     }
-    return true;   // posted, possibly still in flight
+    return true;   // landed only once flush() returns
 }
 
 // Among candidate slots pick the one holding the shortest node (ties random):
@@ -522,21 +522,6 @@ void RhtEngine::flush() {
 }
 
 // ==================== Core operations ====================
-
-// XRC requests a completion only every 16 writes. A synchronous read on
-// the same QP also orders the unsignaled tail. One read per remote shard
-// suffices for the whole snapshot, including all earlier insert batches.
-void RhtEngine::wait_for_writes(const std::vector<RhtInsertEntry>& routes) {
-    if (endpoints_.empty() || routes.empty()) return;
-    std::vector<char> waited(num_shards_, 0);
-    std::vector<RhtSlot> scratch(slots_per_bucket_);
-    for (const auto& route : routes) {
-        const int s = shard_of(route.key);
-        if (!endpoints_[s] || waited[s]) continue;
-        waited[s] = 1;
-        read_bucket(s, bucket_of(route.key), scratch.data());
-    }
-}
 
 void RhtEngine::lookup_batch(const uint64_t* keys, int count,
                              std::vector<RHTValue>* results) {

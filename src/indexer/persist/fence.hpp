@@ -9,16 +9,15 @@
 
 namespace radixshmem::persist {
 
-// Keep this alive until all writes have drained. After fork, only the last close
-// of the shared open file description should release the lock.
+// Hold until writes drain. After fork, the last close releases the lock.
 class WriterLock {
 public:
-    explicit WriterLock(const std::string& region);                 // shared, creates the file
-    // Exclusive, for server bootstrap; creates the file. Setting *cancel ends the wait.
+    explicit WriterLock(const std::string& region);                 // shared, creates if absent
+    // Exclusive bootstrap lock. Setting *cancel interrupts the wait.
     WriterLock(const std::string& region, double wait_s, const std::atomic<bool>* cancel = nullptr);
-    // Shared, for attach: nullptr when no persistent server or WriterLock created the file.
+    // Shared attach lock, or nullptr if absent.
     static std::unique_ptr<WriterLock> if_present(const std::string& region);
-    // An error other than ENOENT counts as present.
+    // Only ENOENT means absent.
     static bool file_exists(const std::string& region);
     ~WriterLock();
     WriterLock(const WriterLock&) = delete;

@@ -57,7 +57,7 @@ struct HealthReport {
     // ---- nodes ----
     uint32_t nodes_reachable = 0;    // root walk
     uint32_t nodes_in_pool   = 0;    // ShmHeader::node_pool_size
-    // ---- checkpoints (ShmHeader::persist; all 0 without persistence) ----
+    // ---- checkpoints ----
     struct Persist {
         uint64_t written                = 0;
         uint64_t failed                 = 0;

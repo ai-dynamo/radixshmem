@@ -71,6 +71,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
             -DENABLE_MOONCAKE=OFF \
+            -DRADIXSHMEM_ENABLE_FAILPOINTS=ON \
             -DRADIXSHMEM_REQUIRE_KV_EVENTS=ON \
             -DPython3_EXECUTABLE="$(command -v python)"
       - name: Build
@@ -86,6 +87,7 @@ jobs:
           /tmp/wheel-venv/bin/pip install dist/radixshmem-*.whl
           cd /tmp
           /tmp/wheel-venv/bin/python -c "import radixshmem; print(radixshmem.build_info())"
+          /tmp/wheel-venv/bin/python -c "from radixshmem import _core; assert not _core._failpoints_enabled"
           /tmp/wheel-venv/bin/radix-server --help > /dev/null
           for so in /tmp/wheel-venv/lib/python3*/site-packages/radixshmem/_*.so; do
             extra=$(nm -D -g --defined-only "$so" | awk '{print $3}' |

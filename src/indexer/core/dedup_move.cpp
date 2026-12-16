@@ -284,15 +284,15 @@ int RadixShmemTree::finish_dedup(DedupPlan& plan, bool commit) {
 
 InsertResult RadixShmemTree::adopt(const uint64_t* hashes, int n, const MovedPath& p,
                                    std::vector<int32_t> unused[NUM_COMPONENT_TYPES],
-                                   uint64_t generation) {
+                                   uint64_t generation, uint64_t restore_now) {
     InsertResult r;
-    const uint64_t now = now_ts();
+    const uint64_t now = restore_now ? restore_now : now_ts();
     auto at = [now](uint64_t age) { return now > age ? now - age : 1; };
     if (!p.full.empty()) {
         std::vector<uint64_t> ts(p.full.size());
         for (size_t i = 0; i < ts.size(); i++) ts[i] = at(p.full_age_ns[i]);
         r = insert_impl(hashes, n, p.full.data(), (int)p.full.size(), p.full_from, false,
-                        ts.data(), &generation);
+                        ts.data(), &generation, restore_now != 0);
         std::vector<int32_t>& u = unused[(int)ComponentType::FULL];
         u.insert(u.end(), r.unused_slots.begin(), r.unused_slots.end());
     }
@@ -305,6 +305,10 @@ InsertResult RadixShmemTree::adopt(const uint64_t* hashes, int n, const MovedPat
         r.error = InsertError::RESET;
         return r;
     }
+    auto link = [&](SlotLru& lru, const MovedCell& c, uint32_t id, uint32_t idx) {
+        if (restore_now) lru.push_tail(c.slot, id, idx, at(c.age_ns));
+        else lru.insert_by_ts(c.slot, id, idx, at(c.age_ns), AUX_LRU_STEPS);
+    };
     for (const MovedCell& c : p.cells) {
         const int k = (int)c.component;
         const bool swa = c.component == ComponentType::SWA;
@@ -327,8 +331,7 @@ InsertResult RadixShmemTree::adopt(const uint64_t* hashes, int n, const MovedPat
             }
             cell = c.slot;
             nodes_.component_state(id)->swa_live_blocks++;
-            swa_lru_.insert_by_ts(c.slot, id, (uint32_t)(c.pos - before), at(c.age_ns),
-                                  AUX_LRU_STEPS);
+            link(swa_lru_, c, id, (uint32_t)(c.pos - before));
             continue;
         }
         if (before + (int)nd->num_blocks > end) {
@@ -345,7 +348,7 @@ InsertResult RadixShmemTree::adopt(const uint64_t* hashes, int n, const MovedPat
             continue;
         }
         nd->mamba_checkpoint_slot = c.slot;
-        mamba_lru_.insert_by_ts(c.slot, id, 0, at(c.age_ns), AUX_LRU_STEPS);
+        link(mamba_lru_, c, id, 0);
     }
     write_unlock();
     return r;

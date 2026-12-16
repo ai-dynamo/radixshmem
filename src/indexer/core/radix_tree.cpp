@@ -243,16 +243,12 @@ ShmLayoutInfo RadixShmemTree::compute_layout(const ShmConfig& config) {
     uint64_t data_metadata  = align_up(buddy_hdr_size + bitmap_bytes + omap_bytes, 16);
     info.data_pool_size = data_metadata + blocks_size;
 
-    // ChainHTEntry follows the u32 buckets and needs 8-byte alignment even for tiny trees.
-    info.ht_bucket_count = next_power_of_2(std::max(2u, config.max_nodes / 2));
+    info.ht_bucket_count = next_power_of_2(
+        config.max_nodes / 2 > 0 ? config.max_nodes / 2 : 1);
     info.ht_entry_capacity = config.max_nodes;
     info.ht_size = (uint64_t)info.ht_bucket_count * sizeof(uint32_t)
                  + (uint64_t)info.ht_entry_capacity * sizeof(ChainHTEntry);
 
-    // Pad the end of the hash table to align the first pool. Each pool then pads its own tail.
-    const uint64_t ht_end = info.header_size + info.node_pool_size + info.component_state_size
-                          + info.data_pool_size + info.ht_size;
-    info.ht_size += align_up(ht_end, alignof(MempoolHeader)) - ht_end;
     info.mempool_size = Mempool::region_bytes(config.max_blocks);
     info.swa_mempool_size = Mempool::region_bytes(config.swa_max_blocks);
     info.mamba_mempool_size = Mempool::region_bytes(config.mamba_max_slots);
@@ -302,7 +298,7 @@ RadixShmemTree RadixShmemTree::create(const std::string& name,
     tree.size_ = layout.total_size;
 
     // ---------- Create shared memory ----------
-    // An old POSIX fallback must not remain attachable if huge pages work this time.
+    // Unlink the old POSIX fallback even when using huge pages.
     if (shm_unlink(name.c_str()) < 0 && errno != ENOENT)
         throw std::system_error(errno, std::generic_category(), "unlink old index " + name);
     bool hugepage_ok = false;
@@ -312,7 +308,7 @@ RadixShmemTree RadixShmemTree::create(const std::string& name,
         std::string hp_path = config.hugepage_path + "/" + base_name;
         if (::unlink(hp_path.c_str()) < 0 && errno != ENOENT)
             throw std::system_error(errno, std::generic_category(), "unlink old index " + hp_path);
-        int fd = ::open(hp_path.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0666);
+        int fd = ::open(hp_path.c_str(), O_CREAT | O_EXCL | O_RDWR, 0666);
         if (fd >= 0) {
             if (ftruncate(fd, tree.size_) == 0) {
                 void* p = mmap(nullptr, tree.size_, PROT_READ | PROT_WRITE,
@@ -356,7 +352,7 @@ RadixShmemTree RadixShmemTree::create(const std::string& name,
     memset(tree.base_, 0, tree.size_);
 
     // ---------- ShmHeader ----------
-    // The magic is written by make_attachable(), so attach() fails until init is complete
+    // magic is written last so attach() won't succeed until init is complete
     ShmHeader* hdr = tree.header();
     hdr->version = SHM_VERSION;
     hdr->node_pool_capacity = config.max_nodes;
@@ -516,7 +512,7 @@ RadixShmemTree RadixShmemTree::create(const std::string& name,
 void RadixShmemTree::make_attachable() {
     if (!base_ || !is_owner_)
         throw std::logic_error("make_attachable: requires an attached owner");
-    // Pair with attach() so the reader sees the restored tree and pool state.
+    // Pairs with the acquire load in attach().
     if (__atomic_load_n(&header()->magic, __ATOMIC_RELAXED) != SHM_MAGIC)
         __atomic_store_n(&header()->magic, SHM_MAGIC, __ATOMIC_RELEASE);
 }
@@ -532,10 +528,35 @@ void RadixShmemTree::rebuild_pool(ComponentType component, const int32_t* ids, s
     pool->rebuild_with_used(ids, num);
 }
 
+void RadixShmemTree::rebuild_lru() {
+    if (!base_ || !is_owner_ || __atomic_load_n(&header()->magic, __ATOMIC_RELAXED) == SHM_MAGIC)
+        throw std::logic_error("rebuild_lru requires an unpublished tree");
+    std::vector<std::pair<uint64_t, uint32_t>> order;
+    auto reorder = [&](auto move_tail) {
+        auto earlier = [](const auto& a, const auto& b) { return a.first < b.first; };
+        if (!std::is_sorted(order.begin(), order.end(), earlier)) {
+            std::stable_sort(order.begin(), order.end(), earlier);
+            for (auto [ts, id] : order) move_tail(id, ts);
+        }
+        order.clear();
+    };
+    for (uint32_t id = header()->leaf_list_head; id != INVALID_NODE_ID; id = nodes_.get(id)->leaf_next)
+        order.emplace_back(nodes_.get(id)->last_access_time.load(std::memory_order_relaxed), id);
+    reorder([&](uint32_t id, uint64_t) { leaf_list_move_to_tail(id); });
+
+    for (auto* lru : {&swa_lru_, &mamba_lru_}) {
+        if (!lru->enabled()) continue;
+        for (uint32_t s = lru->head(); s != INVALID_SLOT_LINK; s = lru->entry(s).next)
+            order.emplace_back(lru->entry(s).ts, s);
+        reorder([&](uint32_t s, uint64_t ts) { lru->move_tail(s, ts); });
+    }
+}
+
 RadixShmemTree RadixShmemTree::attach(const std::string& name,
                                   const std::string& hugepage_path, bool writer_lock) {
     RadixShmemTree tree;
-    // A descriptor opened before the lock could still point to the old inode after recovery.
+    tree.is_owner_ = false;
+    // Lock before opening to avoid mapping the old inode.
     if (writer_lock) tree.writer_lock_ = persist::WriterLock::if_present(name);
     if (writer_lock && !tree.writer_lock_) persist::fp::hit(persist::fp::ATTACH_UNLOCKED);
 
@@ -543,7 +564,7 @@ RadixShmemTree RadixShmemTree::attach(const std::string& name,
     if (!hugepage_path.empty()) {
         std::string base_name = (!name.empty() && name[0] == '/') ? name.substr(1) : name;
         std::string hp_path = hugepage_path + "/" + base_name;
-        int fd = ::open(hp_path.c_str(), O_RDWR | O_CLOEXEC);
+        int fd = ::open(hp_path.c_str(), O_RDWR);
         if (fd >= 0) {
             struct stat st;
             if (fstat(fd, &st) == 0 && st.st_size > 0) {
@@ -610,8 +631,7 @@ RadixShmemTree RadixShmemTree::attach(const std::string& name,
     tree.cs_           = hdr->register_chunk_size;
 
     tree.init_pools();
-    // A first persistent bring-up may have created the lock file and published this region after
-    // the check above. The server never removes the file, so attach again with the lock first.
+    // Retry if the lock file appeared during attach.
     if (writer_lock && !tree.writer_lock_ && persist::WriterLock::file_exists(name)) {
         tree.detach();
         return attach(name, hugepage_path, writer_lock);
@@ -719,7 +739,7 @@ void RadixShmemTree::write_lock() {
     pthread_rwlock_wrlock(rwlock());
     if (tr) g_lt_wr = lt_now_us();
     rdma_writer_enter(tr);
-    // After the acquire, so a count read under the read lock covers only finished writes.
+    // Count under the lock so readers see only completed writes.
     header()->mod_count.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -1652,7 +1672,7 @@ InsertResult RadixShmemTree::insert_impl(const uint64_t* hashes, int n,
                                        int ext_num_slots,
                                        int start, bool auto_recycle,
                                        const uint64_t* ts,
-                                       const uint64_t* generation) {
+                                       const uint64_t* generation, bool defer_lru) {
     set_write_op("insert");
     InsertResult result;
 
@@ -1830,7 +1850,7 @@ InsertResult RadixShmemTree::insert_impl(const uint64_t* hashes, int n,
             at = std::max(at, ts[skip + slot_idx + i]);
         new_node->last_access_time.store(at, std::memory_order_relaxed);
         if (chunk == remaining) {
-            if (ts) leaf_list_insert_by_access_time(new_id);
+            if (ts && !defer_lru) leaf_list_insert_by_access_time(new_id);
             else leaf_list_add(new_id);
         }
 
@@ -2000,7 +2020,7 @@ int RadixShmemTree::try_evict_batch(int target_blocks,
     set_write_op("evict_bg");
     if (!try_write_lock()) return 0;
     int freed = evict_walk(target_blocks, held, budget);
-    // Nothing evicted: undo the bump, or a stuck evictor keeps every checkpoint from being skipped.
+    // An empty eviction must not trigger a checkpoint.
     if (freed == 0) header()->mod_count.fetch_sub(1, std::memory_order_relaxed);
     write_unlock();
     flush_evicted();

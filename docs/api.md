@@ -59,6 +59,7 @@ The layout of one tree, fixed when the server creates it; processes that attach 
 |---|---|---|---|
 | `name` | `std::string` | `"/radixshmem"` | shm name; in a cluster `_<node_name>` is appended. |
 | `shm` | `ShmConfig` | `{}` | See [1.1](#11-shmconfig). |
+| `persist` | `persist::WorkerConfig` | `{}` | C++ checkpoint settings. An empty `dir` disables checkpoints. Otherwise set `stem` for `<dir>/<stem>.ckpt`. The default `interval_ms` is 60,000. Python uses [`ServerConfig`](#configure-the-server-and-storage). |
 | `persist_fence_wait_s` | `double` | `30` | Seconds to wait for old writers before slot reuse, including cluster restarts with checkpoints disabled. |
 | `rank` | `int` | `0` | Output: the rank etcd assigned, set by `bootstrap()`. |
 | `world_size` | `int` | `1` | Output: the cluster's node count after `bootstrap()`. On input, > 1 selects cluster mode. |
@@ -149,7 +150,9 @@ The first constructor only stores `cfg`. `bootstrap()` creates the shm, starts b
 
 The destructor stops background eviction, leaves the cluster and unlinks the shm; attached processes keep their mapping until they detach.
 
-`cancel_bootstrap()`, called from another thread, makes `bootstrap()` throw `std::runtime_error` if it sees the request at its start or before it holds the [writer fence](#restarting-a-persistent-index). A `bootstrap()` past that point completes.
+For C++ recovery, call `set_restore(ck, storage_id, slot_meta_path)` before `bootstrap()` with a checkpoint validated against the local geometry and pool sizes. Use the local storage ID and an absolute slot meta path. On shutdown, `finish_persistence()` stops eviction and checkpointing, attempts a final checkpoint and unlinks the shm name before the owner releases the checkpoint lock. The Python server handles both steps.
+
+Another thread can call `cancel_bootstrap()`. If `bootstrap()` observes cancellation at entry or while acquiring the [writer locks](#restarting-a-persistent-index), it throws `std::runtime_error`.
 
 | Method | Returns |
 |---|---|
@@ -297,9 +300,9 @@ void flush();
 
 `recycle_slots` returns slots to the component's pool; a slot that is already free is ignored. Do not recycle slots the tree holds or that a transfer may still write.
 
-`reset()` empties the node's tree, returning every slot to its pool, and removes the node's routes from the RHT: with Redis the routes of this rank (retried for up to 30 s), with RDMA the shards this rank holds. Each node resets only itself; to clear a cluster, every node calls it. Calls on one node run one at a time, and a call that waited for another one's reset returns without a second reset. Slot ids, results and `FinalizeFn`s obtained before the call are invalid after it.
+`reset()` empties the node's tree, returning every slot to its pool, and removes the node's routes from the RHT: with Redis the routes of this rank (retried for up to 30 s), with RDMA the shards this rank holds. Each node resets only itself; to clear a cluster, every node calls it. Calls on one node run one at a time, and a call that waited for another one's reset returns without a second reset. Slot ids, results and `FinalizeFn`s obtained before the call are invalid after it. With persistence enabled, the next checkpoint runs asynchronously. To prevent an older checkpoint from restoring cleared entries, [invalidate slot meta before reset](#recovery-outcomes).
 
-`flush()` asks the routing backend to finish pending writes. With XRC, ordinary inserts request a completion every 16 writes. A final group of fewer than 16 writes can still be in flight when `flush()` returns, so an immediate remote query may miss. Only restore publication waits for this group by reading back once per affected remote shard. On a single node `flush()` does nothing.
+`flush()` asks the routing backend to finish pending writes. With XRC, the last few writes may still be in flight when `flush()` returns. An immediate remote query can miss a newly inserted or restored route. On a single node `flush()` does nothing.
 
 ### 3.5 Remote operations
 
@@ -307,7 +310,7 @@ Remote operations act on another node's tree through its gRPC endpoint. The firs
 
 - A bad rank (own, negative, out of range) gives `BAD_TARGET`, in `remote_status` for inserts; nothing throws.
 - A rank without a `/peers` entry gives `UNAVAILABLE` without sending. So does a peer marked down after an `UNAVAILABLE` or a timeout, until it registers again or a backoff (1 s, doubling to 30 s) lets one request probe it.
-- A request that reaches a restarted target is refused with `STALE_TARGET`.
+- A restarted server rejects requests from an old gRPC session with `STALE_TARGET`. A new session can address the same rank, so discard old slot IDs after a restart or reset.
 - `TIMEOUT` and `UNAVAILABLE` do not tell whether the target ran the operation: do not assume that slots it may have allocated are free. `RESOURCE_EXHAUSTED` and `STALE_TARGET` mean it did not run. An allocation or query that waited past its deadline on the target is not run; inserts, recycles, releases and dedup requests always run.
 - One operation carries at most `MAX_REMOTE_OP_BLOCKS` (134,217,471) blocks; more is `BAD_REQUEST`.
 
@@ -441,6 +444,7 @@ Audits the local tree for held locks, slots allocated but neither inserted nor r
 | `full`, `swa`, `mamba` | One `Pool` per slot pool: `enabled`, `total`, `used`, `in_tree`, `leaked` (allocated, not in the tree), `dangling` (in the tree, free or out of range), `duplicate` (in the tree more than once), `held` (held for write-back). |
 | `nodes_with_refs`, `ref_total` | Pinned nodes and the sum of their pins. |
 | `nodes_reachable`, `nodes_in_pool` | Nodes reachable from the root, and the node pool's count. |
+| `persist` | [Checkpoint and recovery counters](#recovery-outcomes) shared with `server.stats()["persist"]`. |
 | `describe()` | One line per failure; `"healthy\n"` when healthy. |
 
 ## 4. Types and enums
@@ -573,27 +577,31 @@ The server goes from `starting` to `waiting` (no geometry yet), `configuring` an
 | `wait_ready(timeout_s)` | Blocks until `ready`. `TimeoutError` while waiting or configuring, `RuntimeError` after a failed configuration. |
 | `describe()` | The `NodeInfo` ([5.2](#52-radixshmemradixclient)). |
 | `nodes()` | Every live server of the cluster as a dict (`node_name`, `role`, `rank`, `mode`, `data_plane`, `endpoint`), ranked nodes first. |
-| `stats()` | A dict of counters: transfers, jobs, the index and its pools, and `writeback` when write-back runs. |
+| `stats()` | Counters for transfers, jobs, the index and its pools. Includes `writeback` when active and [`persist`](#recovery-outcomes) when the index exists and checkpointing is enabled. |
 | `close()` | Stops the server. It first removes the routes of its tree's nodes from the RHT, so peers stop picking it, then stops serving them and leaves the cluster. A killed server leaves its routes until it rejoins. |
 | `mode`, `geometry`, `endpoint`, `index`, `writeback_handler` | Properties; `index` is the `_core.RadixServer`. |
 
 #### Restarting a persistent index
 
-Each index-only server checkpoints and restores its own storage. In a cluster, configure every node with its local slot counts, `storage_id` and `slot_meta_path`. Use a separate checkpoint directory per node when servers share a filesystem and a name. Keep the node name stable across restarts.
+Each index-only server checkpoints its own tree. Configure each node with its local slot counts, `storage_id` and `slot_meta_path`. Keep the server name, node name and storage identity stable across restarts. Use separate checkpoint directories for same-named servers on a shared filesystem. See [setup and example](#57-persistent-index-only-storage).
 
-During startup each node rebuilds its local tree, joins the cluster and publishes the restored routes under its assigned rank. Wait for every node to report READY before resuming cross-node transfers. Drain all local and incoming writes before replacing storage or restarting the cluster.
+Each node rebuilds its tree, joins the cluster and republishes the recovered routes under its assigned rank using the usual [`flush()`](#34-slots-reset-and-flush). Wait for all nodes to report READY before resuming cross-node transfers. Drain local and incoming writes before replacing storage or restarting the cluster.
 
-See [persistent index-only storage](#57-persistent-index-only-storage) for setup, the slot meta layout and a runnable example. Upgrade every client and independent I/O process before enabling persistence. Keep the same region name, shared memory mounts and storage identity across restarts of the same storage.
+| Lock file | Who holds it and when |
+|---|---|
+| `<persist_dir>/<stem>.ckpt.lock` | The Python server holds an exclusive lock from startup through close so only one server writes this checkpoint. |
+| `/dev/shm/<index_name>.lock` | A persistent server takes an exclusive lock on every startup, creating the file if needed. This covers slot meta validation and tree recovery. It releases the lock once the new tree accepts attachments. Clients take a shared lock for the lifetime of the mapping when the file exists. Only a read-only monitor may opt out. |
+| `/dev/shm/<index_name>.peer.lock` | If present, a cluster node takes this lock exclusively before the local index lock and holds it through bootstrap. Cluster nodes honor both existing lock files even with checkpointing disabled. |
 
-A persistent server creates the lock file `/dev/shm/<index_name>.lock`, with leading slashes removed and internal slashes replaced by underscores, on its first startup. While the file exists, every index attach takes a shared lock on it before opening the region, including `local_read_only` and in-process clients. An attach that finds the file only after opening the region opens it again with the lock. Only the read-only monitor skips it. All processes using the same local index **must share the same `/dev/shm` mount**, even when using a shared hugetlbfs mount. Reserve this name and never remove the lock file. Recreating it splits writers across inodes. Clients that attached while no lock file existed, such as clients of a server without persistence, hold no lock. Stop them before enabling persistence on existing storage. The checkpoint directory has a separate `<stem>.ckpt.lock` for the lifetime of the server.
+For the two `/dev/shm` paths, strip leading slashes from `NodeInfo.index_name` and replace remaining slashes with underscores. All processes using the local index **must share the same `/dev/shm` mount**, even with hugetlbfs. Keep the lock files in place across restarts so all processes lock the same inode. Before enabling persistence, upgrade all clients and I/O processes and stop clients that attached before the lock file existed.
 
-On each persistent startup, even with no checkpoint, the server waits for exclusive access before reading slot meta. A cluster node that restarts with checkpointing disabled also waits for writers if the index lock file exists. It holds the lock until it publishes the rebuilt or empty tree. `close()` cancels a wait in progress; a startup that already holds the lock completes first. Clients attempting to attach during recovery wait for publication. A persistent Python client rechecks the UUID on first attach and rejects a cached READY from another instance. An attach that fails during a restart may need a new client.
+Clients wait for the local lock during recovery. If the file appears during attachment, the client reopens the region under the lock. A persistent Python client rechecks the UUID on first attach and rejects a stale READY response. Use these steps to reconnect after a restart.
 
 1. Check for [index replacement](#geometry-and-index-identity) in every long-lived client. If the UUID changes or disappears, stop using old slot IDs. A reset alone does not require reattachment.
 2. Stop submitting work, drain all data and meta writes, then call `client.close()`. Do this before waiting for the replacement server to become ready, since it needs your shared lock to be released. Drop references to the old index, query results, finalizers and derived views or arrays. The shared lock lasts until the last mapping is released. Children created by fork can retain it until they detach, exec or exit.
-3. Only then construct a new client, configure it and wait for READY. If `--persist-fence-wait-s` expires (default 30 seconds, zero tries once), the server returns to waiting and keeps the checkpoint. `wait_ready()` reports the path in `last_error`. Use `fuser -v /dev/shm/<index_name>.lock` to find holders. A process stuck on a tree lock left by a crashed server may need to exit. Retry Configure once the old clients are gone.
+3. Only then construct a new client, configure it and wait for READY. If `--persist-fence-wait-s` expires (default 30 seconds, zero tries once), the server returns to waiting and keeps the checkpoint. `wait_ready()` reports the path in `last_error`. Run `fuser -v` on the reported lock path to find holders. A process stuck on a tree lock left by a crashed server may need to exit. Retry Configure once the old clients are gone.
 
-An I/O process without an index mapping must acquire `radixshmem.persist.WriterLock(index_name)` (C++ `radixshmem::persist::WriterLock` in `fence.hpp`), which creates the lock file if it is missing, **before** verifying by RPC that the server is READY with the exact `index_id` that allocated the slots. Keep the lock alive until all data and meta writes have completed. Invalidate the slot's meta entry before writing data and publish its hash only after the write completes. After abrupt process exit a file lock can be released while asynchronous I/O is still in flight. Confirm completion or cancellation with the storage layer before allowing slot reuse.
+An I/O process without an index mapping must acquire `radixshmem.persist.WriterLock(index_name)` (C++ `radixshmem::persist::WriterLock` in `fence.hpp`), which creates the lock file if it is missing, before checking that the local server is READY and still owns the expected storage. Keep the lock alive until all data and meta writes have completed. Invalidate the slot's meta entry before writing data and publish its hash only after the write completes. After abrupt process exit a file lock can be released while asynchronous I/O is still in flight. Confirm completion or cancellation with the storage layer before allowing slot reuse.
 
 ### 5.2 `radixshmem.RadixClient`
 
@@ -757,7 +765,7 @@ Use an index-only server with `data_bytes=0` (omit `--data-bytes` on the CLI). S
 
 When provisioning storage, generate a random `storage_id` and save it with the data. Call `radixshmem.persist.create_slot_meta(path, storage_id, full_slots, swa_slots=0, mamba_slots=0)` with the same ID and pool counts. **This replaces any existing file and invalidates every slot.** Call it once for new storage. On subsequent starts, read the saved ID and reopen the existing file with `SlotMetaWriter(path)`.
 
-Every client supplies the same ID, pool counts, server-visible path and content identity in [Geometry](#geometry-and-index-identity). The first Configure starts recovery. Wait for `client.wait_ready()` before using the index. Before writing, check the writer's `storage_id` and `num_slots` against the storage and geometry. A server reaching `ready` with an empty tree does not establish that the writer opened the right file.
+Clients configuring the same node supply the same ID, pool counts, server-visible path and content identity in [Geometry](#geometry-and-index-identity). The first Configure starts recovery. Wait for `client.wait_ready()` before using the index. Before writing, check the writer's `storage_id` and `num_slots` against the storage and geometry. A server reaching `ready` with an empty tree does not establish that the writer opened the right file.
 
 #### Example with a clean restart
 
@@ -825,7 +833,6 @@ with TemporaryDirectory() as tmp:
                 try:
                     assert hit.common_hit == 1
                     restored = int(hit.full_fragments[0][2][0])
-                    assert meta.read(full, restored) == int(hashes[0])
                     assert os.pread(fd, len(payload), restored * len(payload)) == payload
                 finally:
                     hit.finalize()
@@ -844,9 +851,11 @@ For **every** write, even when rewriting the same hash, keep the mapping or [wri
 3. Call `meta.publish(component, slot, block_hash)` after all segments succeed. For FULL and SWA use the cumulative hash at that block. For MAMBA use the hash of the last block covered by the state. Zero means invalid. The writer rejects `publish(..., 0)`, and a block with hash zero cannot be recovered.
 4. After publication succeeds, call `client.insert(..., component=component)` with the same hashes and slots. Follow the [component rules](#32-insert) for the FULL prefix, SWA tail and MAMBA endpoint. Check `error` and `unused_slots`. With the default `auto_recycle=True`, the index already recycles unused slots.
 
+For a batch in one pool, use `meta.invalidate_batch(component, slots)` in step 1 and `meta.publish_batch(component, slots, hashes)` in step 3. Pass equal-length, one-dimensional, contiguous NumPy arrays of `int64` slot IDs and nonzero `uint64` hashes. Convert the `int32` IDs from `allocate_slots` with `slots.astype(np.int64)` for these calls. The writer combines runs of consecutive, increasing slot IDs in input order. An I/O error can leave part of a batch written. Wait for the whole invalidation to succeed before writing data, and for every data write to succeed before publishing the batch.
+
 For example, suppose the last checkpoint maps prefix P to slot 7. If a writer reuses slot 7 for Q and crashes halfway through, step 1 keeps recovery from returning Q's partial bytes for P. Even if the next writer intends to store P again, the zero must stay in place until every byte of P is complete.
 
-A timeout can leave I/O in flight. The process that submitted it must wait for completion or confirmed cancellation before recycling an unpublished slot or releasing its lock. For a delegated write, pass the allocating server's full `index_id` with the request and check it under the shared lock before **any** change to data or meta. Reject stale requests.
+A timeout can leave I/O in flight. The process that submitted it must wait for completion or confirmed cancellation before recycling an unpublished slot or releasing its lock. Remote slot IDs can be reused after a restart or reset. Drain queued peer writes, inserts and recycling requests before restarting or resetting a node.
 
 Use page-aligned data slots and a consistent I/O mode per file. Mixing buffered and direct writes can let a dirty page overwrite adjacent data. Apply this protocol to all writers, including tools and runs with checkpointing disabled or a different checkpoint directory. If any writer bypassed it, invalidate all entries or replace the storage identity before trusting an old checkpoint.
 
@@ -876,22 +885,26 @@ All integers are little-endian. The immutable header occupies bytes 0 through 40
 | 328–4091 | bytes | All zero |
 | 4092 | u32 | CRC32C (Castagnoli) over bytes `[0, 4092)`, initial and final XOR `0xffffffff` |
 
-An absent pool has two zero fields. A pool may contain at most 2³¹ slots in this format. Each nonempty pool has a disjoint array of `num_slots` unsigned 64-bit hashes at a 4096-byte aligned offset at or beyond 4096. Arrays must fit in the file and may appear in any order with gaps or trailing space. Slot `s` starts at `array_offset + 8 * s`. A new file has all entries zero. `meta.read(component, s)` returns the stored value.
+An absent pool has two zero fields. A pool may contain at most 2³¹ slots in this format. Each nonempty pool has a disjoint array of `num_slots` unsigned 64-bit hashes at a 4096-byte aligned offset at or beyond 4096. Arrays must fit in the file and may appear in any order with gaps or trailing space. Slot `s` starts at `array_offset + 8 * s`. A new file has all entries zero.
 
-A custom writer should create the header and zeroed arrays in a temporary file, sync it, rename it into place and sync the directory. For subsequent changes write just the aligned eight bytes of one entry using buffered `pwrite` or a shared mapping. Rewriting a whole sector from an old copy could undo another writer's invalidation.
+A custom writer should create the header and zeroed arrays in a temporary file, sync it, rename it into place and sync the directory. Update only the aligned eight-byte entries you own, individually or in contiguous runs, using buffered `pwrite` or a shared mapping. Rewriting a whole sector from an old copy could undo another writer's invalidation.
 
 #### Recovery outcomes
 
-The server keeps one checkpoint, `<stem>.ckpt`. It writes a temporary file, syncs it, atomically renames it over the previous checkpoint and syncs the directory. Recovery validates the checkpoint's CRC32C before using its contents. The stem is the server name with leading slashes removed and remaining slashes replaced by underscores. Keep the same name and directory across restarts. Allow space for the current file and `.ckpt.tmp` during replacement. The worker skips unchanged snapshots, checks for resets between intervals and attempts a final checkpoint on close. Inserts since the last successful checkpoint can be lost. Inspect `server.stats()["persist"]` for `written`, `failed`, `failed_in_row`, `last_errno` and `restore_dropped_blocks`.
+The server keeps one checkpoint, `<stem>.ckpt`. The stem is the server name with leading slashes removed and remaining slashes replaced by underscores. Keep the same name and directory across restarts. Allow space for both the current file and `.ckpt.tmp`. The worker syncs the temporary file, atomically renames it over the previous checkpoint and syncs the directory. It skips unchanged snapshots, checks for resets between intervals and attempts a final checkpoint on close. Inserts since the last successful checkpoint can be lost.
+
+Recovery verifies the CRC32C and compares the saved geometry with the local configuration. For a compatible checkpoint, the server checks slot meta, reserves the retained slots, replays parents before children and rebuilds the LRU from saved ages.
 
 | Condition during configuration | Result |
 |---|---|
-| Missing checkpoint or incompatible geometry, content identity or storage ID | Start empty. A mismatch does not quarantine the file. |
+| Missing checkpoint or different geometry, hash scheme or storage ID | Start empty without quarantine. Every local pool must have exactly the saved slot count. |
 | Corrupt checkpoint | Move it to `<stem>.ckpt.bad` and start empty if quarantine succeeds. |
 | Matching checkpoint but missing, truncated or invalid meta file, or a different header ID or pool count | Start empty. The server leaves provisioning to the storage owner. |
 | I/O error reading a required file, non-regular file, failed quarantine or writer-lock timeout | Configuration fails. Check `last_error`, correct the cause and retry Configure. |
 | FULL hash zero or slot entry missing the expected hash | Keep the matching prefix up to the first bad block. Drop that block, its suffix and dependent descendants. |
 | SWA or MAMBA entry mismatch | Drop the affected auxiliary entry. SWA requires its FULL block, and MAMBA requires the complete FULL path to its endpoint. |
+
+Inspect `server.stats()["persist"]` or `HealthReport.persist` for `written`, `failed`, `failed_in_row`, `last_errno` and `restore_dropped_blocks`. `restore_dropped_blocks` counts the FULL, SWA and MAMBA slots that recovery discarded, including those in dependent descendants. A missing meta file counts every slot referenced by a compatible checkpoint. Skipping an incompatible checkpoint leaves this counter at zero.
 
 **Eviction and reset do not invalidate stored bytes.** Before the next checkpoint succeeds, an older checkpoint can restore an evicted or reset entry whose slot meta still matches. For a bad slot, invalidate its meta entry and prevent further live reads separately. The running tree does not consult slot meta on queries.
 

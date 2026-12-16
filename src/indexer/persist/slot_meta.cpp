@@ -16,13 +16,10 @@
 #include <stdexcept>
 #include <sys/stat.h>
 #include <system_error>
+#include <utility>
 
 namespace radixshmem::persist {
 namespace {
-
-constexpr int FULL = (int)ComponentType::FULL;
-constexpr int SWA = (int)ComponentType::SWA;
-constexpr int MAMBA = (int)ComponentType::MAMBA;
 
 std::string fmt(const char* f, ...) __attribute__((format(printf, 1, 2)));
 std::string fmt(const char* f, ...) {
@@ -34,20 +31,12 @@ std::string fmt(const char* f, ...) {
     return buf;
 }
 
-uint32_t rd32(const uint8_t* p) {
-    uint32_t v;
-    std::memcpy(&v, p, 4);
-    return v;
+uint32_t header_crc(const MetaDiskHeader& h) {
+    return crc32c(0, &h, offsetof(MetaDiskHeader, crc32c));
 }
-uint64_t rd64(const uint8_t* p) {
-    uint64_t v;
-    std::memcpy(&v, p, 8);
-    return v;
-}
-void wr32(uint8_t* p, uint32_t v) { std::memcpy(p, &v, 4); }
-void wr64(uint8_t* p, uint64_t v) { std::memcpy(p, &v, 8); }
 
-bool all_zero(const uint8_t* p, size_t n) {
+bool all_zero(const void* data, size_t n) {
+    const auto* p = static_cast<const uint8_t*>(data);
     for (size_t i = 0; i < n; i++)
         if (p[i] != 0) return false;
     return true;
@@ -55,11 +44,16 @@ bool all_zero(const uint8_t* p, size_t n) {
 
 const char* pool_name(int k) { return component_type_name((ComponentType)k); }
 
-void check_storage_id(const std::string& id, const char* who) {
+void validate_meta_config(const std::string& id, const PoolSlots& num_slots, const char* who) {
     if (id.empty() || id.size() > META_STORAGE_ID_MAX)
         throw std::invalid_argument(std::string(who) +
                                     ": storage_id must have 1 to 255 bytes, has " +
                                     std::to_string(id.size()));
+    for (int k = 0; k < NUM_COMPONENT_TYPES; ++k)
+        if (num_slots[k] > META_MAX_SLOTS)
+            throw std::invalid_argument(fmt("%s: %s pool has %llu slots, above %llu", who,
+                                            pool_name(k), (unsigned long long)num_slots[k],
+                                            (unsigned long long)META_MAX_SLOTS));
 }
 
 MetaLoadResult load_failure(MetaStatus s, int err, std::string reason) {
@@ -78,6 +72,33 @@ MetaLoadResult mismatch(std::string why) {
     return load_failure(MetaStatus::MISMATCH, 0, std::move(why));
 }
 
+enum class HeaderUse { RESTORE, WRITER };
+
+MetaLoadResult read_meta_header(int fd, const std::string& path, MetaHeader& out, HeaderUse use) {
+    const bool restore = use == HeaderUse::RESTORE;
+    const auto failed = [&](int e, const std::string& what) {
+        if (restore) return io_error(e, what);
+        throw std::system_error(e, std::generic_category(), what);
+    };
+    struct stat st;
+    if (const int e = sys::fstat_fd(fd, st, restore ? fp::META_FSTAT : nullptr))
+        return failed(e, "fstat " + path);
+    if (!S_ISREG(st.st_mode))
+        return load_failure(MetaStatus::IO_ERROR, EINVAL, path + " is not a regular file");
+    const uint64_t size = (uint64_t)st.st_size;
+    uint8_t hdr[META_HEADER_LEN];
+    if (size < sizeof(hdr))
+        return mismatch(path + ": " + std::to_string(size) + " bytes, shorter than the header");
+    const int e = sys::pread_all(fd, hdr, sizeof(hdr), 0, restore ? fp::META_READ : nullptr);
+    if (e == sys::SHORT_READ) return mismatch(path + ": the file shrank while it was read");
+    if (e != 0) return failed(e, "read " + path);
+    const std::string why = parse_meta_header(hdr, size, out);
+    if (!why.empty()) return mismatch(path + ": " + why);
+    MetaLoadResult result;
+    result.status = MetaStatus::OK;
+    return result;
+}
+
 } // namespace
 
 const char* meta_status_name(MetaStatus s) {
@@ -90,24 +111,27 @@ const char* meta_status_name(MetaStatus s) {
     return "?";
 }
 
-std::string parse_meta_header(const uint8_t* h, uint64_t file_size, MetaHeader& out) {
+std::string parse_meta_header(const uint8_t* hdr, uint64_t file_size, MetaHeader& out) {
     out = MetaHeader{};
-    if (std::memcmp(h, META_MAGIC, sizeof(META_MAGIC)) != 0) return "bad magic";
-    const uint32_t ver = rd32(h + META_OFF_VERSION);
-    if (ver != META_FORMAT_VERSION) return fmt("unknown format_version %u", ver);
-    const uint32_t hl = rd32(h + META_OFF_HEADER_LEN);
-    if (hl != META_HEADER_LEN) return fmt("header_len is %u, not %u", hl, META_HEADER_LEN);
-    if (crc32c(0, h, META_OFF_CRC) != rd32(h + META_OFF_CRC)) return "header crc mismatch";
-    if (rd32(h + META_OFF_RESERVED) != 0) return "reserved is not 0";
-    const uint32_t id_len = rd32(h + META_OFF_STORAGE_ID_LEN);
+    MetaDiskHeader h;
+    if (file_size < sizeof(h)) return "shorter than the header";
+    std::memcpy(&h, hdr, sizeof(h));   // hdr may be unaligned
+    if (std::memcmp(h.magic, META_MAGIC, sizeof(h.magic)) != 0) return "bad magic";
+    if (h.format_version != META_FORMAT_VERSION)
+        return fmt("unknown format_version %u", h.format_version);
+    if (h.header_len != META_HEADER_LEN)
+        return fmt("header_len is %u, not %u", h.header_len, META_HEADER_LEN);
+    if (header_crc(h) != h.crc32c) return "header crc mismatch";
+    if (h.reserved != 0) return "reserved is not 0";
+    const uint32_t id_len = h.storage_id_len;
     if (id_len == 0 || id_len > META_STORAGE_ID_MAX)
         return fmt("storage_id_len %u is outside [1, %u]", id_len, META_STORAGE_ID_MAX);
-    if (!all_zero(h + META_OFF_STORAGE_ID + id_len, META_STORAGE_ID_FIELD - id_len))
+    if (!all_zero(h.storage_id + id_len, sizeof(h.storage_id) - id_len))
         return "storage_id is not NUL padded";
-    if (!all_zero(h + META_OFF_PAD, META_OFF_CRC - META_OFF_PAD)) return "padding is not 0";
+    if (!all_zero(h.padding, sizeof(h.padding))) return "padding is not 0";
 
     MetaHeader m;
-    m.storage_id.assign(reinterpret_cast<const char*>(h + META_OFF_STORAGE_ID), id_len);
+    m.storage_id.assign(h.storage_id, id_len);
     struct Span {
         uint64_t begin, end;
         int pool;
@@ -115,8 +139,7 @@ std::string parse_meta_header(const uint8_t* h, uint64_t file_size, MetaHeader& 
     Span spans[NUM_COMPONENT_TYPES];
     int used = 0;
     for (int k = 0; k < NUM_COMPONENT_TYPES; k++) {
-        const uint8_t* e = h + META_OFF_POOLS + k * META_POOL_LEN;
-        const uint64_t n = rd64(e), off = rd64(e + 8);
+        const uint64_t n = h.pools[k].num_slots, off = h.pools[k].array_offset;
         const auto un = (unsigned long long)n, uoff = (unsigned long long)off;
         if (n == 0) {
             if (off != 0)
@@ -150,42 +173,17 @@ std::string parse_meta_header(const uint8_t* h, uint64_t file_size, MetaHeader& 
 
 MetaLoadResult load_slot_meta(const std::string& path, const std::string& storage_id,
                               const PoolSlots& num_slots) {
-    check_storage_id(storage_id, "load_slot_meta");
-    for (int k = 0; k < NUM_COMPONENT_TYPES; k++)
-        if (num_slots[k] > META_MAX_SLOTS)
-            throw std::invalid_argument(fmt("load_slot_meta: %s pool has %llu slots, above %llu",
-                                            pool_name(k), (unsigned long long)num_slots[k],
-                                            (unsigned long long)META_MAX_SLOTS));
-    int fd = -1;
-    // O_NONBLOCK: opening a FIFO must not wait for a writer; it is rejected below.
+    validate_meta_config(storage_id, num_slots, "load_slot_meta");
+    sys::FdCloser file{-1};
+    // Avoid blocking on a FIFO before fstat.
     if (const int e =
-            sys::open_file(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK, 0, fd, fp::META_OPEN)) {
+            sys::open_file(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK, 0, file.fd, fp::META_OPEN)) {
         if (e == ENOENT) return load_failure(MetaStatus::ABSENT, 0, path + " does not exist");
         return io_error(e, "open " + path);
     }
-    sys::FdCloser closer{fd};
-    struct stat st;
-    if (const int e = sys::fstat_fd(fd, st, fp::META_FSTAT)) return io_error(e, "fstat " + path);
-    if (!S_ISREG(st.st_mode))
-        return load_failure(MetaStatus::IO_ERROR, EINVAL, path + " is not a regular file");
-    const uint64_t size = (uint64_t)st.st_size;
-    if (size < META_HEADER_LEN)
-        return mismatch(path + ": " + std::to_string(size) + " bytes, shorter than the header");
-
-    // A short read means the file shrank after the fstat: whoever did it may rewrite it.
-    const auto read_at = [&](void* p, size_t len, uint64_t off) -> MetaLoadResult {
-        const int e = sys::pread_all(fd, static_cast<uint8_t*>(p), len, off, fp::META_READ);
-        if (e == sys::SHORT_READ) return mismatch(path + ": the file shrank while it was read");
-        if (e != 0) return io_error(e, "read " + path);
-        MetaLoadResult ok;
-        ok.status = MetaStatus::OK;
-        return ok;
-    };
-    uint8_t hdr[META_HEADER_LEN];
-    if (MetaLoadResult r = read_at(hdr, sizeof(hdr), 0); r.status != MetaStatus::OK) return r;
     MetaHeader h;
-    const std::string why = parse_meta_header(hdr, size, h);
-    if (!why.empty()) return mismatch(path + ": " + why);
+    MetaLoadResult r = read_meta_header(file.fd, path, h, HeaderUse::RESTORE);
+    if (r.status != MetaStatus::OK) return r;
     if (h.storage_id != storage_id)
         return mismatch(path + ": storage_id is '" + h.storage_id + "', this run's is '" +
                         storage_id + "'");
@@ -195,7 +193,6 @@ MetaLoadResult load_slot_meta(const std::string& path, const std::string& storag
                                               pool_name(k), (unsigned long long)h.num_slots[k],
                                               (unsigned long long)num_slots[k]));
 
-    MetaLoadResult r;
     try {
         for (int k = 0; k < NUM_COMPONENT_TYPES; k++) r.arrays.pool[k].resize(num_slots[k]);
     } catch (const std::bad_alloc&) {
@@ -205,10 +202,12 @@ MetaLoadResult load_slot_meta(const std::string& path, const std::string& storag
     }
     for (int k = 0; k < NUM_COMPONENT_TYPES; k++) {
         if (num_slots[k] == 0) continue;
-        MetaLoadResult e = read_at(r.arrays.pool[k].data(), 8 * num_slots[k], h.array_offset[k]);
-        if (e.status != MetaStatus::OK) return e;
+        auto* data = reinterpret_cast<uint8_t*>(r.arrays.pool[k].data());
+        const int e = sys::pread_all(file.fd, data, sizeof(uint64_t) * num_slots[k],
+                                     h.array_offset[k], fp::META_READ);
+        if (e == sys::SHORT_READ) return mismatch(path + ": the file shrank while it was read");
+        if (e != 0) return io_error(e, "read " + path);
     }
-    r.status = MetaStatus::OK;
     return r;
 }
 
@@ -218,7 +217,7 @@ uint64_t MetaDrops::total() const {
     return t;
 }
 
-MetaCheck check_against_meta(const LoadedCheckpoint& ck, const SlotMetaArrays& meta) {
+MetaCheck check_against_meta(const CheckpointReader& ck, const SlotMetaArrays& meta) {
     if (!ck.structure_checked())
         throw std::invalid_argument("check_against_meta: the checkpoint has not passed "
                                     "check_structure");
@@ -235,11 +234,10 @@ MetaCheck check_against_meta(const LoadedCheckpoint& ck, const SlotMetaArrays& m
     m.kept.assign(records, 0);
     m.first_block.assign(records, 0);
     m.mamba_kept.assign(records, 0);
-    m.swa_kept.assign(ck.header().block_count, 0);   // check_structure matched it to the records
+    m.swa_kept.assign(ck.header().block_count, 0);
     std::vector<uint8_t> whole(records, 0);
     MetaDrops& d = m.dropped;
 
-    // check_structure put every slot in [0, pool size), and the sizes match the arrays.
     const auto entry = [&](int k, int32_t s) { return meta.pool[k][(size_t)s]; };
 
     uint64_t base = 0;
@@ -247,7 +245,7 @@ MetaCheck check_against_meta(const LoadedCheckpoint& ck, const SlotMetaArrays& m
         const CkptRecord rec = ck.record(r);
         const uint32_t n = rec.num_blocks;
         m.first_block[r] = base;
-        // check_structure: parent_index is the root or an earlier record.
+        // Truncating a FULL prefix drops its descendants.
         const bool parent_whole = rec.parent_index == CKPT_ROOT_PARENT || whole[rec.parent_index];
         uint32_t kept = 0;
         if (parent_whole) {
@@ -257,32 +255,25 @@ MetaCheck check_against_meta(const LoadedCheckpoint& ck, const SlotMetaArrays& m
             if (kept < n) {
                 if (rec.hashes[kept] == 0) d.zero_hash++;
                 else d.mismatch[FULL]++;
-                d.cascade[FULL] += n - kept - 1;
             }
-        } else {
-            d.cascade[FULL] += n;
         }
         m.kept[r] = kept;
         whole[r] = kept == n;
         m.kept_slots[FULL] += kept;
 
-        for (uint32_t i = 0; i < n; i++) {
+        for (uint32_t i = 0; i < kept; i++) {
             const int32_t s = rec.swa_slots[i];
             if (s == INVALID_COMPONENT_SLOT) continue;
-            if (i >= kept) {
-                d.cascade[SWA]++;
-            } else if (entry(SWA, s) == rec.hashes[i]) {
+            if (entry(SWA, s) == rec.hashes[i]) {
                 m.swa_kept[base + i] = 1;
                 m.kept_slots[SWA]++;
             } else {
                 d.mismatch[SWA]++;
             }
         }
-        // The state belongs to the record's last block; a cut record has no place for it.
-        if (rec.mamba_slot != INVALID_COMPONENT_SLOT) {
-            if (kept < n) {
-                d.cascade[MAMBA]++;
-            } else if (entry(MAMBA, rec.mamba_slot) == rec.hashes[n - 1]) {
+        // Mamba requires the complete record and its final hash.
+        if (whole[r] && rec.mamba_slot != INVALID_COMPONENT_SLOT) {
+            if (entry(MAMBA, rec.mamba_slot) == rec.hashes[n - 1]) {
                 m.mamba_kept[r] = 1;
                 m.kept_slots[MAMBA]++;
             } else {
@@ -291,32 +282,32 @@ MetaCheck check_against_meta(const LoadedCheckpoint& ck, const SlotMetaArrays& m
         }
         base += n;
     }
+    for (int k = 0; k < NUM_COMPONENT_TYPES; ++k) {
+        const uint64_t total = ck.used_slot_count((ComponentType)k);
+        const uint64_t direct = d.mismatch[k] + (k == FULL ? d.zero_hash : 0);
+        d.cascade[k] = total - m.kept_slots[k] - direct;
+    }
     return m;
 }
 
 IoResult create_slot_meta(const std::string& path, const std::string& storage_id,
                           const PoolSlots& num_slots) {
-    check_storage_id(storage_id, "create_slot_meta");
-    uint8_t h[META_HEADER_LEN] = {};
-    std::memcpy(h, META_MAGIC, sizeof(META_MAGIC));
-    wr32(h + META_OFF_VERSION, META_FORMAT_VERSION);
-    wr32(h + META_OFF_HEADER_LEN, META_HEADER_LEN);
-    wr32(h + META_OFF_STORAGE_ID_LEN, (uint32_t)storage_id.size());
-    std::memcpy(h + META_OFF_STORAGE_ID, storage_id.data(), storage_id.size());
-    uint64_t end = META_HEADER_LEN;
+    validate_meta_config(storage_id, num_slots, "create_slot_meta");
+    MetaDiskHeader h{};
+    std::memcpy(h.magic, META_MAGIC, sizeof(h.magic));
+    h.format_version = META_FORMAT_VERSION;
+    h.header_len = sizeof(h);
+    h.storage_id_len = (uint32_t)storage_id.size();
+    std::memcpy(h.storage_id, storage_id.data(), storage_id.size());
+    uint64_t end = sizeof(h);
     for (int k = 0; k < NUM_COMPONENT_TYPES; k++) {
         const uint64_t n = num_slots[k];
-        if (n > META_MAX_SLOTS)
-            throw std::invalid_argument(fmt("create_slot_meta: %s pool has %llu slots, above %llu",
-                                            pool_name(k), (unsigned long long)n,
-                                            (unsigned long long)META_MAX_SLOTS));
         if (n == 0) continue;
         const uint64_t off = (end + META_ARRAY_ALIGN - 1) / META_ARRAY_ALIGN * META_ARRAY_ALIGN;
-        wr64(h + META_OFF_POOLS + k * META_POOL_LEN, n);
-        wr64(h + META_OFF_POOLS + k * META_POOL_LEN + 8, off);
+        h.pools[k] = {n, off};
         end = off + 8 * n;
     }
-    wr32(h + META_OFF_CRC, crc32c(0, h, META_OFF_CRC));
+    h.crc32c = header_crc(h);
 
     const std::string tmp = path + ".tmp";
     if (const int e = sys::unlink_file(tmp, nullptr); e != 0 && e != ENOENT)
@@ -326,10 +317,11 @@ IoResult create_slot_meta(const std::string& path, const std::string& storage_id
             sys::open_file(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644, fd, nullptr))
         return {IoOperation::OPEN, e};
     IoResult r;
-    // ftruncate leaves the arrays as holes, which read as zeros.
+    // ftruncate leaves all hashes zero.
     if (const int e = sys::ftruncate_fd(fd, end, nullptr)) r = {IoOperation::WRITE, e};
     if (r.ok()) {
-        if (const int e = sys::pwrite_all(fd, h, sizeof(h), 0, nullptr))
+        const auto* bytes = reinterpret_cast<const uint8_t*>(&h);
+        if (const int e = sys::pwrite_all(fd, bytes, sizeof(h), 0, nullptr))
             r = {IoOperation::WRITE, e};
     }
     if (r.ok()) {
@@ -349,28 +341,12 @@ IoResult create_slot_meta(const std::string& path, const std::string& storage_id
 }
 
 SlotMetaWriter::SlotMetaWriter(const std::string& path) {
-    if (const int e = sys::open_file(path, O_RDWR | O_CLOEXEC, 0, fd_, nullptr))
+    sys::FdCloser file{-1};
+    if (const int e = sys::open_file(path, O_RDWR | O_CLOEXEC, 0, file.fd, nullptr))
         throw std::system_error(e, std::generic_category(), "open " + path);
-    try {
-        struct stat st;
-        if (const int e = sys::fstat_fd(fd_, st, nullptr))
-            throw std::system_error(e, std::generic_category(), "fstat " + path);
-        if (!S_ISREG(st.st_mode)) throw std::runtime_error(path + " is not a regular file");
-        const uint64_t size = (uint64_t)st.st_size;
-        if (size < META_HEADER_LEN)
-            throw std::runtime_error(path + ": " + std::to_string(size) +
-                                     " bytes, shorter than the header");
-        uint8_t hdr[META_HEADER_LEN];
-        const int e = sys::pread_all(fd_, hdr, sizeof(hdr), 0, nullptr);
-        if (e == sys::SHORT_READ) throw std::runtime_error(path + ": the file shrank while read");
-        if (e != 0) throw std::system_error(e, std::generic_category(), "read " + path);
-        const std::string why = parse_meta_header(hdr, size, hdr_);
-        if (!why.empty()) throw std::runtime_error(path + ": " + why);
-    } catch (...) {
-        sys::close_fd(fd_, nullptr);
-        fd_ = -1;
-        throw;
-    }
+    const auto result = read_meta_header(file.fd, path, hdr_, HeaderUse::WRITER);
+    if (result.status != MetaStatus::OK) throw std::runtime_error(result.reason);
+    fd_ = std::exchange(file.fd, -1);
 }
 
 SlotMetaWriter::~SlotMetaWriter() {
@@ -387,10 +363,10 @@ uint64_t SlotMetaWriter::offset_of(ComponentType c, uint64_t slot) const {
     return hdr_.array_offset[k] + 8 * slot;
 }
 
-void SlotMetaWriter::put(ComponentType c, uint64_t slot, const uint64_t* values, size_t count) {
+void SlotMetaWriter::put(ComponentType c, uint64_t slot, const uint64_t* hashes, size_t count) {
     const uint64_t off = offset_of(c, slot);
-    const auto* p = reinterpret_cast<const uint8_t*>(values);
-    if (const int e = sys::pwrite_all(fd_, p, count * sizeof(*values), off, nullptr))
+    const auto* p = reinterpret_cast<const uint8_t*>(hashes);
+    if (const int e = sys::pwrite_all(fd_, p, count * sizeof(*hashes), off, nullptr))
         throw std::system_error(e, std::generic_category(), "slot meta: write");
 }
 
@@ -416,7 +392,7 @@ void SlotMetaWriter::invalidate_batch(ComponentType c, const int64_t* slots, siz
 }
 
 void SlotMetaWriter::invalidate_all() {
-    // Clear the arrays in place so existing workers keep using the same file.
+    // Clear in place to preserve open descriptors.
     static constexpr uint8_t zeros[64 * 1024] = {};
     for (int k = 0; k < NUM_COMPONENT_TYPES; ++k) {
         uint64_t off = hdr_.array_offset[k];
@@ -440,16 +416,6 @@ void SlotMetaWriter::publish_batch(ComponentType c, const int64_t* slots, const 
     for (size_t i = 0; i < count; ++i)
         if (!hashes[i]) throw std::invalid_argument("slot meta: hash 0 means invalid; use invalidate_batch()");
     put_batch(c, slots, hashes, count);
-}
-
-uint64_t SlotMetaWriter::read(ComponentType c, uint64_t slot) const {
-    uint64_t v = 0;
-    const uint64_t off = offset_of(c, slot);
-    const int e = sys::pread_all(fd_, reinterpret_cast<uint8_t*>(&v), sizeof(v), off, nullptr);
-    if (e == sys::SHORT_READ)
-        throw std::system_error(EIO, std::generic_category(), "slot meta: the file shrank");
-    if (e != 0) throw std::system_error(e, std::generic_category(), "slot meta: read");
-    return v;
 }
 
 void SlotMetaWriter::sync() {

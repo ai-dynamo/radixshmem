@@ -5,7 +5,7 @@
 
 #include "health_check.h"
 #include "dedup_writer.h"
-#include "persist_config.hpp"
+#include "persist_worker.hpp"
 #include "types.h"
 #include "writeback.h"
 
@@ -33,9 +33,7 @@ struct PeerEntry;
 struct ShardMapMsg;
 class RemoteOpService;
 namespace persist {
-class PersistWorker;
-class LoadedCheckpoint;
-struct RestoreReport;
+class CheckpointReader;
 }
 
 struct RadixServerConfig {
@@ -71,7 +69,7 @@ struct RadixServerConfig {
     std::string       cluster_id = "default";   // etcd key namespace: radix/<cluster_id>/...
     std::string       node_name  = "";          // etcd identity; empty → auto "node<host-ip>"
 
-    // Periodic checkpoints of this node's index. An empty persist.dir disables them.
+    // An empty persist.dir disables periodic checkpoints.
     persist::WorkerConfig persist;
     double persist_fence_wait_s = 30;
 };
@@ -98,21 +96,15 @@ public:
 
     // Bring the server up; world_size>1 does etcd+RDMA bootstrap (false on failure).
     bool bootstrap();
-    // From another thread: bootstrap() throws std::runtime_error if it sees this at its start or
-    // before it holds the writer fence; once past that point it completes.
+    // bootstrap() throws std::runtime_error if cancelled at entry or during fence acquisition.
     void cancel_bootstrap() { bootstrap_cancelled_.store(true, std::memory_order_relaxed); }
 
-    // Before bootstrap(), which then restores the tree from `ck` (design 6.4 steps 4-8) instead
-    // of starting empty. `ck` passed check_structure with this config's pool sizes; storage_id
-    // and slot_meta_path (absolute) belong to this node. Throws std::logic_error after
-    // bootstrap().
-    void set_restore(std::shared_ptr<const persist::LoadedCheckpoint> ck, std::string storage_id,
+    // Call before bootstrap() with a checkpoint validated for these pool sizes.
+    // Use this node's storage ID and absolute slot_meta_path.
+    void set_restore(std::shared_ptr<const persist::CheckpointReader> ck, std::string storage_id,
                      std::string slot_meta_path);
-    // After bootstrap(): what the restore did; nullptr when set_restore() was not called.
-    const persist::RestoreReport* restore_report() const { return restore_report_.get(); }
 
-    // The Python server can close while a caller still holds its index. Stop writing
-    // before releasing the checkpoint lock even if the destructor runs later.
+    // Stop checkpointing before releasing the lock, even if Python retains the index.
     void finish_persistence();
 
     bool is_distributed() const { return cfg_.world_size > 1; }
@@ -169,14 +161,15 @@ private:
     std::atomic<bool> bootstrap_cancelled_{false};
     std::unique_ptr<WritebackQueue> writeback_;   // refers to *tree_: reset before it
     std::unique_ptr<DedupWriteQueue> dedup_writes_ = std::make_unique<DedupWriteQueue>();
-    std::unique_ptr<persist::PersistWorker> persist_;   // started last in bootstrap()
+    std::unique_ptr<persist::PersistWorker> persist_;
     struct RestoreSource {
-        std::shared_ptr<const persist::LoadedCheckpoint> ck;
+        std::shared_ptr<const persist::CheckpointReader> ck;
         std::string storage_id, slot_meta_path;
     };
-    std::unique_ptr<RestoreSource> restore_src_;           // released after restore
-    std::unique_ptr<persist::RestoreReport> restore_report_;
+    std::unique_ptr<RestoreSource> restore_src_;
 
+    void restore_from_checkpoint(const std::string& shm_name, const ShmConfig& shm,
+                                 const RestoreSource& src);
     void start_evictor();
     void stop_evictor();
     void evictor_loop();

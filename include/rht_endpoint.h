@@ -67,7 +67,6 @@ public:
                       std::vector<RHTValue>* results) override;
     void remove_batch(const RhtRemoveEntry* entries, int count) override;
     void flush() override;
-    void flush_restored(const std::vector<RhtInsertEntry>& routes) override;
     // Zeroes the shard this rank holds; `own` is not needed.
     void reset(const RhtRemoveEntry* own, int count) override;
     void peer_changed(const PeerEntry& e) override;

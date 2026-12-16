@@ -51,7 +51,7 @@ void check(const std::string& site, const Spec& spec) {
     if (spec.action == Action::ERROR && spec.value <= 0)
         throw std::invalid_argument("failpoint " + site + ": error needs an errno above 0");
     if (spec.value < 0) throw std::invalid_argument("failpoint " + site + ": negative value");
-    if (spec.action == Action::EXIT && spec.value > 255)   // _exit keeps the low 8 bits
+    if (spec.action == Action::EXIT && spec.value > 255)   // _exit uses 8 bits
         throw std::invalid_argument("failpoint " + site + ": exit status above 255");
 }
 
@@ -81,7 +81,6 @@ std::string_view trim(std::string_view s) {
     return s;
 }
 
-// "site=action:value[@skip][*times]"
 std::pair<std::string, Spec> parse_entry(std::string_view text) {
     const std::string entry(text);
     const size_t eq = text.find('='), colon = text.find(':');
@@ -127,7 +126,7 @@ struct EnvLoader {
         fprintf(stderr, "[radixshmem] failpoints armed: %s\n", v);
     }
 };
-const EnvLoader g_env_loader;   // after g_mu and g_table, so they are constructed first
+const EnvLoader g_env_loader;   // must follow g_mu and g_table
 
 } // namespace
 

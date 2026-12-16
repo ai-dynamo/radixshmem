@@ -11,7 +11,7 @@ namespace {
 
 using Tables = std::array<std::array<uint32_t, 256>, 8>;
 
-// Slicing-by-8: t[k][b] is the CRC of byte b followed by k zero bytes.
+// t[k][b] covers byte b followed by k zero bytes.
 constexpr Tables make_tables() {
     Tables t{};
     for (uint32_t i = 0; i < 256; i++) {

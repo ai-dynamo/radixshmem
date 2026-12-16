@@ -374,14 +374,6 @@ void RdmaRht::flush() {
     impl_->rht->flush();
 }
 
-void RdmaRht::flush_restored(const std::vector<RhtInsertEntry>& routes) {
-    std::lock_guard<std::mutex> g(impl_->op_mu);
-    sync_changes();
-    impl_->rht->flush();
-    if (impl_->transport == CLUSTER_TRANSPORT_XRC)
-        impl_->rht->wait_for_writes(routes);
-}
-
 void RdmaRht::reset(const RhtRemoveEntry*, int) {
     // local_shards only ever holds this rank's own shard (see ctor).
     for (auto& kv : impl_->local_shards)

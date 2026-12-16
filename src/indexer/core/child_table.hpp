@@ -27,8 +27,7 @@ public:
     uint32_t find_any_child(const TreeNode* parent) const;
     void collect_children(const TreeNode* parent,
                           std::vector<uint32_t>& out) const;
-    // Calls f(child id) along the sibling chain; false when an entry index is outside the
-    // entry pool or the chain is longer than the pool, i.e. the chain is corrupt.
+    // Return false on invalid sibling indices or cycles.
     template <class F>
     bool for_each_child_checked(const TreeNode* parent, F&& f) const {
         uint32_t idx = parent->first_child_entry;

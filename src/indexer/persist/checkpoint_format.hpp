@@ -5,11 +5,13 @@
 
 #include "component_kind.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -17,42 +19,51 @@ namespace radixshmem::persist {
 
 static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "the checkpoint format is little endian");
 
-// File: fixed header, geometry, zero padding to header_len, records, crc32c of all bytes before it.
 inline constexpr char     CKPT_MAGIC[8] = {'R', 'S', 'C', 'K', 'P', 'T', '0', '1'};
 inline constexpr uint32_t CKPT_FORMAT_VERSION = 1;
-inline constexpr uint32_t CKPT_OFF_VERSION = 8;
-inline constexpr uint32_t CKPT_OFF_HEADER_LEN = 12;
-inline constexpr uint32_t CKPT_OFF_RECORDS_LEN = 16;
-inline constexpr uint32_t CKPT_SIZE_FIELDS_END = 24;   // magic, version, header_len, records_len
-inline constexpr uint32_t CKPT_OFF_CREATED_MS = 24;
-inline constexpr uint32_t CKPT_OFF_SEQ = 32;
-inline constexpr uint32_t CKPT_OFF_INDEX_ID = 40;
-inline constexpr uint32_t CKPT_OFF_NODE_COUNT = 104;
-inline constexpr uint32_t CKPT_OFF_BLOCK_COUNT = 112;
-inline constexpr uint32_t CKPT_OFF_GEOMETRY_LEN = 120;
-inline constexpr uint32_t CKPT_OFF_RESERVED = 124;
-inline constexpr uint32_t CKPT_FIXED_HEADER = 128;   // geometry_json starts here
-inline constexpr uint32_t CKPT_INDEX_ID_LEN = 64;
 inline constexpr uint32_t CKPT_MAX_GEOMETRY = 1u << 20;
-inline constexpr uint32_t CKPT_TRAILER = 4;
-inline constexpr uint32_t CKPT_ROOT_PARENT = UINT32_MAX;   // parent_index of the root's children
+inline constexpr uint32_t CKPT_ROOT_PARENT = UINT32_MAX;   // parent_index for top-level records
 
-// Record head; the tail holds hashes[n] u64 at 24, full[n] i32 at 24 + 8n, swa[n] i32 at 24 + 12n.
-inline constexpr uint32_t CKPT_REC_OFF_PARENT = 0;
-inline constexpr uint32_t CKPT_REC_OFF_NUM_BLOCKS = 4;
-inline constexpr uint32_t CKPT_REC_OFF_AGE = 8;
-inline constexpr uint32_t CKPT_REC_OFF_MAMBA = 16;
-inline constexpr uint32_t CKPT_REC_OFF_RESERVED = 20;
-inline constexpr uint32_t CKPT_RECORD_HEAD = 24;
+// Followed by geometry, zero padding to header_len, records and a CRC32C trailer.
+struct CkptDiskHeader {
+    char     magic[sizeof(CKPT_MAGIC)];
+    uint32_t format_version;
+    uint32_t header_len;
+    uint64_t records_len;
+    uint64_t created_ms;
+    uint64_t checkpoint_seq;
+    char     index_id[64];
+    uint64_t node_count;
+    uint64_t block_count;
+    uint32_t geometry_len;
+    uint32_t reserved;
+};
+
+// Followed by hashes[n] (u64), FULL[n] (i32) and SWA[n] (i32).
+struct CkptRecordHeader {
+    uint32_t parent_index;
+    uint32_t num_blocks;
+    uint64_t age_ns;
+    int32_t  mamba_slot;
+    uint32_t reserved;
+};
+
+static_assert(std::is_standard_layout_v<CkptDiskHeader> && std::is_trivially_copyable_v<CkptDiskHeader>);
+static_assert(sizeof(CkptDiskHeader) == 128 && offsetof(CkptDiskHeader, header_len) == 12);
+static_assert(offsetof(CkptDiskHeader, created_ms) == 24 && offsetof(CkptDiskHeader, index_id) == 40);
+static_assert(offsetof(CkptDiskHeader, node_count) == 104 && offsetof(CkptDiskHeader, geometry_len) == 120);
+static_assert(std::is_standard_layout_v<CkptRecordHeader> && std::is_trivially_copyable_v<CkptRecordHeader>);
+static_assert(sizeof(CkptRecordHeader) == 24 && offsetof(CkptRecordHeader, age_ns) == 8);
+static_assert(offsetof(CkptRecordHeader, mamba_slot) == 16);
 
 inline constexpr uint32_t ckpt_header_len(size_t geometry_len) {
-    return (uint32_t)((CKPT_FIXED_HEADER + geometry_len + 7) & ~size_t(7));
+    return (uint32_t)((sizeof(CkptDiskHeader) + geometry_len + 7) & ~size_t(7));
 }
 inline constexpr uint64_t ckpt_record_len(uint32_t num_blocks) {
-    return CKPT_RECORD_HEAD + 16ull * num_blocks;
+    return sizeof(CkptRecordHeader) + 16ull * num_blocks;
 }
 
-// Growable byte buffer that leaves new bytes uninitialized; 16-byte aligned; moved-from is empty.
+// 16-byte aligned. New bytes are uninitialized.
 class ByteBuffer {
 public:
     ByteBuffer() = default;
@@ -65,9 +76,9 @@ public:
     }
     static ByteBuffer copy_of(const void* data, size_t len);
 
-    bool reserve(size_t cap);          // false when the allocation fails
-    void touch_spare();                // writes each page past size(), so filling it does not fault
-    uint8_t* grow(size_t n);           // the n new bytes; nullptr when the allocation fails
+    bool reserve(size_t cap);          // false on allocation failure
+    void touch_spare();                // prefault unused capacity
+    uint8_t* grow(size_t n);           // new bytes, or nullptr on failure
     uint8_t* data() { return p_.get(); }
     const uint8_t* data() const { return p_.get(); }
     size_t size() const { return size_; }
@@ -77,28 +88,26 @@ private:
     size_t size_ = 0, cap_ = 0;
 };
 
-// Header fields the writer supplies; node and block counts come from the records.
 struct CkptMeta {
     std::string geometry;      // opaque to C++
-    std::string index_id;      // logs only; cut to 63 bytes
+    std::string index_id;      // diagnostic ID truncated to 63 bytes
     uint64_t    created_ms = 0;
     uint64_t    checkpoint_seq = 0;
 };
 
-// A checkpoint file built in memory: records are appended, then finish() fills header and crc.
-class CheckpointImage {
+class CheckpointBuilder {
 public:
-    explicit CheckpointImage(size_t geometry_len);   // throws std::invalid_argument past 1 MiB
-    // Room for this many records, with every page touched; false when the allocation fails.
+    explicit CheckpointBuilder(size_t geometry_len);   // 1 MiB limit
+    // Prefaults the export buffer. Returns false on allocation failure.
     bool reserve(uint64_t nodes, uint64_t blocks);
-    // Writes a record head; returns its 16n-byte tail to fill before the next add.
+    // Fill the returned tail (16 bytes per block) before the next append.
     uint8_t* add_record(uint32_t parent_index, uint32_t num_blocks, uint64_t age_ns,
                         int32_t mamba_slot);
     uint64_t node_count() const { return nodes_; }
     uint64_t block_count() const { return blocks_; }
-    bool finished() const { return finished_; }
-    // meta.geometry must have the length given to the constructor; throws std::invalid_argument.
-    void finish(const CkptMeta& meta);
+    bool is_complete() const { return complete_; }
+    // Writes the header and CRC32C. Geometry must be geometry_len bytes.
+    void complete(const CkptMeta& meta);
     const uint8_t* data() const { return buf_.data(); }
     size_t size() const { return buf_.size(); }
 
@@ -106,7 +115,7 @@ private:
     size_t   geometry_len_;
     uint32_t header_len_;
     uint64_t nodes_ = 0, blocks_ = 0;
-    bool     finished_ = false;
+    bool     complete_ = false;
     ByteBuffer buf_;
 };
 
@@ -119,9 +128,10 @@ struct CkptHeader {
     std::string index_id;
     uint64_t    node_count = 0;
     uint64_t    block_count = 0;
+    uint32_t    geometry_len = 0;
 };
 
-// One record, pointing into the LoadedCheckpoint that owns the bytes.
+// Borrows arrays from CheckpointReader.
 struct CkptRecord {
     uint32_t       parent_index;
     uint32_t       num_blocks;
@@ -132,40 +142,38 @@ struct CkptRecord {
     const int32_t*  swa_slots;
 };
 
-// Magic and version, then file size == header_len + records_len + 4; "" when they pass.
-std::string check_magic_and_size(const uint8_t* p, size_t avail, uint64_t file_size);
+// Returns an empty string for valid magic, version and file size.
+std::string check_magic_and_size(const CkptDiskHeader& header, uint64_t file_size);
 
-class LoadedCheckpoint {
+class CheckpointReader {
 public:
-    LoadedCheckpoint() = default;
-    LoadedCheckpoint(LoadedCheckpoint&& o) noexcept { *this = std::move(o); }
-    LoadedCheckpoint& operator=(LoadedCheckpoint&& o) noexcept;   // leaves o empty
+    CheckpointReader() = default;
+    CheckpointReader(CheckpointReader&& o) noexcept { *this = std::move(o); }
+    CheckpointReader& operator=(CheckpointReader&& o) noexcept;
 
-    // Magic and version, file size, crc, then the header fields' consistency; "" on success.
+    // Checks the header and CRC32C. Both validators return an empty string on success.
     std::string parse(ByteBuffer file);
-    // Record structure against this run's pool sizes (0 = no pool); "" on success, else cleared.
+    // Validate pool bounds and slot uniqueness before reading records or counts.
     std::string check_structure(uint32_t full_slots, uint32_t swa_slots, uint32_t mamba_slots);
 
-    bool parsed() const { return parsed_; }
+    bool parsed() const { return file_.size() != 0; }
     bool structure_checked() const { return structure_ok_; }
     const CkptHeader& header() const { return hdr_; }
     std::string_view geometry() const;
-    size_t num_records() const { return offsets_.size(); }     // after check_structure
-    CkptRecord record(size_t i) const;                         // after check_structure
-    const std::vector<int32_t>& used_slots(ComponentType c) const { return used_[(int)c]; }
-    uint32_t pool_slots(ComponentType c) const { return limit_[(int)c]; }   // after check_structure
+    size_t num_records() const { return offsets_.size(); }
+    CkptRecord record(size_t i) const;
+    uint64_t used_slot_count(ComponentType c) const { return used_count_[(int)c]; }
+    uint32_t pool_slots(ComponentType c) const { return limit_[(int)c]; }
     uint64_t file_size() const { return file_.size(); }
-    uint32_t file_crc32c() const;   // verified trailer of a parsed file
+    uint32_t file_crc32c() const;   // verified trailer
 
 private:
     ByteBuffer file_;
     CkptHeader hdr_;
-    uint32_t   geometry_len_ = 0;
-    bool       parsed_ = false;
-    bool       structure_ok_ = false;
-    std::vector<uint64_t> offsets_;                     // file offset of each record
-    std::vector<int32_t>  used_[NUM_COMPONENT_TYPES];   // slots the records hold, per pool
-    uint32_t              limit_[NUM_COMPONENT_TYPES] = {};   // pool sizes check_structure passed
+    bool structure_ok_ = false;
+    std::vector<uint64_t> offsets_;
+    std::array<uint64_t, NUM_COMPONENT_TYPES> used_count_{};
+    std::array<uint32_t, NUM_COMPONENT_TYPES> limit_{};
 };
 
 } // namespace radixshmem::persist

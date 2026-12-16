@@ -186,7 +186,7 @@ public:
     // (only cells still matching this rank). Empty list ok; flushes at end.
     struct EvictedKey { uint64_t first_hash; uint32_t tree_node_id; };
     void remove_evicted_from_rht(const EvictedKey* entries, int count);
-    // On rejoin, after stale routes have been removed and before serving remote operations.
+    // Republish after stale routes are cleared, before serving requests.
     void publish_restored_routes();
 
     // recycle_slots while the tree's reset_generation() is still `generation`, checked under its lock.

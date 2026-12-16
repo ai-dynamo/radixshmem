@@ -131,7 +131,7 @@ class ServerConfig:
     cluster: ClusterConfig = field(default_factory=ClusterConfig)
     persist_dir: str = ""
     persist_interval_s: float = 60
-    persist_fence_wait_s: float = 30   # wait for old writers before reusing slots
+    persist_fence_wait_s: float = 30   # wait for old writers
 
     def __post_init__(self) -> None:
         if self.persist_dir:
@@ -425,7 +425,7 @@ class RadixServer:
         self._cv = threading.Condition(threading.RLock())
         self._mode = MODE_STARTING
         self._index = self._iclient = self._store = self._backend = self._xfer = self._dreg = None
-        self._booting = None   # a persistent index inside bootstrap(), for close() to cancel
+        self._booting = None
         self._kv_events = None
         self._kv_sock = None
         self._greg: Optional[_ServerRegistry] = None
@@ -462,7 +462,7 @@ class RadixServer:
         transfer engine); ``waiting`` on return. A cluster node with a data
         plane then follows the geometry its peers publish; every server takes
         a client's ``configure``."""
-        # Lock before binding the socket, so a contender cannot disrupt a running server.
+        # Lock before binding to protect the active socket.
         if self.cfg.persist_dir:
             self._checkpoints = _Checkpoints(self.cfg)
         try:
@@ -566,7 +566,7 @@ class RadixServer:
         with self._cv:
             booting = self._booting
         if booting is not None:
-            _core._cancel_bootstrap(booting)   # the writer fence may otherwise wait its full time
+            _core._cancel_bootstrap(booting)   # interrupt the writer lock wait
         if self.monitor is not None:
             self.monitor.close()
             self.monitor = None
@@ -577,7 +577,7 @@ class RadixServer:
             self._rpc.stop(grace=1).wait()
             self._rpc = None
         if self._worker is not None and self._worker.is_alive():
-            # Never release the directory lock while a restore could still start a writer.
+            # Keep the checkpoint lock until bootstrap exits.
             self._worker.join(None if self._checkpoints else self.cfg.cluster.bootstrap_timeout_sec + 30)
         with self._jobs_mu:
             self._running = False
@@ -978,8 +978,7 @@ class RadixServer:
                 self._index, self._iclient, self._store = index, iclient, store
                 self._index_uuid = index_uuid
         except BaseException:
-            # The traceback keeps index alive past the return to waiting. Its destructor
-            # must not checkpoint or unlink while a retry bootstraps the same name.
+            # A traceback can keep the old writer alive across a retry.
             if self._checkpoints:
                 _core._finish_persistence(index)
             raise

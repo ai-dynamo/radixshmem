@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""A file-backed index-only client. Run as a child for kill points in the write protocol."""
+"""File-backed client for testing crashes during slot writes."""
 
 import os
 import signal
@@ -25,6 +25,18 @@ def payload(kind, h):
     return struct.pack("<QQ", int(h), int(kind)) * (SIZE // 16)
 
 
+def slot_hashes(path):
+    """Read v1 slot hashes by (pool, slot) independently of the writer."""
+    data = Path(path).read_bytes()
+    assert struct.unpack_from("<8sII", data) == (b"RSSLMETA", 1, 4096)
+    result = {}
+    for kind in (FULL, SWA, MAMBA):
+        count, offset = struct.unpack_from("<QQ", data, 280 + 16 * int(kind))
+        hashes = struct.unpack_from(f"<{count}Q", data, offset)
+        result.update(((kind, i), h) for i, h in enumerate(hashes))
+    return result
+
+
 class Storage:
     def __init__(self, directory, create=False, counts=COUNTS):
         self.data = Path(directory) / "storage.bin"
@@ -43,24 +55,21 @@ class Storage:
         assert 0 <= slot < self.counts[int(kind)]
         return HEADER + SIZE * (sum(self.counts[:int(kind)]) + slot)
 
-    def geometry(self, **changes):
-        fields = dict(block_size=4, full_slots=self.counts[0], swa_slots=self.counts[1],
-                      swa_window_blocks=2, mamba_slots=self.counts[2], storage_id=self.sid,
-                      slot_meta_path=self.meta)
-        return Geometry(**{**fields, **changes})
+    def geometry(self):
+        return Geometry(block_size=4, full_slots=self.counts[0], swa_slots=self.counts[1],
+                        swa_window_blocks=2, mamba_slots=self.counts[2], storage_id=self.sid,
+                        slot_meta_path=self.meta)
 
-    def put(self, client, hashes, kind=FULL, slots=None, crash=None):
+    def put(self, client, hashes, kind=FULL, crash=None):
         n = {FULL: len(hashes), SWA: 2, MAMBA: 1}[kind]
-        if slots is None:
-            slots = client.allocate_slots(n, kind)
+        slots = client.allocate_slots(n, kind)
         assert len(slots) == n
         self.write(kind, slots, hashes[-n:], crash)
         r = client.insert(np.asarray(hashes, dtype=np.uint64), slots, component=kind)
         assert r.error == InsertError.OK and not len(r.unused_slots)
-        return slots
 
     def write(self, kind, slots, hashes, crash=None):
-        """Writes hashes[i]'s bytes to slots[i] in the slot meta order: invalidate, data, hash."""
+        """Invalidate each slot before writing and publish its hash last."""
         w = SlotMetaWriter(self.meta)
         assert w.storage_id == self.sid and tuple(w.num_slots) == self.counts
 
@@ -73,8 +82,8 @@ class Storage:
                 slot, h = int(slot), int(h)
                 pos = self.offset(kind, slot)
                 if crash == "pqp":
-                    # A complete write of Q, then a partial rewrite of the original P.
-                    h = w.read(kind, slot)
+                    # Publish Q before partially restoring P.
+                    h = slot_hashes(self.meta)[kind, slot]
                     w.invalidate(kind, slot)
                     assert os.pwrite(data.fileno(), payload(kind, 900), pos) == SIZE
                     w.publish(kind, slot, 900)
@@ -84,9 +93,6 @@ class Storage:
                 assert os.pwrite(data.fileno(), b[:SIZE // 2], pos) == SIZE // 2
                 point("partial")
                 point("pqp")
-                if crash == "io_error":
-                    with self.data.open("rb") as readonly:
-                        os.pwrite(readonly.fileno(), b[SIZE // 2:], pos + SIZE // 2)
                 assert os.pwrite(data.fileno(), b[SIZE // 2:], pos + SIZE // 2) == SIZE // 2
                 point("data")
                 w.publish(kind, slot, h)
@@ -100,10 +106,10 @@ class Storage:
         assert q.common_hit == count
         if not count:
             return
-        w = SlotMetaWriter(self.meta)
+        meta = slot_hashes(self.meta)
         with self.data.open("rb") as f:
             def verify(kind, slot, h):
-                assert w.read(kind, int(slot)) == h
+                assert meta[kind, int(slot)] == h
                 assert os.pread(f.fileno(), SIZE, self.offset(kind, int(slot))) == payload(kind, h)
             assert sum(len(slots) for _, _, slots in q.full_fragments) == count
             for _, start, slots in q.full_fragments:
@@ -117,7 +123,7 @@ class Storage:
 
 
 if __name__ == "__main__":
-    # <dir> <name> <kill point> [pool]: reuses one slot of the pool and dies at the point.
+    # Reuse one slot and crash at the requested write step.
     directory, name, point, *pool = sys.argv[1:]
     kind = ComponentType(int(pool[0])) if pool else FULL
     storage = Storage(directory)

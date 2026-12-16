@@ -296,7 +296,7 @@ void RadixClient::publish_restored_routes() {
     constexpr size_t batch = 16384;
     for (size_t i = 0; i < routes.size(); i += batch)
         rht_->insert_batch(routes.data() + i, static_cast<int>(std::min(batch, routes.size() - i)));
-    rht_->flush_restored(routes);
+    rht_->flush();
 }
 
 void RadixClient::dist_flush() { if (rht_) rht_->flush(); }

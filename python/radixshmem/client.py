@@ -107,7 +107,7 @@ class PullResult:
 
     def _discard(self) -> None:
         self.finalize()
-        self.finalize = lambda: None  # the bound finalizer retains the mapping
+        self.finalize = lambda: None  # drop the finalizer's reference
 
 
 class PullJob:
@@ -409,8 +409,7 @@ class RadixClient:
             store = None
             try:
                 if info.geometry.get("storage_id"):
-                    # The shared lock may have waited for a restart. Never pair a new
-                    # mapping with cached READY and an old storage identity.
+                    # A restart while waiting for the lock can invalidate cached READY.
                     now = self._t.describe()
                     if now.mode != MODE_READY:
                         raise ServerNotReady(now.mode, now.last_error)
@@ -423,7 +422,7 @@ class RadixClient:
                                                    index=index)
                 _geometry.check_attached(info.geometry, index, store)
             except Exception:
-                del index, store  # the caller may retain the traceback
+                del index, store  # keep locks out of tracebacks
                 raise
             self._attached_uuid = uuid
             self._store, self._index = store, index
@@ -492,13 +491,13 @@ class RadixClient:
 
     @staticmethod
     def _abandon_pull(job: PullJob) -> None:
-        # An in-flight read can still reach its staging slots. Do not recycle them.
+        # Keep staging slots reserved for in-flight reads.
         job._cancelled = True
         if job._q is not None:
             job._q.finalize()
             job._q = None
         if not job._f.done():
-            # No executor will pick up a cancelled Future and notify wait_any().
+            # No executor will notify wait_any() on cancellation.
             job._f.set_exception(RuntimeError(f"job {job.job_id} was cancelled"))
         elif job._f.exception() is None:
             job._f.result()._discard()
@@ -661,7 +660,7 @@ class RadixClient:
             job._ticket = self._t.submit(job._items, timeout_ms)
         except Exception as e:  # noqa: BLE001
             self._slots.release()
-            # A lost Submit reply can leave an accepted push running.
+            # A push may still run after a lost reply.
             refused = isinstance(e, (rpc.ServerBusy, DataPlaneUnavailable))
             error = XFER_IN_FLIGHT if push and not refused else str(e)
             self._complete_any(job, [(False, 0, 0, error)] * len(job._items))
