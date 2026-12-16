@@ -107,9 +107,14 @@ def test_cli_and_modes(cfg, monkeypatch):
     args = ["--persist-dir", cfg.persist_dir, "--persist-interval-s", "11", "--persist-fence-wait-s", "3"]
     c = cli.build_config(cli.parse_args(args))
     assert (c.persist_dir, c.persist_interval_s, c.persist_fence_wait_s) == (cfg.persist_dir, 11, 3)
-    for bad in (dict(data_bytes=100), dict(cluster=ClusterConfig(expected_min_nodes=2)),
+    cluster = ClusterConfig(expected_min_nodes=2)
+    assert replace(cfg, cluster=cluster).distributed
+    off = RadixServer(replace(c, persist_dir="", cluster=cluster))
+    assert off._core_config(_core.ShmConfig(), {"register_chunk_tokens": 4096}).persist_fence_wait_s == 3
+    for bad in (dict(data_bytes=100), dict(data_bytes=100, cluster=cluster),
                 dict(persist_interval_s=0), dict(persist_interval_s=365 * 86400 + 1),
-                dict(persist_fence_wait_s=-1)):
+                dict(persist_fence_wait_s=-1),
+                dict(persist_dir="", cluster=cluster, persist_fence_wait_s=float("inf"))):
         with pytest.raises(ValueError):
             replace(cfg, **bad)
     if Path("/dev/hugepages").is_dir() and _core._is_hugetlbfs("/dev/hugepages"):

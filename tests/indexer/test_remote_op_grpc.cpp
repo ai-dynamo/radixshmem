@@ -933,6 +933,13 @@ void test_deadline_skips_allocate_and_query() {
     assert(cli.insert(h.data(), n, 0, n, a.slots.data(), true).error == InsertError::OK);
     QueryReply late = node.svc->query(h.data(), n, rq(true), past);
     assert(late.status == RemoteStatus::TIMEOUT && late.hit_length == 0);
+    node.tree->tree().write_lock();
+    const auto deadline = std::chrono::system_clock::now() + std::chrono::milliseconds(80);
+    std::thread parked([&] { late = node.svc->query(h.data(), n, rq(true), deadline); });
+    std::this_thread::sleep_until(deadline + std::chrono::milliseconds(20));
+    node.tree->tree().write_unlock();
+    parked.join();
+    assert(late.status == RemoteStatus::TIMEOUT && late.pin.empty());
     expect_healthy(*node.client);
 
     GrpcRemoteOpClientTransport impatient(target_of(server.port()), 200, kInstance);

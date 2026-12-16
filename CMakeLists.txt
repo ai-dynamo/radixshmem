@@ -633,6 +633,7 @@ endif()
 # ==================== Benchmarks (NOT in ctest) ====================
 set(_benches
     bench_insert
+    bench_persist
     bench_evict
     bench_multiprocess
     bench_query

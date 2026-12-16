@@ -59,7 +59,7 @@ The layout of one tree, fixed when the server creates it; processes that attach 
 |---|---|---|---|
 | `name` | `std::string` | `"/radixshmem"` | shm name; in a cluster `_<node_name>` is appended. |
 | `shm` | `ShmConfig` | `{}` | See [1.1](#11-shmconfig). |
-| `persist_fence_wait_s` | `double` | `30` | Seconds to wait for old writers when restoring or starting a persistent index. |
+| `persist_fence_wait_s` | `double` | `30` | Seconds to wait for old writers before slot reuse, including cluster restarts with checkpoints disabled. |
 | `rank` | `int` | `0` | Output: the rank etcd assigned, set by `bootstrap()`. |
 | `world_size` | `int` | `1` | Output: the cluster's node count after `bootstrap()`. On input, > 1 selects cluster mode. |
 | `registry` | `std::string` | `"etcd://127.0.0.1:2379"` | etcd endpoint. |
@@ -579,13 +579,15 @@ The server goes from `starting` to `waiting` (no geometry yet), `configuring` an
 
 #### Restarting a persistent index
 
-Persistence is limited to standalone index-only servers. Cluster startup rejects persistence and checkpoint restore. A push still addresses the target by rank, so a request carrying slots from an earlier instance could overwrite or recycle slots in the new one.
+Each index-only server checkpoints and restores its own storage. In a cluster, configure every node with its local slot counts, `storage_id` and `slot_meta_path`. Use a separate checkpoint directory per node when servers share a filesystem and a name. Keep the node name stable across restarts.
+
+During startup each node rebuilds its local tree, joins the cluster and publishes the restored routes under its assigned rank. Wait for every node to report READY before resuming cross-node transfers. Drain all local and incoming writes before replacing storage or restarting the cluster.
 
 See [persistent index-only storage](#57-persistent-index-only-storage) for setup, the slot meta layout and a runnable example. Upgrade every client and independent I/O process before enabling persistence. Keep the same region name, shared memory mounts and storage identity across restarts of the same storage.
 
-A persistent server creates the lock file `/dev/shm/<index_name>.lock`, with leading slashes removed and internal slashes replaced by underscores, on its first startup. While the file exists, every index attach takes a shared lock on it before opening the region, including `local_read_only` and in-process clients. An attach that finds the file only after opening the region opens it again with the lock. Only the read-only monitor skips it. All processes **must share the same `/dev/shm` mount**, even when using a shared hugetlbfs mount. Reserve this name and never remove the lock file. Recreating it splits writers across inodes. Clients that attached while no lock file existed, such as clients of a server without persistence, hold no lock. Stop them before enabling persistence on existing storage. The checkpoint directory has a separate `<stem>.ckpt.lock` for the lifetime of the server.
+A persistent server creates the lock file `/dev/shm/<index_name>.lock`, with leading slashes removed and internal slashes replaced by underscores, on its first startup. While the file exists, every index attach takes a shared lock on it before opening the region, including `local_read_only` and in-process clients. An attach that finds the file only after opening the region opens it again with the lock. Only the read-only monitor skips it. All processes using the same local index **must share the same `/dev/shm` mount**, even when using a shared hugetlbfs mount. Reserve this name and never remove the lock file. Recreating it splits writers across inodes. Clients that attached while no lock file existed, such as clients of a server without persistence, hold no lock. Stop them before enabling persistence on existing storage. The checkpoint directory has a separate `<stem>.ckpt.lock` for the lifetime of the server.
 
-On each persistent startup, even with no checkpoint, the server waits for exclusive access before reading slot meta. It holds the lock until it publishes the rebuilt or empty tree. `close()` cancels a wait in progress; a startup that already holds the lock completes first. Clients attempting to attach during recovery wait for publication. A persistent Python client rechecks the UUID on first attach and rejects a cached READY from another instance. An attach that fails during a restart may need a new client.
+On each persistent startup, even with no checkpoint, the server waits for exclusive access before reading slot meta. A cluster node that restarts with checkpointing disabled also waits for writers if the index lock file exists. It holds the lock until it publishes the rebuilt or empty tree. `close()` cancels a wait in progress; a startup that already holds the lock completes first. Clients attempting to attach during recovery wait for publication. A persistent Python client rechecks the UUID on first attach and rejects a cached READY from another instance. An attach that fails during a restart may need a new client.
 
 1. Check for [index replacement](#geometry-and-index-identity) in every long-lived client. If the UUID changes or disappears, stop using old slot IDs. A reset alone does not require reattachment.
 2. Stop submitting work, drain all data and meta writes, then call `client.close()`. Do this before waiting for the replacement server to become ready, since it needs your shared lock to be released. Drop references to the old index, query results, finalizers and derived views or arrays. The shared lock lasts until the last mapping is released. Children created by fork can retain it until they detach, exec or exit.
@@ -745,7 +747,7 @@ The server checkpoints the index, including the mapping from prefix hashes to sl
 
 #### Configure the server and storage
 
-Use a standalone server with `data_bytes=0` (omit `--data-bytes` on the CLI). Set the options on `ServerConfig` or pass the corresponding flags to `radix-server`.
+Use an index-only server with `data_bytes=0` (omit `--data-bytes` on the CLI). Set the options on `ServerConfig` or pass the corresponding flags to `radix-server`.
 
 | Server option | CLI flag | Default | Effect |
 |---|---|---|---|
@@ -891,7 +893,9 @@ The server keeps one checkpoint, `<stem>.ckpt`. It writes a temporary file, sync
 | FULL hash zero or slot entry missing the expected hash | Keep the matching prefix up to the first bad block. Drop that block, its suffix and dependent descendants. |
 | SWA or MAMBA entry mismatch | Drop the affected auxiliary entry. SWA requires its FULL block, and MAMBA requires the complete FULL path to its endpoint. |
 
-**Eviction and reset do not invalidate stored bytes.** Before the next checkpoint succeeds, an older checkpoint can restore an evicted or reset entry whose slot meta still matches. To invalidate all content, clear every meta entry while writers are stopped or change the storage identity. For a bad slot, invalidate its meta entry and prevent further live reads separately. The running tree does not consult slot meta on queries.
+**Eviction and reset do not invalidate stored bytes.** Before the next checkpoint succeeds, an older checkpoint can restore an evicted or reset entry whose slot meta still matches. For a bad slot, invalidate its meta entry and prevent further live reads separately. The running tree does not consult slot meta on queries.
+
+To discard all cached content, pause requests and drain all local and incoming peer writes. Call `meta.invalidate_all()` before `client.reset()`, even if checkpointing is temporarily disabled. This clears all pools in place and preserves the header, storage ID and open handles. If clearing fails, keep requests paused and retry the full operation. For power-loss protection, call `meta.sync()` after clearing or discard the storage on reboot.
 
 #### Rebuild or back up storage
 

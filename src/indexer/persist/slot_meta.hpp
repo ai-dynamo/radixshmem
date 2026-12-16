@@ -132,6 +132,8 @@ public:
     // Throw std::out_of_range for a slot outside the pool and std::system_error on I/O errors,
     // EIO when the file has shrunk.
     void invalidate(ComponentType c, uint64_t slot);
+    // Drain all writers first. On error, retry the full clear before resetting the index.
+    void invalidate_all();
     void publish(ComponentType c, uint64_t slot, uint64_t hash);   // invalid_argument for 0
     uint64_t read(ComponentType c, uint64_t slot) const;
     // fdatasync: with power-loss protection, after invalidations and before the data writes.

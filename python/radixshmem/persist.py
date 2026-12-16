@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Standalone index-only persistence. The storage owner creates the slot meta
+"""Per-node index-only persistence. The storage owner creates the slot meta
 file once per storage incarnation. Before reusing a slot, call
 `SlotMetaWriter.invalidate(component, slot)`, finish writing the data, call
 `publish(component, slot, hash)`, then insert the slot into the index.

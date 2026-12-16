@@ -29,7 +29,7 @@ constexpr const char* kSites[] = {OPEN,          FSTAT,        READ,          WR
                                   FSYNC,         CLOSE,        RENAME,        UNLINK,
                                   DIR_FSYNC,     META_OPEN,    META_FSTAT,    META_READ,
                                   EXPORT,        BEFORE_RENAME, AFTER_RENAME, AFTER_FAILURE,
-                                  ATTACH_UNLOCKED};
+                                  ATTACH_UNLOCKED, META_CLEAR};
 
 struct Entry {
     Spec     spec;

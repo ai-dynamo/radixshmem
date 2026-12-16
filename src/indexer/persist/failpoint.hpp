@@ -28,6 +28,7 @@ inline constexpr const char* DIR_FSYNC = "ckpt.dir_fsync";
 inline constexpr const char* META_OPEN = "meta.open";
 inline constexpr const char* META_FSTAT = "meta.fstat";
 inline constexpr const char* META_READ = "meta.read";       // the header, then each pool's array
+inline constexpr const char* META_CLEAR = "meta.clear";
 // Points: error is ignored.
 inline constexpr const char* EXPORT = "ckpt.export";              // read lock held, before the walk
 inline constexpr const char* BEFORE_RENAME = "ckpt.before_rename";  // .tmp written and closed

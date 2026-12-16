@@ -71,7 +71,7 @@ struct RadixServerConfig {
     std::string       cluster_id = "default";   // etcd key namespace: radix/<cluster_id>/...
     std::string       node_name  = "";          // etcd identity; empty → auto "node<host-ip>"
 
-    // Periodic checkpoints of the tree; off while persist.dir is empty. Standalone only for now.
+    // Periodic checkpoints of this node's index. An empty persist.dir disables them.
     persist::WorkerConfig persist;
     double persist_fence_wait_s = 30;
 };
@@ -104,7 +104,7 @@ public:
 
     // Before bootstrap(), which then restores the tree from `ck` (design 6.4 steps 4-8) instead
     // of starting empty. `ck` passed check_structure with this config's pool sizes; storage_id
-    // and slot_meta_path (absolute) are this run's. Standalone only. Throws std::logic_error after
+    // and slot_meta_path (absolute) belong to this node. Throws std::logic_error after
     // bootstrap().
     void set_restore(std::shared_ptr<const persist::LoadedCheckpoint> ck, std::string storage_id,
                      std::string slot_meta_path);

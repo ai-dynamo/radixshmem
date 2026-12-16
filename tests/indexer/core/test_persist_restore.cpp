@@ -733,9 +733,6 @@ static void test_server() {
     RadixServerConfig other = sc;
     other.shm.max_blocks = 256;
     assert(rejects(other, ck, meta_path, "pool sizes"));
-    other = sc;
-    other.expected_min_nodes = 2;
-    assert(rejects(other, ck, meta_path, "not supported in cluster mode"));
     {
         RadixServer srv(sc);
         assert(throws<std::invalid_argument>([&] { srv.set_restore(nullptr, kStore, meta_path); }));

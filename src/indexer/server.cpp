@@ -609,15 +609,7 @@ bool RadixServer::bootstrap() {
     const float held_ratio = cfg_.writeback_max_held_ratio;
     if (cfg_.writeback_enabled && !(held_ratio > 0.0f && held_ratio <= 1.0f))
         throw std::runtime_error("RadixServer: writeback_max_held_ratio must be in (0, 1]");
-    // A push can still arrive with slots allocated by a previous instance.
-    // Keep both cluster gates until writes, inserts and recycling bind to that instance.
-    if (cfg_.persist.enabled()) {
-        if (distributed)
-            throw std::runtime_error("RadixServer: persistence is not supported in cluster mode yet");
-        persist::validate(cfg_.persist);
-    }
-    if (src && distributed)
-        throw std::runtime_error("RadixServer: restore is not supported in cluster mode yet");
+    if (cfg_.persist.enabled()) persist::validate(cfg_.persist);
     if (distributed) {
         read_rht_env();
         read_peer_index_env();
@@ -648,10 +640,13 @@ bool RadixServer::bootstrap() {
     if (distributed && !cfg_.node_name.empty())
         shm_name = cfg_.name + "_" + cfg_.node_name;
 
-    // Even a cold start can reuse an old writer's slots. Hold through publication so
-    // a client with cached READY cannot open the old tree after the fence.
+    // Fence old local and peer writers until the new tree is attachable, even on a cold start.
+    std::optional<persist::WriterLock> peer_fence;
+    if (distributed && persist::WriterLock::file_exists(shm_name + ".peer"))
+        peer_fence.emplace(shm_name + ".peer", cfg_.persist_fence_wait_s, &bootstrap_cancelled_);
     std::optional<persist::WriterLock> fence;
-    if (cfg_.persist.enabled() || src) {
+    // A cluster node can restart with checkpoints disabled while old writers still hold this lock.
+    if (cfg_.persist.enabled() || src || (distributed && persist::WriterLock::file_exists(shm_name))) {
         fence.emplace(shm_name, cfg_.persist_fence_wait_s, &bootstrap_cancelled_);
         if (bootstrap_cancelled_.load(std::memory_order_relaxed))   // the first flock succeeded
             throw std::runtime_error("RadixServer: bootstrap cancelled");
@@ -772,8 +767,7 @@ bool RadixServer::bootstrap() {
                     keys.push_back({e.first_hash, e.tree_node_id});
                 ec->remove_evicted_from_rht(keys.data(), (int)keys.size());
             });
-        // Dormant while cluster restore is gated above. A cold start has no
-        // snapshot to publish and must not scan the node pool.
+        // Use the rank assigned at rendezvous. A cold start has no routes to publish.
         if (restore_report_) {
             std::lock_guard<std::mutex> g(svc_client_mu_);
             svc_client_->publish_restored_routes();

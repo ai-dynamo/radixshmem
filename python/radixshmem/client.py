@@ -621,15 +621,13 @@ class RadixClient:
                 if job is None:
                     continue
                 replies = rep["done"].get(ticket)
-                if replies is None:
-                    # A push the server may still be writing: its slots stay reserved until the lease runs out.
-                    lost_as = XFER_IN_FLIGHT if isinstance(job, PushJob) else lost
-                    replies = [(False, 0, 0, lost_as)] * len(job._items)
                 if isinstance(job, PushJob):
+                    if not replies or len(replies) != len(job._items):
+                        replies = [(False, 0, 0, XFER_IN_FLIGHT)] * len(job._items)
                     self._settle_later(job, replies)
                 else:
                     try:
-                        self._complete(job, replies)
+                        self._complete(job, replies or [(False, 0, 0, lost)] * len(job._items))
                     except Exception as e:  # noqa: BLE001
                         if job._q is not None:
                             job._q.finalize()
@@ -661,9 +659,12 @@ class RadixClient:
             return
         try:
             job._ticket = self._t.submit(job._items, timeout_ms)
-        except Exception as e:  # noqa: BLE001 - busy or unreachable server: nothing moves
+        except Exception as e:  # noqa: BLE001
             self._slots.release()
-            self._complete_any(job, [(False, 0, 0, str(e))] * len(job._items))
+            # A lost Submit reply can leave an accepted push running.
+            refused = isinstance(e, (rpc.ServerBusy, DataPlaneUnavailable))
+            error = XFER_IN_FLIGHT if push and not refused else str(e)
+            self._complete_any(job, [(False, 0, 0, error)] * len(job._items))
             return
         with self._mu:
             closed = self._closed

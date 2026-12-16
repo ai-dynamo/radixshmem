@@ -194,6 +194,8 @@ void bind_persist(py::module_& m) {
         .def_property_readonly("storage_id", [](const SlotMetaWriter& w) { return w.header().storage_id; })
         .def_property_readonly("num_slots", [](const SlotMetaWriter& w) { return w.header().num_slots; })
         .def("invalidate", &SlotMetaWriter::invalidate, py::call_guard<py::gil_scoped_release>())
+        .def("invalidate_all", &SlotMetaWriter::invalidate_all, py::call_guard<py::gil_scoped_release>(),
+             "Clear every pool in place after draining writers and before resetting the index.")
         .def("publish", &SlotMetaWriter::publish, py::call_guard<py::gil_scoped_release>())
         .def("read", &SlotMetaWriter::read, py::call_guard<py::gil_scoped_release>())
         .def("sync", &SlotMetaWriter::sync, py::call_guard<py::gil_scoped_release>());

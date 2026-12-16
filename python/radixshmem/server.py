@@ -131,16 +131,16 @@ class ServerConfig:
     cluster: ClusterConfig = field(default_factory=ClusterConfig)
     persist_dir: str = ""
     persist_interval_s: float = 60
-    persist_fence_wait_s: float = 30   # wait for old writers before reading slot meta
+    persist_fence_wait_s: float = 30   # wait for old writers before reusing slots
 
     def __post_init__(self) -> None:
         if self.persist_dir:
-            if not self.index_only or self.distributed:
-                raise ValueError("--persist-dir requires a standalone index-only server")
+            if not self.index_only:
+                raise ValueError("--persist-dir requires an index-only server")
             if not 1 <= self.persist_interval_s <= 365 * 86400:
                 raise ValueError("persist_interval_s must be between 1 second and 1 year")
-            if not math.isfinite(self.persist_fence_wait_s) or self.persist_fence_wait_s < 0:
-                raise ValueError("persist_fence_wait_s must be finite and nonnegative")
+        if not math.isfinite(self.persist_fence_wait_s) or self.persist_fence_wait_s < 0:
+            raise ValueError("persist_fence_wait_s must be finite and nonnegative")
         if self.data_bytes < 0:
             raise ValueError("data_bytes must be >= 0")
         for k in ("swa_ratio", "mamba_ratio"):
@@ -931,8 +931,7 @@ class RadixServer:
     def _core_config(self, shm, g) -> "_core.RadixServerConfig":
         cc = _core.RadixServerConfig()
         cc.name, cc.shm = self.cfg.name, shm
-        if self._checkpoints:
-            cc.persist_fence_wait_s = self.cfg.persist_fence_wait_s
+        cc.persist_fence_wait_s = self.cfg.persist_fence_wait_s
         cc.register_chunk_tokens = int(g["register_chunk_tokens"])
         cc.writeback_enabled = self._wb_handler is not None
         cc.writeback_max_held_ratio = float(self.cfg.writeback_max_held_ratio)
@@ -951,7 +950,7 @@ class RadixServer:
         cc = self._core_config(shm, g)
         index_uuid = uuid.uuid4().hex
         index = self._checkpoints.index(cc, g, index_uuid) if self._checkpoints else _core.RadixServer(cc)
-        if self._checkpoints:
+        if self._checkpoints or c.distributed:
             with self._cv:   # close() sets _stop before it reads _booting
                 if self._stop.is_set():
                     raise RuntimeError("server is closing")

@@ -648,9 +648,6 @@ static void test_server_wiring() {
         RadixServerConfig sc;
         sc.name = "/rsm_pw_srv3";
         sc.persist = worker_cfg(d);
-        sc.expected_min_nodes = 2;
-        assert(rejects(sc, "not supported in cluster mode"));
-        sc.expected_min_nodes = 0;
         sc.persist.stem = "a/b";
         assert(rejects(sc, "persist: stem"));
         sc.persist.stem = "idx";

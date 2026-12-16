@@ -396,6 +396,22 @@ void SlotMetaWriter::put(ComponentType c, uint64_t slot, uint64_t value) {
 
 void SlotMetaWriter::invalidate(ComponentType c, uint64_t slot) { put(c, slot, 0); }
 
+void SlotMetaWriter::invalidate_all() {
+    // Clear the arrays in place so existing workers keep using the same file.
+    static constexpr uint8_t zeros[64 * 1024] = {};
+    for (int k = 0; k < NUM_COMPONENT_TYPES; ++k) {
+        uint64_t off = hdr_.array_offset[k];
+        uint64_t left = hdr_.num_slots[k] * sizeof(uint64_t);
+        while (left) {
+            const size_t n = std::min<uint64_t>(left, sizeof(zeros));
+            if (const int e = sys::pwrite_all(fd_, zeros, n, off, fp::META_CLEAR))
+                throw std::system_error(e, std::generic_category(), "slot meta: invalidate_all");
+            off += n;
+            left -= n;
+        }
+    }
+}
+
 void SlotMetaWriter::publish(ComponentType c, uint64_t slot, uint64_t hash) {
     if (hash == 0) throw std::invalid_argument("slot meta: hash 0 means invalid; use invalidate()");
     put(c, slot, hash);

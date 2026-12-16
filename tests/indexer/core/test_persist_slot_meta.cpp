@@ -246,6 +246,33 @@ static void test_create_layout() {
     TEST_PASS();
 }
 
+static void test_invalidate_all() {
+    TEST_BEGIN("invalidate_all: partial error, retry, all pools and existing handles");
+    TempDir d;
+    const std::string path = d.file("clear.meta");
+    const PoolSlots sizes = {16385, 7, 3};
+    create(path, kStore, sizes);
+    const Bytes empty = read_file(path);
+    SlotMetaWriter owner(path), worker(path);
+    worker.publish(ComponentType::FULL, 0, 1);
+    worker.publish(ComponentType::FULL, 8192, 2);
+    worker.publish(ComponentType::FULL, sizes[F] - 1, 3);
+    worker.publish(ComponentType::SWA, sizes[S] - 1, 4);
+    worker.publish(ComponentType::MAMBA, sizes[M] - 1, 5);
+    fp::set(fp::META_CLEAR, {fp::Action::ERROR, EIO, 1, 1});
+    assert(throws<std::system_error>([&] { owner.invalidate_all(); }));
+    fp::clear_all();
+    assert(worker.read(ComponentType::FULL, 0) == 0);
+    assert(worker.read(ComponentType::MAMBA, sizes[M] - 1) == 5);
+    owner.invalidate_all();
+    assert(read_file(path) == empty);
+    assert(worker.read(ComponentType::MAMBA, sizes[M] - 1) == 0);
+    worker.publish(ComponentType::FULL, 0, 42);
+    assert(owner.read(ComponentType::FULL, 0) == 42);
+    assert(load_slot_meta(path, kStore, sizes).arrays.pool[F][0] == 42);
+    TEST_PASS();
+}
+
 static void test_writer() {
     TEST_BEGIN("writer: 8-byte entries, bounds, header untouched, concurrent writers");
     TempDir d;
@@ -283,6 +310,9 @@ static void test_writer() {
     create(p2, kStore, {10, 0, 0});
     {
         SlotMetaWriter w(p2);
+        w.publish(ComponentType::FULL, 9, 1);
+        w.invalidate_all();
+        assert(w.read(ComponentType::FULL, 9) == 0);
         assert(throws<std::out_of_range>([&] { w.publish(ComponentType::SWA, 0, 1); }));
     }
     // Files that are not slot meta files.
@@ -759,6 +789,7 @@ int main() {
     printf("test_persist_slot_meta\n");
     test_create_layout();
     test_writer();
+    test_invalidate_all();
     test_header_checks();
     test_other_layouts();
     test_load_errors();
