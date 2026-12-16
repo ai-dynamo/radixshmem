@@ -30,6 +30,7 @@ bytes are a function of the block hash h: FULL [h, h+1, ...], SWA [~h, ~h+1,
 import argparse
 import asyncio
 import glob
+import hashlib
 import json
 import math
 import os
@@ -108,6 +109,8 @@ class Config:
     trace_sessions: int = 0           # 0 = every trace in the file
     trace_speedup: float = 1.0
     trace_stagger: float = 1.0        # seconds between the first traces' starts
+    trace_loop: bool = False          # at the end of the file start over, every pass under new salts
+    trace_idle_max_s: float = 0.0     # > 0: gaps between a session's requests capped at this (trace time)
     subagent_sticky: float = 0.0      # chance a subagent starts on the main stream's worker
     decode_nodes: int = 0
     faults: List[str] = field(default_factory=list)   # T:W:kill|stop|leave[:BACK]
@@ -191,6 +194,12 @@ def parse_args():
     p.add_argument("--trace-sessions", type=int, default=d.trace_sessions, help="0 = all")
     p.add_argument("--trace-speedup", type=float, default=d.trace_speedup)
     p.add_argument("--trace-stagger", type=float, default=d.trace_stagger)
+    p.add_argument("--trace-loop", action="store_true",
+                   help="at the end of the file start over: every pass replays the sessions again as new ones "
+                        "(another salt), until --trace-sessions or the duration")
+    p.add_argument("--trace-idle-max-s", type=float, default=d.trace_idle_max_s,
+                   help="> 0: cap each gap between a session's consecutive requests at this many seconds of "
+                        "trace time, before --trace-speedup")
     p.add_argument("--subagent-sticky", type=float, default=d.subagent_sticky)
     p.add_argument("--decode-nodes", type=int, default=d.decode_nodes,
                    help="the last N ranks are decode servers: prefill ranks write back to them, "
@@ -451,6 +460,9 @@ class Worker:
         c = self.client
         if "gen_sid" in hdr:
             hashes = session_hashes(self.cfg, hdr["gen_sid"], hdr["input_blocks"] + hdr["output_blocks"])
+        elif "trace_salt" in hdr:
+            ids = np.frombuffer(payload, dtype=np.int32).astype(np.int64)
+            hashes = radixshmem.compute_hashes(np.concatenate(([hdr["trace_salt"]], ids)), 1)[1:]
         else:
             hashes = np.frombuffer(payload, dtype=np.uint64)
         inp = hashes[:hdr["input_blocks"]]
@@ -966,27 +978,37 @@ async def session_loop(cfg: Config, conns: List[WorkerConn], rec: Recorder,
 
 @dataclass
 class TraceStream:
-    times: List[float]
-    hashes: List[np.ndarray]
+    times: np.ndarray           # replay offsets from the session's first request, trace seconds
+    ids: List[np.ndarray]       # per request: the trace's block ids (int32, local to the session)
     subagent: bool
 
 
-def load_trace(line: str):
-    """One AgentX session: the main stream and one stream per subagent group.
-    hash_ids are local to the session, so a session salt keeps them apart."""
+def load_trace(line: str, idle_max_s: float = 0.0):
+    """One AgentX session: its id, its largest block id, the main stream and one stream per subagent
+    group. The gaps between the session's consecutive requests are capped at idle_max_s (0 = as recorded)."""
     r = json.loads(line)
-    salt = int(r["id"][:15], 16)
-
-    def stream(reqs, sub):
-        reqs = [q for q in reqs if q.get("hash_ids")]
-        return TraceStream([float(q["t"]) for q in reqs],
-                           [radixshmem.compute_hashes(np.asarray([salt] + q["hash_ids"], dtype=np.int64), 1)[1:]
-                            for q in reqs], sub)
-
     reqs = r["requests"]
-    streams = [stream([q for q in reqs if q.get("type") != "subagent"], False)]
-    streams += [stream(g["requests"], True) for g in reqs if g.get("type") == "subagent"]
-    return [st for st in streams if st.times]
+    groups = [[q for q in reqs if q.get("type") != "subagent"]]
+    groups += [g["requests"] for g in reqs if g.get("type") == "subagent"]
+    groups = [[q for q in g if q.get("hash_ids")] for g in groups]
+    times = [np.zeros(len(g)) for g in groups]
+    now, prev = 0.0, None
+    for t, k, i in sorted((float(q["t"]), k, i) for k, g in enumerate(groups) for i, q in enumerate(g)):
+        if prev is not None:
+            now += min(t - prev, idle_max_s) if idle_max_s > 0 else t - prev
+        prev = t
+        times[k][i] = now
+    streams = [TraceStream(times[k], [np.asarray(q["hash_ids"], dtype=np.int32) for q in g], k > 0)
+               for k, g in enumerate(groups) if g]
+    top = max((int(ids.max()) for st in streams for ids in st.ids if len(ids)), default=0)
+    return r["id"], top, streams
+
+
+def trace_salt(trace_id: str, copy: int) -> int:
+    """hash_ids are local to a session: the salt keeps sessions, and copies of one, apart."""
+    if copy == 0:
+        return int(trace_id[:15], 16)
+    return int.from_bytes(hashlib.blake2b(f"{trace_id}/{copy}".encode(), digest_size=8).digest(), "little") >> 4
 
 
 def trace_block_size(path: str) -> int:
@@ -995,20 +1017,41 @@ def trace_block_size(path: str) -> int:
 
 
 class TraceFeed:
+    """The file's sessions in order; with --trace-loop every one is parsed once and kept, and each
+    pass after the first replays them under new salts."""
+
     def __init__(self, cfg: Config):
         self.f = open(cfg.trace)
+        self.loop, self.idle_max_s = cfg.trace_loop, cfg.trace_idle_max_s
         self.left = cfg.trace_sessions or -1
-        self.sid = 0
+        self.sid = self.pos = self.copy = 0
+        self.cache: list = []
         self.lock = threading.Lock()
 
     def next(self):
         with self.lock:
-            line = self.f.readline() if self.left != 0 else ""
-            if not line:
+            if self.left == 0:
                 return None
+            copy = self.copy
+            if copy == 0:
+                line = self.f.readline()
+                if line:
+                    item = load_trace(line, self.idle_max_s)
+                    if self.loop:
+                        self.cache.append(item)
+                elif not (self.loop and self.cache):
+                    return None
+                else:
+                    copy = self.copy = 1
+            if copy > 0:
+                item = self.cache[self.pos]
+                self.pos += 1
+                if self.pos == len(self.cache):
+                    self.pos, self.copy = 0, self.copy + 1
             self.left -= 1
             sid, self.sid = self.sid, self.sid + 1
-        return sid, load_trace(line)
+        trace_id, top, streams = item
+        return sid, trace_salt(trace_id, copy), top, streams
 
 
 async def trace_loop(cfg: Config, conns: List[WorkerConn], rec: Recorder,
@@ -1019,17 +1062,16 @@ async def trace_loop(cfg: Config, conns: List[WorkerConn], rec: Recorder,
         item = await asyncio.to_thread(feed.next)
         if item is None:
             return
-        sid, streams = item
-        seen: set = set()
+        sid, salt, top, streams = item
+        seen = np.zeros(top + 1, dtype=bool)   # blocks of this session's finished requests
         main_w = [rng.randrange(len(conns))]
-        base = min(st.times[0] for st in streams)
         t0 = time.monotonic()
         seq = [0]
 
         async def play(st: TraceStream) -> bool:
             w = -1
-            for i, (t, h) in enumerate(zip(st.times, st.hashes)):
-                wait = t0 + (t - base) / cfg.trace_speedup - time.monotonic()
+            for i, (t, ids) in enumerate(zip(st.times, st.ids)):
+                wait = t0 + t / cfg.trace_speedup - time.monotonic()
                 if wait > 0:
                     try:
                         await asyncio.wait_for(stop_new.wait(), wait)
@@ -1045,23 +1087,21 @@ async def trace_loop(cfg: Config, conns: List[WorkerConn], rec: Recorder,
                     w = rng.randrange(len(conns))
                 if not st.subagent:
                     main_w[0] = w
-                ids = h.tolist()
-                hist = 0
-                while hist < len(ids) and ids[hist] in seen:
-                    hist += 1
+                held = seen[ids]
+                hist = len(ids) if held.all() else int(np.argmin(held))
                 req = {"req_id": (sid << 20) | seq[0], "session_id": sid, "turn": i,
                        "history_blocks": hist, "input_blocks": len(ids), "output_blocks": 0,
-                       "visits": []}
+                       "visits": [], "trace_salt": salt}
                 seq[0] += 1
                 in_flight[0] += 1
                 try:
-                    w, done = await send_turn(conns, rec, rng, w, req, h.tobytes())
+                    w, done = await send_turn(conns, rec, rng, w, req, ids.tobytes())
                 finally:
                     in_flight[0] -= 1
                 if not st.subagent:
                     main_w[0] = w
                 rec.record(req, done)
-                seen.update(ids)
+                seen[ids] = True
             return False
 
         truncated = await asyncio.gather(*(play(st) for st in streams))
@@ -1527,8 +1567,9 @@ def run_launcher(cfg: Config) -> int:
     cfg.run_id = f"{os.getpid():x}{int(time.time()) & 0xffff:x}"
     if cfg.trace:
         cfg.block_size = trace_block_size(cfg.trace)
-        print(f"trace {cfg.trace}: block {cfg.block_size} tokens, sessions {cfg.trace_sessions or 'all'}, "
-              f"speedup {cfg.trace_speedup:g}, {cfg.concurrency} at a time")
+        print(f"trace {cfg.trace}: block {cfg.block_size} tokens, sessions {cfg.trace_sessions or 'all'}"
+              f"{' (looped)' if cfg.trace_loop else ''}, speedup {cfg.trace_speedup:g}, idle cap "
+              f"{cfg.trace_idle_max_s or 'none'}, {cfg.concurrency} at a time")
     workdir = cfg.workdir or f"/tmp/agentic_stress_{os.getpid()}"
     os.makedirs(workdir, exist_ok=True)
     cfg.workdir = workdir
