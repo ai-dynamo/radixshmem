@@ -15,6 +15,7 @@
 #include <linux/magic.h>
 #include <sys/vfs.h>
 
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -138,7 +139,7 @@ void bind_persist(py::module_& m) {
 
     m.def("quarantine_checkpoint", &quarantine_checkpoint, py::arg("dir"), py::arg("stem"),
           py::call_guard<py::gil_scoped_release>(),
-          "Renames <stem>.ckpt to <stem>.ckpt.bad, replacing an older .bad.");
+          "Renames <stem>.ckpt to <stem>.ckpt.bad, replacing an older .bad, then syncs the directory.");
 
     m.def("_is_hugetlbfs", [](const std::string& dir) {
         struct statfs fs{};
@@ -172,6 +173,15 @@ void bind_persist(py::module_& m) {
         out["last_errno"] = p.last_errno;
         out["restore_dropped_blocks"] = p.restore_dropped_blocks;
         return out;
+    });
+
+    py::register_local_exception_translator([](std::exception_ptr p) {
+        try {
+            if (p) std::rethrow_exception(p);
+        } catch (const SlotMetaIOError& e) {
+            auto args = py::make_tuple(e.code().value(), utf8_lossy(e.what()), utf8_lossy(e.path));
+            py::set_error(PyExc_OSError, args);
+        }
     });
 
     m.def("create_slot_meta", &create_slot_meta, py::arg("path"), py::arg("storage_id"),

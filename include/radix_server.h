@@ -94,7 +94,7 @@ public:
     RadixServer(const RadixServer&) = delete;
     RadixServer& operator=(const RadixServer&) = delete;
 
-    // Bring the server up; world_size>1 does etcd+RDMA bootstrap (false on failure).
+    // Cluster startup returns false on failure. After either return value, use a new server to retry.
     bool bootstrap();
     // bootstrap() throws std::runtime_error if cancelled at entry or during fence acquisition.
     void cancel_bootstrap() { bootstrap_cancelled_.store(true, std::memory_order_relaxed); }

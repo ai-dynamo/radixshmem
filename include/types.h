@@ -295,7 +295,7 @@ struct ShmHeader {
     pthread_mutex_t  lru_mutex;
 
     // Append only. Peers use fixed offsets for the fields above.
-    std::atomic<uint64_t> mod_count;   // incremented under the write lock
+    std::atomic<uint64_t> mod_count;   // Tree or slot mapping changes, once per write lock.
     PersistCounters       persist;
 };
 static_assert(offsetof(ShmHeader, root_node_id) == 12 &&

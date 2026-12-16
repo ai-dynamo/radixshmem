@@ -273,6 +273,8 @@ public:
 
 private:
     friend class RadixServer;
+    static RadixShmemTree create_unpublished(const std::string& name, const ShmConfig& config,
+                                             bool fenced);
     void unlink_name();   // keep existing mappings valid
 
     friend class HealthAuditor;
@@ -320,6 +322,7 @@ private:
     bool has_swa_ = false;
     bool has_mamba_ = false;
     bool has_aux_ = false;
+    bool tree_changed_ = false;  // Guarded by the tree write lock.
 
     // Eviction-cleanup plumbing (RHT); pending buffer is thread_local.
     EvictCallback evict_cb_;

@@ -15,7 +15,6 @@
 #include <new>
 #include <stdexcept>
 #include <sys/stat.h>
-#include <system_error>
 #include <utility>
 
 namespace radixshmem::persist {
@@ -135,13 +134,13 @@ enum class HeaderUse { RESTORE, WRITER };
 
 MetaLoadResult read_meta_header(int fd, const std::string& path, MetaHeader& out, HeaderUse use) {
     const bool restore = use == HeaderUse::RESTORE;
-    const auto failed = [&](int e, const std::string& what) {
-        if (restore) return io_error(e, what);
-        throw std::system_error(e, std::generic_category(), what);
+    const auto failed = [&](int e, const char* op) {
+        if (restore) return io_error(e, std::string(op) + " " + path);
+        throw SlotMetaIOError(e, op, path);
     };
     struct stat st;
     if (const int e = sys::fstat_fd(fd, st, restore ? fp::META_FSTAT : nullptr))
-        return failed(e, "fstat " + path);
+        return failed(e, "fstat");
     if (!S_ISREG(st.st_mode))
         return load_failure(MetaStatus::IO_ERROR, path + " is not a regular file");
     const uint64_t size = (uint64_t)st.st_size;
@@ -150,12 +149,46 @@ MetaLoadResult read_meta_header(int fd, const std::string& path, MetaHeader& out
         return mismatch(path + ": " + std::to_string(size) + " bytes, shorter than the header");
     const int e = sys::pread_all(fd, hdr, sizeof(hdr), 0, restore ? fp::META_READ : nullptr);
     if (e == sys::SHORT_READ) return mismatch(path + ": the file shrank while it was read");
-    if (e != 0) return failed(e, "read " + path);
+    if (e != 0) return failed(e, "read");
     const std::string why = parse_meta_header(hdr, size, out);
     if (!why.empty()) return mismatch(path + ": " + why);
     MetaLoadResult result;
     result.status = MetaStatus::OK;
     return result;
+}
+
+// Zero [off, stop) in chunks; unless blind, skip chunks that already read as zero.
+int zero_chunks(int fd, uint64_t off, uint64_t stop, bool blind) {
+    static constexpr uint8_t zeros[META_ARRAY_ALIGN] = {};
+    uint8_t buf[sizeof(zeros)];
+    while (off < stop) {
+        const size_t n = std::min<uint64_t>(stop - off, sizeof(zeros));
+        int e = blind ? 0 : sys::pread_all(fd, buf, n, off, nullptr);
+        if (e == sys::SHORT_READ) return EIO;
+        if (!e && (blind || !all_zero(buf, n))) e = sys::pwrite_all(fd, zeros, n, off, nullptr);
+        if (e) return e;
+        off += n;
+    }
+    return 0;
+}
+
+// The cache may show zeros over hashes still on disk: overwrite what SEEK_DATA reports as data, elsewhere
+// zero only nonzero chunks.
+int zero_after_failed_punch(int fd, uint64_t off, uint64_t end) {
+    while (off < end) {
+        uint64_t data = end, hole = end;
+        const off_t d = ::lseek(fd, (off_t)off, SEEK_DATA);
+        if (d >= 0 || errno != ENXIO) {  // ENXIO: no data at or after off
+            const off_t h = d >= (off_t)off ? ::lseek(fd, d, SEEK_HOLE) : -1;
+            // If either call fails or returns an offset out of order, treat the rest as data.
+            data = h > d ? std::min(end, (uint64_t)d) : off;
+            hole = h > d ? std::min(end, (uint64_t)h) : end;
+        }
+        if (const int e = zero_chunks(fd, off, data, false)) return e;
+        if (const int e = zero_chunks(fd, data, hole, true)) return e;
+        off = hole;
+    }
+    return 0;
 }
 
 } // namespace
@@ -333,10 +366,10 @@ IoResult create_slot_meta(const std::string& path, const std::string& storage_id
     return r;
 }
 
-SlotMetaWriter::SlotMetaWriter(const std::string& path) {
+SlotMetaWriter::SlotMetaWriter(const std::string& path) : path_(path) {
     sys::FdCloser file{-1};
     if (const int e = sys::open_file(path, O_RDWR | O_CLOEXEC, 0, file.fd, nullptr))
-        throw std::system_error(e, std::generic_category(), "open " + path);
+        throw SlotMetaIOError(e, "open", path);
     const auto result = read_meta_header(file.fd, path, hdr_, HeaderUse::WRITER);
     if (result.status != MetaStatus::OK) throw std::runtime_error(result.reason);
     fd_ = std::exchange(file.fd, -1);
@@ -360,7 +393,7 @@ void SlotMetaWriter::put(ComponentType c, uint64_t slot, const uint64_t* hashes,
     const uint64_t off = offset_of(c, slot);
     const auto* p = reinterpret_cast<const uint8_t*>(hashes);
     if (const int e = sys::pwrite_all(fd_, p, count * sizeof(*hashes), off, nullptr))
-        throw std::system_error(e, std::generic_category(), "slot meta: write");
+        throw SlotMetaIOError(e, "slot meta: write", path_);
 }
 
 void SlotMetaWriter::put_batch(ComponentType c, const int64_t* slots, const uint64_t* hashes, size_t count) {
@@ -385,18 +418,19 @@ void SlotMetaWriter::invalidate_batch(ComponentType c, const int64_t* slots, siz
 }
 
 void SlotMetaWriter::invalidate_all() {
-    // Clear in place to preserve open descriptors.
-    static constexpr uint8_t zeros[64 * 1024] = {};
     for (int k = 0; k < NUM_COMPONENT_TYPES; ++k) {
-        uint64_t off = hdr_.array_offset[k];
-        uint64_t left = hdr_.num_slots[k] * sizeof(uint64_t);
-        while (left) {
-            const size_t n = std::min<uint64_t>(left, sizeof(zeros));
-            if (const int e = sys::pwrite_all(fd_, zeros, n, off, fp::META_CLEAR))
-                throw std::system_error(e, std::generic_category(), "slot meta: invalidate_all");
-            off += n;
-            left -= n;
+        const uint64_t off = hdr_.array_offset[k];
+        const uint64_t end = off + hdr_.num_slots[k] * sizeof(uint64_t);
+        if (end == off) continue;
+        int err = sys::punch_hole(fd_, off, end - off, fp::META_CLEAR);
+        if (err == EOPNOTSUPP || err == ENOSYS || err == EINVAL) {
+            err = zero_chunks(fd_, off, end, false);  // without hole punching, skip zero chunks to keep holes
+        } else if (err == ENOSPC || err == EDQUOT) {
+            // ext4 with blocks smaller than pages can fail after zeroing cached pages; sync so a failed write raises.
+            err = zero_after_failed_punch(fd_, off, end);
+            if (!err) err = sys::fdatasync_fd(fd_, nullptr);
         }
+        if (err) throw SlotMetaIOError(err, "slot meta: invalidate_all", path_);
     }
 }
 
@@ -413,7 +447,7 @@ void SlotMetaWriter::publish_batch(ComponentType c, const int64_t* slots, const 
 
 void SlotMetaWriter::sync() {
     if (const int e = sys::fdatasync_fd(fd_, nullptr))
-        throw std::system_error(e, std::generic_category(), "slot meta: fdatasync");
+        throw SlotMetaIOError(e, "slot meta: fdatasync", path_);
 }
 
 } // namespace radixshmem::persist

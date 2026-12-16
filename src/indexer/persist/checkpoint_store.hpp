@@ -45,7 +45,7 @@ LoadResult load_checkpoint(const std::string& dir, const std::string& stem);
 // Sync .tmp, rename to .ckpt, then sync the directory.
 IoResult write_checkpoint(const std::string& dir, const std::string& stem, const uint8_t* data,
                           size_t len);
-// Rename .ckpt to .ckpt.bad, replacing any older copy.
+// Rename .ckpt to .ckpt.bad, replacing any older copy, then sync the directory.
 IoResult quarantine_checkpoint(const std::string& dir, const std::string& stem);
 
 } // namespace radixshmem::persist

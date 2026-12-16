@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <system_error>
 #include <type_traits>
 #include <vector>
 
@@ -113,6 +114,12 @@ MetaCheck check_against_meta(const CheckpointReader& ck, const SlotMetaArrays& m
 IoResult create_slot_meta(const std::string& path, const std::string& storage_id,
                           const PoolSlots& num_slots);
 
+struct SlotMetaIOError : std::system_error {
+    SlotMetaIOError(int err, const char* op, const std::string& path)
+        : std::system_error(err, std::generic_category(), op), path(path) {}
+    std::string path;
+};
+
 // Invalidate before SSD writes. Publish after success, before indexing.
 class SlotMetaWriter {
 public:
@@ -136,8 +143,9 @@ private:
     void put(ComponentType c, uint64_t slot, const uint64_t* hashes, size_t count);
     void put_batch(ComponentType c, const int64_t* slots, const uint64_t* hashes, size_t count);
 
-    int        fd_ = -1;
-    MetaHeader hdr_;
+    std::string path_;
+    int         fd_ = -1;
+    MetaHeader  hdr_;
 };
 
 } // namespace radixshmem::persist

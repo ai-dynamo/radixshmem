@@ -749,11 +749,14 @@ class RadixServer:
     def describe(self) -> NodeInfo:
         with self._cv:
             idx, g, c = self._index, self._geometry, self.cfg
+            index_name = "" if c.distributed else c.name
+            if idx and self._mode == MODE_READY:
+                index_name = idx.shm_name()
             return NodeInfo(
                 mode=self._mode,
                 data_plane=not c.index_only,
                 persist_enabled=bool(c.persist_dir),
-                index_name=idx.shm_name() if idx else (g["index_name"] if g else c.name),
+                index_name=index_name,
                 data_name=c.resolved_data_name,
                 hugepage_path=c.hugepage_path,
                 geometry=g,
@@ -808,6 +811,8 @@ class RadixServer:
             planned = _geometry.plan(spec, self.cfg)
             if self._mode in (MODE_CONFIGURING, MODE_READY):
                 diffs = _geometry.diff_geometry(planned, self._geometry, counts=True)
+                if planned["slot_meta_path"] != self._geometry["slot_meta_path"]:
+                    diffs.append("slot_meta_path differs")
                 if diffs:
                     raise GeometryMismatch("server serves another geometry: " + "; ".join(diffs))
                 return self.describe()
@@ -836,6 +841,8 @@ class RadixServer:
             self._bring_up()
             self._start_kv_events()
             with self._cv:
+                if self.cfg.distributed:
+                    self._geometry = dict(self._geometry, index_name=self._index.shm_name())
                 self._mode = MODE_READY
                 self._cv.notify_all()
             self._publish_node()
@@ -950,11 +957,10 @@ class RadixServer:
         cc = self._core_config(shm, g)
         index_uuid = uuid.uuid4().hex
         index = self._checkpoints.index(cc, g, index_uuid) if self._checkpoints else _core.RadixServer(cc)
-        if self._checkpoints or c.distributed:
-            with self._cv:   # close() sets _stop before it reads _booting
-                if self._stop.is_set():
-                    raise RuntimeError("server is closing")
-                self._booting = index
+        with self._cv:   # close() sets _stop before it reads _booting
+            if self._stop.is_set():
+                raise RuntimeError("server is closing")
+            self._booting = index
         try:
             ok = index.bootstrap()
         finally:
@@ -964,7 +970,6 @@ class RadixServer:
             raise RuntimeError("index bootstrap failed")
         try:
             iclient = _core.RadixClient(index)
-            g["index_name"] = index.shm_name()      # a cluster node's name carries "_<node_name>"
             store = None
             if not c.index_only:
                 from radixshmem import _data

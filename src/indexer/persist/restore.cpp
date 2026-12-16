@@ -59,6 +59,10 @@ RestoreReport restore_tree(RadixShmemTree& tree, const CheckpointReader& ck, con
     rep.dropped_by_meta = check.dropped;
     rep.kept = check.kept_slots;
 
+    const uint64_t restore_now = tree.now_ts();
+    // Reserve the first R clock ticks for ages that could collide after a reboot.
+    const uint64_t cutoff = restore_now > R ? restore_now - R : 0;
+    std::vector<uint64_t> old_ages;
     std::vector<int> start(R);
     // Reserve all retained slots before replay.
     {
@@ -80,6 +84,7 @@ RestoreReport restore_tree(RadixShmemTree& tree, const CheckpointReader& ck, con
                 throw std::invalid_argument(bad("invalid record prefix or block offset"));
             first += rec.num_blocks;
             if (!kept) continue;
+            if (rec.age_ns >= cutoff) old_ages.push_back(rec.age_ns);
             if (p != CKPT_ROOT_PARENT) start[r] = start[p] + (int)check.kept[p];
             if (rec.num_blocks > (uint32_t)(INT_MAX - start[r]))
                 throw std::invalid_argument(bad("a path is longer than INT_MAX blocks"));
@@ -92,8 +97,9 @@ RestoreReport restore_tree(RadixShmemTree& tree, const CheckpointReader& ck, con
             tree.rebuild_pool((ComponentType)k, used[k].data(), used[k].size());
     }
 
+    std::sort(old_ages.begin(), old_ages.end());
+    const bool rebase = !old_ages.empty() && old_ages.back() >= restore_now;
     const uint64_t gen = tree.reset_generation();
-    const uint64_t restore_now = tree.now_ts();
     std::vector<int32_t> unused[NUM_COMPONENT_TYPES];
     std::vector<uint64_t> path;
     uint32_t previous = CKPT_ROOT_PARENT;
@@ -112,15 +118,20 @@ RestoreReport restore_tree(RadixShmemTree& tree, const CheckpointReader& ck, con
         path.insert(path.end(), rec.hashes, rec.hashes + kept);
         previous = r;
 
+        uint64_t age = rec.age_ns;
+        if (rebase && age >= cutoff) {
+            const auto pos = std::lower_bound(old_ages.begin(), old_ages.end(), age);
+            age = cutoff + (pos - old_ages.begin());
+        }
         MovedPath m;
         m.base = m.full_from = base;
         m.full.assign(rec.full_slots, rec.full_slots + kept);
-        m.full_age_ns.assign(kept, rec.age_ns);
+        m.full_age_ns.assign(kept, age);
         for (uint32_t i = 0; i < kept; ++i)
             if (check.swa_kept[check.first_block[r] + i])
-                m.cells.push_back({ComponentType::SWA, base + (int32_t)i, rec.swa_slots[i], rec.age_ns});
+                m.cells.push_back({ComponentType::SWA, base + (int32_t)i, rec.swa_slots[i], age});
         if (check.mamba_kept[r])
-            m.cells.push_back({ComponentType::MAMBA, n - 1, rec.mamba_slot, rec.age_ns});
+            m.cells.push_back({ComponentType::MAMBA, n - 1, rec.mamba_slot, age});
 
         tree.adopt(path.data(), n, m, unused, gen, restore_now);
         ++rep.adopted;

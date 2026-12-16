@@ -73,6 +73,13 @@ inline int ftruncate_fd(int fd, uint64_t len, const char* site) {
     return 0;
 }
 
+inline int punch_hole(int fd, uint64_t off, uint64_t len, const char* site) {
+    if (const int e = fp::hit(site)) return e;
+    while (::fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)off, (off_t)len) != 0)
+        if (errno != EINTR) return errno;
+    return 0;
+}
+
 inline int fsync_fd(int fd, const char* site) {
     if (const int e = fp::hit(site)) return e;
     while (::fsync(fd) != 0)

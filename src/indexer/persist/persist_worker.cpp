@@ -130,8 +130,6 @@ Outcome PersistWorker::run_locked(const std::function<bool()>& give_up) {
                 snprintf(why, sizeof(why), "export: %s", exp.reason.c_str());
                 break;
             case Status::OK:
-                // A no-op eviction may have rolled back mod_count.
-                if (saved_count_ == exp.mod_count) return Outcome::SKIPPED;
                 const std::string id =
                     cfg_.index_uuid + "." + std::to_string(exp.reset_generation);
                 img.complete(CkptMeta{cfg_.geometry, id, wall_ms(), next_seq_});

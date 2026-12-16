@@ -465,6 +465,7 @@ PYBIND11_MODULE(_core, m) {
             cfg.name = name;
             cfg.shm  = shm;
             auto srv = std::make_unique<RadixServer>(cfg);
+            py::gil_scoped_release release;
             srv->bootstrap();   // single-node form auto-boots
             return srv;
         }), py::arg("name"), py::arg("config") = ShmConfig{},

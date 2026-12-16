@@ -3,9 +3,11 @@
 
 """Verify restored paths and bytes after clean restarts and server or writer crashes."""
 
+import errno
 import json
 import os
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -17,11 +19,12 @@ from pathlib import Path
 
 import pytest
 
-from radixshmem import RadixClient, RadixServer, ServerConfig, _core
+from radixshmem import RadixClient, RadixServer, ServerConfig, _core, _geometry
+from radixshmem.persist import SlotMetaWriter, _Checkpoints
 
 import persist_workload
-from persist_audit import ALL, bad_blocks, blocks, check_tree, decode, expected, per_pool
-from persist_client import Storage, FULL, SWA, MAMBA, slot_hashes
+from persist_audit import ALL, bad_blocks, blocks, check_tree, crc32c, decode, expected, per_pool
+from persist_client import Storage, FULL, SWA, MAMBA, SIZE, slot_hashes
 
 HERE = Path(__file__).parent
 
@@ -67,7 +70,7 @@ def wait_for(predicate, timeout=10):
 
 
 @contextmanager
-def crash_server(cfg, storage, failpoint="", interval=60):
+def crash_server(cfg, geometry, failpoint="", interval=60):
     """Run the server with isolated failpoints and kill it on exit."""
     if failpoint and not _core._failpoints_enabled:
         pytest.skip("requires RADIXSHMEM_ENABLE_FAILPOINTS=ON")
@@ -83,13 +86,20 @@ def crash_server(cfg, storage, failpoint="", interval=60):
                 assert p.poll() is None, path.read_text()
                 return "Waiting for a client" in path.read_text()
             wait_for(listening)
-            with closing(RadixClient(cfg.name, storage.geometry())) as client:
+            with closing(RadixClient(cfg.name, geometry)) as client:
                 client.wait_ready(10)
-                yield path
+                yield path, client
         finally:
             if p.poll() is None:
                 p.kill()
             assert p.wait(timeout=10) == -signal.SIGKILL, path.read_text()
+
+
+def test_slot_meta_writer_errors(tmp_path):
+    path = str(tmp_path / "slots.meta")
+    with pytest.raises(FileNotFoundError) as exc:
+        SlotMetaWriter(path)
+    assert exc.value.errno == errno.ENOENT and exc.value.filename == path
 
 
 def test_graceful_restart_and_reset(cfg, storage):
@@ -112,6 +122,79 @@ def test_graceful_restart_and_reset(cfg, storage):
         storage.check(client, hashes, 0)
         storage.check(client, [42, 43], 2)
         assert server.stats()["persist"]["restore_dropped_blocks"] == 0
+
+
+def test_restore_lru_after_reboot(cfg, storage):
+    with running(cfg, storage) as (_, client):
+        for hashes in ([1, 2], [3, 4]):
+            for kind in (FULL, SWA, MAMBA):
+                storage.put(client, hashes, kind)
+
+    # Replay the hotter leaf first, with both ages older than the new clock.
+    raw = bytearray(checkpoint(cfg).read_bytes())
+    _, _, (hot, cold) = decode(raw)
+    offset = struct.unpack_from("<I", raw, 12)[0]
+    for i, record in enumerate((hot, cold)):
+        struct.pack_into("<Q", raw, offset + 8, (1 << 63) + i)
+        offset += 24 + 16 * len(record[1])
+    struct.pack_into("<I", raw, -4, crc32c(raw[:-4]))
+    checkpoint(cfg).write_bytes(raw)
+
+    with running(cfg, storage) as (_, client):
+        for kind, n in ((SWA, 1), (MAMBA, 1), (FULL, client.mempool_free() + 1)):
+            client.recycle_slots(client.allocate_slots(n, kind), kind)
+        storage.check(client, hot[1], 2, aux=True)
+        storage.check(client, cold[1], 0)
+
+
+def test_failed_cluster_bootstrap_preserves_checkpoint(cfg, storage, monkeypatch):
+    with running(cfg, storage) as (_, client):
+        storage.put(client, [42])
+        geometry = client.info.geometry
+    saved = checkpoint(cfg).read_bytes()
+
+    cc = _core.RadixServerConfig()
+    cc.name, node = cfg.name.rsplit("_", 1)
+    cc.expected_min_nodes = 2
+    cc.rpc_address = "127.0.0.1"
+    cc.shm = _geometry.shm_config(geometry, background_evict_ratio=0, data_pool_ratio=cfg.data_pool_ratio)
+    cc.register_chunk_tokens = geometry["register_chunk_tokens"]
+    monkeypatch.setenv("RADIXSHMEM_NODE_NAME", node)
+    monkeypatch.setenv("RADIXSHMEM_REGISTRY", "etcd://")  # Fail after restore without dialing etcd.
+    with closing(_Checkpoints(cfg)) as checkpoints:
+        index = checkpoints.index(cc, geometry, uuid.uuid4().hex)
+        assert index.bootstrap() is False
+        assert index.shm_name() == cfg.name
+        with pytest.raises(RuntimeError, match="new RadixServer"):
+            index.bootstrap()
+        del index
+
+    assert checkpoint(cfg).read_bytes() == saved
+    with running(cfg, storage) as (_, client):
+        storage.check(client, [42], 1)
+
+
+def test_hash_scheme_rollback_after_crash(cfg, storage, monkeypatch):
+    with running(cfg, storage) as (_, client):
+        storage.put(client, [42])
+    ckpt = checkpoint(cfg)
+    saved = ckpt.read_bytes()
+    before = slot_hashes(storage.meta)
+    data = storage.data.read_bytes()
+
+    # Model B reuses the same slot and hash but writes different KV bytes.
+    other = replace(storage.geometry(), hash_scheme="xxh64-v1:model-b")
+    with crash_server(cfg, other) as (_, client):
+        storage.check(client, [42], 0)
+        monkeypatch.setattr("persist_client.payload", lambda kind, h: b"B" * SIZE)
+        storage.put(client, [42])
+        assert storage.data.read_bytes() != data
+        assert slot_hashes(storage.meta) == before
+
+    with running(cfg, storage) as (_, client):
+        storage.check(client, [42], 0)
+        assert not ckpt.exists()
+        assert Path(f"{ckpt}.bad").read_bytes() == saved
 
 
 class Writer:
@@ -164,7 +247,7 @@ def test_server_killed_while_slots_are_reused(cfg, tmp_path, point):
     try:
         # Export holds the read lock, so allow extra time for rewrites beforehand.
         interval = 2 if point == "export" else 1
-        with crash_server(cfg, storage, failpoints, interval=interval) as log:
+        with crash_server(cfg, storage.geometry(), failpoints, interval=interval) as (log, _):
             writer = Writer(tmp_path, cfg.name, tmp_path / "w1")
             wait_for(lambda: writer.has("ready"))
             wait_for(lambda: f"failpoint {site}: sleep" in log.read_text(), timeout=30)
@@ -235,7 +318,7 @@ def test_writer_killed_while_reusing_a_slot(cfg, storage, kind, point):
                 storage.put(c, hashes, k)
     saved = checkpoint(cfg).read_bytes()
     before = slot_hashes(storage.meta)
-    with crash_server(cfg, storage):
+    with crash_server(cfg, storage.geometry()):
         proc = subprocess.run([sys.executable, str(HERE / "persist_client.py"), cfg.persist_dir,
                                cfg.name, point, str(int(kind))], timeout=15)
         assert proc.returncode == -signal.SIGKILL

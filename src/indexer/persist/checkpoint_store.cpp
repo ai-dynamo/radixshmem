@@ -137,6 +137,7 @@ IoResult write_checkpoint(const std::string& dir, const std::string& stem, const
 IoResult quarantine_checkpoint(const std::string& dir, const std::string& stem) {
     const CkptPaths path = ckpt_paths(dir, stem);
     if (const int e = rename_file(path.ckpt, path.bad)) return {IoOperation::RENAME, e};
+    if (const int e = fsync_dir(path.dir)) return {IoOperation::DIR_FSYNC, e};
     return {};
 }
 

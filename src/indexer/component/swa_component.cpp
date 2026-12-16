@@ -88,6 +88,7 @@ InsertResult RadixShmemTree::insert_swa(const uint64_t* hashes, int n,
                 continue;
             }
             cell = slots[p - start];
+            tree_changed_ = true;
             swa_lru_.push_tail(cell, v.node_id, (uint32_t)(p - before), now);
             cs->swa_live_blocks++;
         }
@@ -128,6 +129,7 @@ int RadixShmemTree::evict_swa_walk(int need_slots) {
         data_.get_swa_slots(node->data_offset, (int)node->num_blocks)[e.idx] =
             INVALID_COMPONENT_SLOT;
         cs->swa_live_blocks--;
+        tree_changed_ = true;
         swa_lru_.unlink(slot);
         tmp.push_back(slot);
     }

@@ -57,9 +57,12 @@ class _Checkpoints:
 
     def _quarantine(self, reason):
         result = _core.quarantine_checkpoint(self.dir, self.stem)
+        moved = result.ok or result.failed == _core.CheckpointIoOperation.DIR_FSYNC
+        if moved:
+            log.warning("Moved checkpoint %s to .bad (%s)", self.path, reason)
         if not result.ok:
-            raise OSError(result.errno, f"quarantine failed at {result.failed.name}", self.path)
-        log.warning("Moved corrupt checkpoint %s to .bad (%s)", self.path, reason)
+            raise OSError(result.errno, f"quarantine failed at {result.failed.name}",
+                          self.dir if moved else self.path)
 
     def _load(self, planned):
         status = _core.CheckpointLoadStatus
@@ -80,10 +83,13 @@ class _Checkpoints:
         except (ValueError, AttributeError, TypeError, OverflowError, RecursionError) as exc:
             self._quarantine(f"invalid geometry ({exc})")
             return None
-        # A valid checkpoint may use different pool sizes.
         if diffs:
-            log.warning("Starting empty, checkpoint %s has different geometry (%s)",
-                        self.path, ", ".join(diffs))
+            reason = ", ".join(diffs)
+            # A rollback could match the same slot and hash after another model overwrote the KV bytes.
+            if _geometry.hash_scheme(planned) != _geometry.hash_scheme(saved):
+                self._quarantine(reason)
+            else:
+                log.warning("Starting empty, checkpoint %s has different geometry (%s)", self.path, reason)
             return None
         pools = planned["pools"]
         why = ck.check_structure(*(pools.get(k, {}).get("num_slots", 0) for k in _geometry.POOL_KINDS))

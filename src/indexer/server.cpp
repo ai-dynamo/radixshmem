@@ -509,9 +509,6 @@ bool want_cluster(const RadixServerConfig& c) {
     return c.expected_min_nodes > 1 || c.world_size > 1;
 }
 
-std::unique_ptr<RadixShmemTree> create_unpublished_tree(const std::string& name, const ShmConfig& shm) {
-    return std::make_unique<RadixShmemTree>(RadixShmemTree::create(name, shm, false));
-}
 } // namespace
 
 RadixServer::RadixServer(const RadixServerConfig& cfg) : cfg_(cfg) {
@@ -631,7 +628,8 @@ void RadixServer::restore_from_checkpoint(const std::string& shm_name, const Shm
         }
     }
 
-    auto tree = create_unpublished_tree(shm_name, shm);
+    auto tree = std::make_unique<RadixShmemTree>(
+        RadixShmemTree::create_unpublished(shm_name, shm, /*fenced=*/true));
     try {
         if (check) report = persist::restore_tree(*tree, ck, *check);
         static_cast<ShmHeader*>(tree->shm_base())
@@ -645,6 +643,9 @@ void RadixServer::restore_from_checkpoint(const std::string& shm_name, const Shm
 }
 
 bool RadixServer::bootstrap() {
+    // Cluster startup can destroy the tree after consuming the restore source.
+    if (tree_ || !shm_name_.empty())
+        throw std::logic_error("RadixServer: bootstrap() already created a tree. Use a new RadixServer");
     if (bootstrap_cancelled_.load(std::memory_order_relaxed))
         throw std::runtime_error("RadixServer: bootstrap cancelled");
     const bool distributed = want_cluster(cfg_);
@@ -689,8 +690,7 @@ bool RadixServer::bootstrap() {
         peer_fence.emplace(shm_name + ".peer", cfg_.persist_fence_wait_s, &bootstrap_cancelled_);
     std::optional<persist::WriterLock> fence;
     // Old writers may still hold the lock after persistence is disabled.
-    if (cfg_.persist.enabled() || has_checkpoint ||
-        (distributed && persist::WriterLock::file_exists(shm_name))) {
+    if (cfg_.persist.enabled() || has_checkpoint || persist::WriterLock::file_exists(shm_name)) {
         fence.emplace(shm_name, cfg_.persist_fence_wait_s, &bootstrap_cancelled_);
         if (bootstrap_cancelled_.load(std::memory_order_relaxed))
             throw std::runtime_error("RadixServer: bootstrap cancelled");
@@ -698,9 +698,10 @@ bool RadixServer::bootstrap() {
 
     if (has_checkpoint) {
         restore_from_checkpoint(shm_name, shm, *restore_src_);
-        restore_src_.reset();  // clear only after success so retries can restore
+        restore_src_.reset();
     } else {
-        tree_ = create_unpublished_tree(shm_name, shm);
+        tree_ = std::make_unique<RadixShmemTree>(
+            RadixShmemTree::create_unpublished(shm_name, shm, fence.has_value()));
     }
     shm_name_ = shm_name;
     tree_->make_attachable();

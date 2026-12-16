@@ -306,6 +306,7 @@ InsertResult RadixShmemTree::adopt(const uint64_t* hashes, int n, const MovedPat
         return r;
     }
     auto link = [&](SlotLru& lru, const MovedCell& c, uint32_t id, uint32_t idx) {
+        tree_changed_ = true;
         if (restore_now) lru.push_tail(c.slot, id, idx, at(c.age_ns));
         else lru.insert_by_ts(c.slot, id, idx, at(c.age_ns), AUX_LRU_STEPS);
     };

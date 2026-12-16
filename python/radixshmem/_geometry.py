@@ -123,7 +123,7 @@ def _stride(slot_bytes: int, align: int) -> int:
 
 def plan(spec: Dict[str, Any], cfg: Any) -> Dict[str, Any]:
     """Resolve a client's geometry against the server (``ServerConfig``:
-    name, data_bytes, swa_ratio, mamba_ratio, slot_align, register_chunk_tokens,
+    name, distributed, data_bytes, swa_ratio, mamba_ratio, slot_align, register_chunk_tokens,
     max_nodes, hugepage_path, data_name). Data mode plans every count from the
     budget: SWA and Mamba get ``ratio x data_bytes`` worth of slots, FULL what
     is left. Index-only takes the counts from the spec. ValueError on a
@@ -137,7 +137,7 @@ def plan(spec: Dict[str, Any], cfg: Any) -> Dict[str, Any]:
         raise ValueError(f"register_chunk_tokens {tokens} is {blocks} blocks of {block_size} tokens; "
                          f"the index allows at most {MAX_REGISTER_CHUNK_SIZE}")
     out: Dict[str, Any] = {
-        "version": PROTOCOL_VERSION, "index_name": cfg.name, "data_name": "",
+        "version": PROTOCOL_VERSION, "index_name": "" if cfg.distributed else cfg.name, "data_name": "",
         "hugepage_path": cfg.hugepage_path, "block_size": block_size, "slot_align": 0,
         "register_chunk_tokens": tokens, "max_nodes": int(cfg.max_nodes),
         "hash_scheme": hash_scheme(spec), "pools": {}}
