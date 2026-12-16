@@ -15,6 +15,7 @@ static void test_release_retry(bool completed) {
                          : "pending batch: busy/error releases keep the handle");
     mooncake::test::release_calls.clear();
     mooncake::test::retired_batches = 0;
+    mooncake::test::task_reads = 0;
     mooncake::test::transfer_state = completed ? mooncake::TransferStatusEnum::COMPLETED
                                               : mooncake::TransferStatusEnum::PENDING;
 
@@ -38,8 +39,11 @@ static void test_release_retry(bool completed) {
     for (auto code : {mooncake::Status::BUSY, mooncake::Status::ERROR,
                       mooncake::Status::ERROR}) {
         mooncake::test::release_code = code;
+        const int reads = mooncake::test::task_reads;
         assert(backend->release(h) == (code == mooncake::Status::BUSY
                                       ? XFER_EBUSY : XFER_EBACKEND));
+        // A busy batch gets its task read (only a read marks a task finished), then a second free.
+        assert(mooncake::test::task_reads == reads + (code == mooncake::Status::BUSY ? 1 : 0));
         uint64_t bytes = UINT64_MAX;
         assert(backend->poll(h, &bytes) == (completed ? XferState::COMPLETED
                                                     : XferState::PENDING));
@@ -51,7 +55,7 @@ static void test_release_retry(bool completed) {
     mooncake::test::release_code = mooncake::Status::OK;
     assert(backend->release(h) == XFER_OK);
     assert(mooncake::test::retired_batches == 1);
-    assert(mooncake::test::release_calls.size() == 4);
+    assert(mooncake::test::release_calls.size() == 5);
     for (auto id : mooncake::test::release_calls) {
         assert(id == mooncake::test::release_calls.front());
         assert(id != h);
@@ -59,7 +63,7 @@ static void test_release_retry(bool completed) {
     assert(backend->poll(h) == XferState::INVALID);
     assert(backend->release(h) == XFER_ENOENT);
     backend.reset();
-    assert(mooncake::test::release_calls.size() == 4);
+    assert(mooncake::test::release_calls.size() == 5);
     assert(mooncake::test::retired_batches == 1);
     TEST_PASS();
 }

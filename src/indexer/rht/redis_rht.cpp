@@ -196,7 +196,9 @@ struct Server {
     std::atomic<bool> down{false};
     std::atomic<uint32_t> gen{0};    // bumped each time the server goes down
     std::atomic<bool> slow{false};   // a lookup failed on it: read its replicas
-    std::string run_id;              // last seen; maintenance thread only
+    std::atomic<bool> synced{false}; // a replica seen in sync since it was listed or restarted
+    std::string run_id;              // last seen as a master or a replica in sync; maintenance thread only
+    std::string repl_run_id;         // as of the last sync check; maintenance thread only
     int slow_backoff_ms = 0;         // maintenance thread only; 0: PING it now
     Clock::time_point slow_next{};
 };
@@ -257,6 +259,7 @@ public:
     }
     bool down(int id) const { return servers_[id].down.load(std::memory_order_acquire); }
     bool slow(int id) const { return servers_[id].slow.load(std::memory_order_acquire); }
+    bool synced(int id) const { return servers_[id].synced.load(std::memory_order_acquire); }
     uint32_t generation(int id) const { return servers_[id].gen.load(std::memory_order_acquire); }
 
     // A request failed on server id: the first failure marks it down; only
@@ -269,8 +272,8 @@ public:
         mark_stale();   // a failover moves the slots
     }
 
-    // A lookup failed on server id: lookups go to its replicas until a PING,
-    // sent at once with a reload of the replica lists, finds it down or
+    // A lookup failed on server id: lookups go to its replicas in sync until a
+    // PING, sent at once with a reload of the replica lists, finds it down or
     // answering within their deadline.
     void slow_reads(int id) {
         if (servers_[id].slow.exchange(true, std::memory_order_acq_rel)) return;
@@ -287,7 +290,7 @@ public:
 
 private:
     void run() {
-        auto next_refresh = Clock::now(), next_watch = Clock::now();
+        auto next_refresh = Clock::now(), next_watch = Clock::now(), next_sync = Clock::now();
         auto next_reload = Clock::now() + std::chrono::seconds(30);
         int backoff_ms = 200;
         std::unique_lock<std::mutex> lk(mu_);
@@ -297,7 +300,9 @@ private:
             lk.unlock();
             std::vector<int> down = down_serving(false);
             // While a master that owns slots is down, look for its failover every
-            // second; reload every 30 s anyway to keep the replica lists current.
+            // second; reload every 30 s anyway to keep the replica lists current,
+            // every 5 s while a server that went down is not listed, to see it back
+            // in its new role (a master that failed over returns as a replica).
             auto now = Clock::now();
             if ((stale_.load() || !down.empty() || now >= next_reload) && now >= next_refresh) {
                 stale_ = false;
@@ -306,11 +311,16 @@ private:
                 if (ok) down = down_serving(false);
                 backoff_ms = !ok ? std::min(backoff_ms * 2, 5000) : down.empty() ? 200 : 1000;
                 next_refresh = Clock::now() + std::chrono::milliseconds(backoff_ms);
-                next_reload = Clock::now() + std::chrono::seconds(30);
+                next_reload = Clock::now() + std::chrono::seconds(unlisted_down() ? 5 : 30);
             }
             for (int id : down_serving(true))
                 if (breaker_.gate(id) == PeerBreaker::Gate::PROBE) probe(id);
             check_slow();
+            if (relisted_ || Clock::now() >= next_sync) {
+                relisted_ = false;
+                check_replicas();
+                next_sync = Clock::now() + std::chrono::seconds(1);
+            }
             if (restarted_ && Clock::now() >= next_watch) {
                 watch();
                 next_watch = Clock::now() + std::chrono::seconds(1);
@@ -358,6 +368,16 @@ private:
                             reps.push_back((int16_t)rid);
                     }
                 }
+                // A replica listed anew may still be waiting for its sync.
+                const std::shared_ptr<const Topology> old = topology();
+                for (size_t m = 0; m < t->replicas.size(); m++)
+                    for (int16_t rid : t->replicas[m])
+                        if (m >= old->replicas.size() ||
+                            std::find(old->replicas[m].begin(), old->replicas[m].end(), rid) ==
+                                old->replicas[m].end()) {
+                            servers_[rid].synced.store(false, std::memory_order_release);
+                            relisted_ = true;
+                        }
                 std::lock_guard<std::mutex> g(mu_);
                 if (t->owner != topo_->owner) version_.fetch_add(1, std::memory_order_acq_rel);
                 topo_ = std::move(t);
@@ -408,6 +428,13 @@ private:
         ids.erase(std::remove_if(ids.begin(), ids.end(), [&](int id) { return !listed[id]; }),
                   ids.end());
         return ids;
+    }
+
+    // Whether a server that is down owns no slots and is no listed replica.
+    bool unlisted_down() const {
+        int n = count_.load(std::memory_order_acquire), down_n = 0;
+        for (int id = 0; id < n; id++) down_n += down(id);
+        return down_n > (int)down_serving(true).size();
     }
 
     // Seconds a PING over a new connection took, or -1 with the reason in err.
@@ -466,8 +493,9 @@ private:
         }
     }
 
-    // A master that answers with a new run_id restarted, without persistence
-    // empty; once it takes writes again its slots go to restarted_.
+    // A master that answers with a run_id it had neither as a master nor as a
+    // replica in sync restarted, without persistence empty; once it takes writes
+    // again its slots go to restarted_.
     void watch() {
         const std::shared_ptr<const Topology> t = topology();
         std::vector<std::vector<int>> owned(count_.load(std::memory_order_acquire));
@@ -521,6 +549,56 @@ private:
         return !run_id.empty();
     }
 
+    // A replica is read once INFO shows its link to the master up. From when it
+    // is listed anew, restarts or starts a full sync it serves the data it had
+    // until that link is up again; a link merely down, as when the master died,
+    // leaves it read.
+    void check_replicas() {
+        const std::shared_ptr<const Topology> t = topology();
+        int n = count_.load(std::memory_order_acquire);
+        if ((int)watch_.size() < n) watch_.resize(n, nullptr);
+        for (const std::vector<int16_t>& reps : t->replicas)
+            for (int16_t id : reps) {
+                std::string run_id;
+                bool link_up = false, syncing = false;
+                if (down(id) || !replication_of(id, run_id, link_up, syncing)) continue;
+                Server& s = servers_[id];
+                bool synced = s.synced.load(std::memory_order_acquire) && run_id == s.repl_run_id;
+                s.repl_run_id = run_id;
+                if (syncing) synced = false;
+                else if (link_up) synced = true;
+                s.synced.store(synced, std::memory_order_release);
+                if (synced) s.run_id = run_id;   // taking over later, it holds its master's data
+            }
+    }
+
+    // Server id's run_id and replication link state, over its watch
+    // connection; false if it did not answer.
+    bool replication_of(int id, std::string& run_id, bool& link_up, bool& syncing) {
+        SigpipeBlock pipe;
+        redisContext*& c = watch_[id];
+        std::string err;
+        if (!c && !(c = open_conn(servers_[id].ep, timeout_ms_, false, err))) return false;
+        redisAppendCommand(c, "INFO server");
+        redisAppendCommand(c, "INFO replication");
+        redisReply* r[2] = {};
+        bool read = true;
+        for (redisReply*& x : r) read = read && redisGetReply(c, (void**)&x) == REDIS_OK;
+        if (read && r[0]->type == REDIS_REPLY_STRING && r[1]->type == REDIS_REPLY_STRING) {
+            if (const char* p = std::strstr(r[0]->str, "run_id:"))
+                run_id.assign(p + 7, std::strcspn(p + 7, "\r\n"));
+            link_up = std::strstr(r[1]->str, "master_link_status:up");
+            syncing = std::strstr(r[1]->str, "master_sync_in_progress:1");
+        }
+        for (redisReply* x : r)
+            if (x) freeReplyObject(x);
+        if (!read) {
+            redisFree(c);
+            c = nullptr;
+        }
+        return !run_id.empty();
+    }
+
     // Only the maintenance thread (and the constructor before it) adds servers.
     int id_of(const Endpoint& ep) {
         int n = count_.load(std::memory_order_relaxed);
@@ -548,6 +626,7 @@ private:
     std::atomic<uint64_t> version_{0};   // bumped when slot owners change
     std::atomic<uint64_t> ups_{0};       // probes that found a server up
     std::atomic<bool> stale_{false};
+    bool relisted_ = false;   // a refresh listed a replica anew; maintenance thread only
     bool stop_ = false;
     std::vector<redisContext*> watch_;   // by server id; maintenance thread only
     std::thread thread_;
@@ -574,11 +653,13 @@ struct Cmd {
 struct Node {
     redisContext* c = nullptr;
     uint32_t gen = 0;
+    uint64_t failed_in = 0;  // the lookup batch it last failed in
     bool in_batch = false;   // in touched_: this batch has commands on c
     std::vector<int> tags;
     std::vector<Cmd> cmds;   // parallel to tags
     size_t next = 0;
     std::deque<Cmd> owed;
+    Clock::time_point waiting{};   // since owed got its oldest command or its last reply
 };
 
 // n commands of op that got no successful reply from server m (-1: none).
@@ -612,21 +693,36 @@ public:
     Conn& operator=(const Conn&) = delete;
 
     // Takes the current topology for the next batch.
-    void begin() { topo_ = view_.topology(); }
+    void begin() {
+        topo_ = view_.topology();
+        batch_++;
+    }
 
     const std::string& key() const { return key_; }
 
     // The server to read k from, whose Redis key is left in key(): its master,
-    // or while that is down or slow the first replica that is neither. -1 with
-    // the lookup lost if none is reachable.
+    // or while that is down or slow the first replica in sync that is neither,
+    // else the master if it is only slow, else a replica in sync but slow.
+    // With the master down, last a replica that is behind (a miss there costs
+    // no more than a lost lookup). -1 with the lookup lost if none is reachable.
     int route(uint64_t k, Op op) {
         int m = owner(k);
-        auto ready = [&](int s) { return !view_.slow(s) && usable(s, op); };
-        if (m < 0) view_.mark_stale();
-        if (m >= 0 && ready(m)) return m;
-        if (m >= 0 && m < (int)topo_->replicas.size())
-            for (int r : topo_->replicas[m])
-                if (ready(r)) return r;
+        if (m < 0) {
+            view_.mark_stale();
+            lose(m, op, 1);
+            return -1;
+        }
+        static const std::vector<int16_t> none;
+        const std::vector<int16_t>& reps = m < (int)topo_->replicas.size() ? topo_->replicas[m] : none;
+        const bool slow = view_.slow(m);
+        if (!slow && usable(m, op)) return m;
+        for (int r : reps)
+            if (view_.synced(r) && !view_.slow(r) && usable(r, op)) return r;
+        if (slow && usable(m, op)) return m;
+        for (int r : reps)
+            if (view_.synced(r) && usable(r, op)) return r;
+        for (int r : reps)
+            if (view_.down(m) && !view_.slow(r) && usable(r, op)) return r;
         lose(m, op, 1);
         return -1;
     }
@@ -667,11 +763,13 @@ public:
     }
 
     // Server m is up and connected. A connection that already carries
-    // commands of this batch is kept.
+    // commands of this batch is kept; lookups do not try a server again in the
+    // batch it failed in.
     bool usable(int m, Op op) {
         if (view_.down(m)) return false;
         Node& n = node(m);
         if (n.c && n.in_batch) return true;
+        if (reads_ && n.failed_in == batch_) return false;
         uint32_t gen = view_.generation(m);
         if (n.c && (n.gen != gen || hung_up(m)) && n.c) close(m, op);   // stale or closed by the server
         if (!n.c) {
@@ -679,10 +777,12 @@ public:
             std::string err;
             n.c = open_conn(view_.endpoint(m), connect_ms_, reads_, err);
             if (!n.c) {
-                if (reads_)
+                if (reads_) {
+                    n.failed_in = batch_;
                     view_.slow_reads(m);
-                else
+                } else {
                     view_.failed(m, "connect", err, secs_since(t0));
+                }
                 return false;
             }
             n.gen = gen;
@@ -700,6 +800,27 @@ public:
         redisAppendCommandArgv(n.c, argc, argv, lens);
         n.tags.push_back(tag);
         n.cmds.push_back(cmd);
+    }
+
+    // Writer, before a batch: drops the connections of servers that failed since
+    // (their owed writes go back to the caller before a late reply could count
+    // them done) and fails one whose owed writes got no reply for the timeout.
+    void expire(Op op) {
+        const auto now = Clock::now();
+        for (size_t m = 0; m < nodes_.size(); m++) {
+            Node& n = nodes_[m];
+            if (!n.c) continue;
+            if (n.gen != view_.generation((int)m)) {
+                close((int)m, op);
+                continue;
+            }
+            if (n.owed.empty()) continue;
+            absorb((int)m, op);
+            if (n.c && !n.owed.empty() && now - n.waiting > std::chrono::milliseconds(timeout_ms_)) {
+                t0_ = n.waiting;
+                fail((int)m, "timeout", op);
+            }
+        }
     }
 
     // Sends this batch; with wait its replies go to on_reply, else they are
@@ -723,6 +844,7 @@ public:
                 } else if (wait) {
                     live.push_back(m);
                 } else {
+                    if (n.owed.empty()) n.waiting = Clock::now();
                     for (Cmd& x : n.cmds) {
                         x.op = op;
                         n.owed.push_back(x);
@@ -794,10 +916,12 @@ private:
         Node& n = nodes_[m];
         std::string err = n.c && n.c->err ? n.c->errstr : what;
         if (n.c) close(m, op);
-        if (reads_)
+        if (reads_) {
+            n.failed_in = batch_;
             view_.slow_reads(m);
-        else
+        } else {
             view_.failed(m, what, err, secs_since(t0_));
+        }
     }
 
     // The server closed m's connection (a restart, its idle timeout, CLIENT
@@ -841,6 +965,7 @@ private:
             if (!n.owed.empty()) {
                 if (err) unanswered(m, n.owed.front().op, n.owed.front(), moved);
                 n.owed.pop_front();
+                n.waiting = Clock::now();
             } else {
                 if (!err && on_reply) on_reply(n.tags[n.next], r);
                 if (err) unanswered(m, op, n.cmds[n.next], moved);
@@ -897,7 +1022,7 @@ private:
     std::shared_ptr<const Topology> topo_;
     std::deque<Node> nodes_;   // by server id; references stay valid
     std::vector<int> touched_;
-    uint64_t replies_ = 0, errors_ = 0;
+    uint64_t replies_ = 0, errors_ = 0, batch_ = 0;
     Clock::time_point t0_{};
 };
 
@@ -1063,6 +1188,8 @@ private:
         std::lock_guard<std::mutex> g(write_mu_);
         Conn& w = writer_;
         w.begin();
+        w.expire(op);
+        settle(w);
         replay(w);
         for (int i = 0; i < count; i++) {
             const Held h = to_held(e[i]);

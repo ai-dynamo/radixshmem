@@ -9,6 +9,7 @@
      the right slots, coalescing included, over each transfer backend,
    - a transfer to the process's own segment is a local copy,
    - release() of a batch in flight is XFER_EBUSY and keeps the handle,
+   - a batch to a peer that died fails and is released once its tasks are done,
    - NIXL: opening a peer that starts late retries, a closed segment reopens.
 
 Everything past the store tests needs a transfer backend, so those tests fork:
@@ -18,6 +19,7 @@ host (no Mooncake plugin, no NIXL package) is SKIPped.
 """
 
 import os
+import signal
 import socket
 import struct
 import sys
@@ -684,6 +686,95 @@ def test_release_contract():
               f"{'EBUSY seen' if code == 0 else 'no EBUSY: the batch finished before release'})")
 
 
+def _close_but(fds, *keep):
+    for fd in fds:
+        if fd not in keep:
+            os.close(fd)
+
+
+def _doomed_publisher(backend, shm, fds):
+    name_w = fds[1]
+    _close_but(fds, name_w)
+    s = radixshmem._data.SlotStore.create(store_cfg(shm, prefault=True))
+    be = radixshmem._data.create_transfer_backend(xfer_cfg(backend, True, "rdma"))
+    if be is None:
+        return 2
+    x = radixshmem._data.SlotTransfer(s, be)
+    if x.register_store() != radixshmem._data.XFER_OK:
+        return 3
+    _write_str(name_w, x.local_segment)
+    while True:
+        time.sleep(1)
+
+
+def _orphaned_reader(backend, shm, fds):
+    """Reads from a peer killed after the first read connected. Exits 0 once release() of the failed
+    4-range batch succeeds, 9 if it still refuses 60 s after the batch failed, 100 if the read was
+    refused at submit (nothing in flight to check)."""
+    d = radixshmem._data
+    name_r, ready_w, dead_r = fds[0], fds[3], fds[4]
+    _close_but(fds, name_r, ready_w, dead_r)
+    s = d.SlotStore.create(store_cfg(shm, prefault=True))
+    be = d.create_transfer_backend(xfer_cfg(backend, False, "rdma"))
+    if be is None:
+        return 2
+    x = d.SlotTransfer(s, be)
+    if x.register_store() != d.XFER_OK:
+        return 3
+    peer = _read_str(name_r)
+    if not peer or x.attach_peer(peer, s.layout())[0] != d.XFER_OK:
+        return 4
+    h, _ = x.read(peer, [0], [0])
+    if h == d.INVALID_BATCH or x.wait(h, 30000) != d.XferState.COMPLETED or x.release(h) != d.XFER_OK:
+        return 5
+    os.write(ready_w, b"r")
+    if os.read(dead_r, 1) != b"d":
+        return 6
+    h, ndesc = x.read(peer, [0, 2, 4, 6], [10, 11, 12, 13])
+    if h == d.INVALID_BATCH:
+        return 100
+    if ndesc != 4:
+        return 7
+    if x.wait(h, 60000) == d.XferState.COMPLETED:
+        return 8
+    deadline = time.monotonic() + 60
+    while x.release(h) != d.XFER_OK:
+        if time.monotonic() > deadline:
+            return 9
+        time.sleep(0.2)
+    return 0 if x.detach_peer(peer) == d.XFER_OK else 10
+
+
+def test_release_after_peer_death():
+    """The server releases a failed batch only through release(); Mooncake's batch status stops at the
+    first failed task, so the other tasks must still be found done or the batch, and the slots it was
+    reading into, are held forever."""
+    for backend in ("mooncake", "nixl"):
+        if not _available(backend):
+            print(f"  SKIP: release_after_peer_death ({backend} unavailable)")
+            continue
+        fds = os.pipe() + os.pipe() + os.pipe()    # name: peer -> reader, ready: reader -> us, dead: us -> reader
+        a, b = f"/py_dead_{backend}_a", f"/py_dead_{backend}_b"
+        pa = _spawn(lambda: _doomed_publisher(backend, a, fds))
+        pb = _spawn(lambda: _orphaned_reader(backend, b, fds))
+        ready_r, dead_w = fds[2], fds[5]
+        _close_but(fds, ready_r, dead_w)
+        ready = os.read(ready_r, 1) == b"r"
+        os.kill(pa, signal.SIGKILL)
+        os.waitpid(pa, 0)
+        if ready:
+            os.write(dead_w, b"d")
+        _, status = os.waitpid(pb, 0)
+        os.close(ready_r)
+        os.close(dead_w)
+        code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else -1
+        for name in (a, b):
+            radixshmem._data.SlotStore.destroy(name, "")
+        assert ready and code in (0, 100), f"{backend}: reader exited {code}"
+        print(f"  PASS: release_after_peer_death ({backend}"
+              f"{'' if code == 0 else ', refused at submit: nothing in flight'})")
+
+
 def _free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -781,5 +872,6 @@ if __name__ == "__main__":
     test_e2e_nixl()
     test_self_segment()
     test_release_contract()
+    test_release_after_peer_death()
     test_nixl_late_peer_and_reopen()
     print("\nAll tests passed.")

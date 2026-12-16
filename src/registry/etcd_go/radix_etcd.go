@@ -22,12 +22,15 @@ import "C"
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
 
+	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
@@ -57,10 +60,53 @@ var (
 
 const watchChanCap = 256
 
+// A lease renewed by this process. An owned lease is this process's alone: once it
+// expires (renewal failed for a whole TTL, e.g. cut off from etcd) it is granted
+// again under the same id and the keys this process put on it are put back, unless
+// one of them was taken meanwhile or the guard key no longer holds guardV. A
+// shared lease is renewed again while it exists, never granted again.
+type renewal struct {
+	cancel context.CancelFunc
+	owned  bool
+	guardK string
+	guardV string
+}
+
+// A lease this process granted: its TTL and the keys it put on it.
+type grant struct {
+	ttl  int64
+	keys map[string]string
+}
+
 var (
-	leases   = map[int64]context.CancelFunc{}
+	leases   = map[int64]*renewal{}
+	grants   = map[int64]*grant{}
 	leasesMu sync.Mutex
 )
+
+func logf(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "[radix-etcd] "+format+"\n", args...)
+}
+
+func noteKey(lease int64, k, v string) {
+	leasesMu.Lock()
+	if g := grants[lease]; g != nil {
+		g.keys[k] = v
+	}
+	leasesMu.Unlock()
+}
+
+func forgetKeys(match func(string) bool) {
+	leasesMu.Lock()
+	for _, g := range grants {
+		for k := range g.keys {
+			if match(k) {
+				delete(g.keys, k)
+			}
+		}
+	}
+	leasesMu.Unlock()
+}
 
 func fail(errMsg **C.char, msg string) C.int {
 	*errMsg = C.CString(msg)
@@ -103,8 +149,8 @@ func RadixEtcdInit(endpoints *C.char, errMsg **C.char) C.int {
 //export RadixEtcdClose
 func RadixEtcdClose() {
 	leasesMu.Lock()
-	for id, cancel := range leases {
-		cancel()
+	for id, r := range leases {
+		r.cancel()
 		delete(leases, id)
 	}
 	leasesMu.Unlock()
@@ -116,27 +162,153 @@ func RadixEtcdClose() {
 	}
 }
 
-// RadixEtcdKeepAlive — renew leaseId until RadixEtcdRevoke or RadixEtcdClose.
+// RadixEtcdKeepAlive — renew a shared leaseId until RadixEtcdRevoke,
+// RadixEtcdKeepAliveStop or RadixEtcdClose; after a renewal gap it is renewed
+// again while it exists.
 //
 //export RadixEtcdKeepAlive
 func RadixEtcdKeepAlive(leaseId C.longlong, errMsg **C.char) C.int {
+	return keepAlive(int64(leaseId), &renewal{}, errMsg)
+}
+
+// RadixEtcdKeepAliveOwned — renew leaseId, granted by this process and used by
+// it alone; once it expired it is granted again with its keys (see renewal).
+// guardKey "" means no guard. Replaces an earlier renewal of the lease.
+//
+//export RadixEtcdKeepAliveOwned
+func RadixEtcdKeepAliveOwned(leaseId C.longlong, guardKey *C.char, guardValue *C.char, errMsg **C.char) C.int {
+	return keepAlive(int64(leaseId), &renewal{owned: true, guardK: C.GoString(guardKey),
+		guardV: C.GoString(guardValue)}, errMsg)
+}
+
+func keepAlive(id int64, r *renewal, errMsg **C.char) C.int {
 	if cli == nil {
 		return fail(errMsg, "etcd not initialized")
 	}
+	leasesMu.Lock()
+	if r.owned && grants[id] == nil {
+		leasesMu.Unlock()
+		return fail(errMsg, fmt.Sprintf("lease %x was not granted by this process", id))
+	}
+	leasesMu.Unlock()
 	ctx, cancel := context.WithCancel(context.Background())
-	ch, err := cli.KeepAlive(ctx, clientv3.LeaseID(leaseId))
+	ch, err := cli.KeepAlive(ctx, clientv3.LeaseID(id))
 	if err != nil {
 		cancel()
 		return fail(errMsg, err.Error())
 	}
+	r.cancel = cancel
 	leasesMu.Lock()
-	leases[int64(leaseId)] = cancel
+	if old := leases[id]; old != nil {
+		old.cancel()
+	}
+	leases[id] = r
 	leasesMu.Unlock()
-	go func() {
+	go renew(ctx, id, r, ch)
+	return 0
+}
+
+const (
+	restoreRetry = iota
+	restoreDone
+	restoreGiveUp
+)
+
+// Drains the renewal stream; when it ends without a stop, restores the lease
+// (retrying every second) and renews it again.
+func renew(ctx context.Context, id int64, r *renewal, ch <-chan *clientv3.LeaseKeepAliveResponse) {
+	for {
 		for range ch {
 		}
-	}()
-	return 0
+		if ctx.Err() != nil {
+			return
+		}
+		logf("lease %x: renewal ended (no answer for a TTL, or the lease expired); restoring it", id)
+		t0 := time.Now()
+		regranted := false
+		for {
+			st, msg := restore(ctx, id, r, &regranted)
+			if st == restoreGiveUp {
+				logf("lease %x: %s", id, msg)
+				return
+			}
+			if st == restoreDone {
+				logf("lease %x: %s after %.1f s", id, msg, time.Since(t0).Seconds())
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
+		}
+		var err error
+		if ch, err = cli.KeepAlive(ctx, clientv3.LeaseID(id)); err != nil {
+			if ctx.Err() == nil {
+				logf("lease %x: renewal failed to restart: %v", id, err)
+			}
+			return
+		}
+	}
+}
+
+func restore(ctx context.Context, id int64, r *renewal, regranted *bool) (int, string) {
+	c, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if !*regranted {
+		ttl, err := cli.TimeToLive(c, clientv3.LeaseID(id))
+		if err != nil {
+			return restoreRetry, ""
+		}
+		if ttl.TTL > 0 {
+			return restoreDone, "still alive, renewing it again"
+		}
+		if !r.owned {
+			return restoreGiveUp, "expired; it is shared, so it is not granted again"
+		}
+	}
+	leasesMu.Lock()
+	g := grants[id]
+	var ttlS int64
+	keys := map[string]string{}
+	if g != nil {
+		ttlS = g.ttl
+		for k, v := range g.keys {
+			keys[k] = v
+		}
+	}
+	leasesMu.Unlock()
+	if g == nil {
+		return restoreGiveUp, "revoked meanwhile"
+	}
+	if !*regranted {
+		if _, err := clientv3.RetryLeaseClient(cli).LeaseGrant(c, &pb.LeaseGrantRequest{TTL: ttlS, ID: id}); err != nil {
+			return restoreRetry, ""
+		}
+		*regranted = true
+	}
+	var cmps []clientv3.Cmp
+	var puts []clientv3.Op
+	for k, v := range keys {
+		cmps = append(cmps, clientv3.Compare(clientv3.CreateRevision(k), "=", 0))
+		puts = append(puts, clientv3.OpPut(k, v, clientv3.WithLease(clientv3.LeaseID(id))))
+	}
+	if r.guardK != "" {
+		cmps = append(cmps, clientv3.Compare(clientv3.Value(r.guardK), "=", r.guardV))
+	}
+	resp, err := cli.Txn(c).If(cmps...).Then(puts...).Commit()
+	if err != nil {
+		if strings.Contains(err.Error(), "requested lease not found") {
+			*regranted = false // it expired again before the keys went back
+		}
+		return restoreRetry, ""
+	}
+	if !resp.Succeeded {
+		cli.Revoke(c, clientv3.LeaseID(id))
+		return restoreGiveUp, fmt.Sprintf("not granted again: one of its %d keys was taken meanwhile, "+
+			"or guard %s no longer holds %q", len(keys), r.guardK, r.guardV)
+	}
+	return restoreDone, fmt.Sprintf("granted again with its %d keys", len(keys))
 }
 
 // RadixEtcdKeepAliveStop — stop renewing leaseId without revoking it; its keys
@@ -145,8 +317,8 @@ func RadixEtcdKeepAlive(leaseId C.longlong, errMsg **C.char) C.int {
 //export RadixEtcdKeepAliveStop
 func RadixEtcdKeepAliveStop(leaseId C.longlong) {
 	leasesMu.Lock()
-	if cancel := leases[int64(leaseId)]; cancel != nil {
-		cancel()
+	if r := leases[int64(leaseId)]; r != nil {
+		r.cancel()
 		delete(leases, int64(leaseId))
 	}
 	leasesMu.Unlock()
@@ -157,10 +329,11 @@ func RadixEtcdKeepAliveStop(leaseId C.longlong) {
 //export RadixEtcdRevoke
 func RadixEtcdRevoke(leaseId C.longlong, errMsg **C.char) C.int {
 	leasesMu.Lock()
-	if cancel := leases[int64(leaseId)]; cancel != nil {
-		cancel()
+	if r := leases[int64(leaseId)]; r != nil {
+		r.cancel()
 		delete(leases, int64(leaseId))
 	}
+	delete(grants, int64(leaseId))
 	leasesMu.Unlock()
 	if cli == nil {
 		return fail(errMsg, "etcd not initialized")
@@ -186,6 +359,9 @@ func RadixEtcdGrantLease(ttl C.longlong, leaseId *C.longlong, errMsg **C.char) C
 	if err != nil {
 		return fail(errMsg, err.Error())
 	}
+	leasesMu.Lock()
+	grants[int64(resp.ID)] = &grant{ttl: int64(ttl), keys: map[string]string{}}
+	leasesMu.Unlock()
 	*leaseId = C.longlong(resp.ID)
 	return 0
 }
@@ -211,6 +387,8 @@ func RadixEtcdPut(key *C.char, value *C.char, valueSize C.int, leaseId C.longlon
 	if err != nil {
 		return fail(errMsg, err.Error())
 	}
+	forgetKeys(func(key string) bool { return key == k })
+	noteKey(int64(leaseId), k, v)
 	return 0
 }
 
@@ -242,6 +420,8 @@ func RadixEtcdCreate(key *C.char, value *C.char, valueSize C.int, leaseId C.long
 	}
 	if resp.Succeeded {
 		*created = 1
+		forgetKeys(func(key string) bool { return key == k })
+		noteKey(int64(leaseId), k, v)
 	} else {
 		*created = 0
 	}
@@ -384,6 +564,7 @@ func RadixEtcdDelete(key *C.char, errMsg **C.char) C.int {
 	if _, err := cli.Delete(ctx, k); err != nil {
 		return fail(errMsg, err.Error())
 	}
+	forgetKeys(func(key string) bool { return key == k })
 	return 0
 }
 
@@ -400,6 +581,7 @@ func RadixEtcdDeletePrefix(prefix *C.char, errMsg **C.char) C.int {
 	if _, err := cli.Delete(ctx, p, clientv3.WithPrefix()); err != nil {
 		return fail(errMsg, err.Error())
 	}
+	forgetKeys(func(key string) bool { return strings.HasPrefix(key, p) })
 	return 0
 }
 

@@ -1581,7 +1581,7 @@ std::vector<NodeBoundary> RadixShmemTree::get_node_boundaries(
 InsertResult RadixShmemTree::insert(const uint64_t* hashes, int n,
                                   const int32_t* slots, int num_slots,
                                   int start, bool auto_recycle,
-                                  ComponentType component) {
+                                  ComponentType component, const uint64_t* generation) {
     // `start` positions FULL slots only; SWA covers the trailing num_slots
     // positions and MAMBA the END n, so both derive their own anchor.
     if (component != ComponentType::FULL && start != 0) {
@@ -1595,11 +1595,11 @@ InsertResult RadixShmemTree::insert(const uint64_t* hashes, int n,
     }
     switch (component) {
     case ComponentType::FULL:
-        return insert_impl(hashes, n, slots, num_slots, start, auto_recycle);
+        return insert_impl(hashes, n, slots, num_slots, start, auto_recycle, nullptr, generation);
     case ComponentType::SWA:
-        return insert_swa(hashes, n, slots, num_slots, auto_recycle);
+        return insert_swa(hashes, n, slots, num_slots, auto_recycle, generation);
     case ComponentType::MAMBA:
-        return insert_mamba(hashes, n, slots, num_slots, auto_recycle);
+        return insert_mamba(hashes, n, slots, num_slots, auto_recycle, generation);
     }
     InsertResult result;
     result.error = InsertError::BAD_REQUEST;
@@ -2034,7 +2034,8 @@ Mempool* RadixShmemTree::try_component_pool(ComponentType component) noexcept {
 }
 
 int RadixShmemTree::allocate_slots(int num_slots, std::vector<int32_t>& out,
-                                 ComponentType component, bool may_evict) {
+                                 ComponentType component, bool may_evict,
+                                 uint64_t* generation) {
     set_write_op("alloc");
     out.clear();
     Mempool* pool = try_component_pool(component);
@@ -2073,6 +2074,7 @@ int RadixShmemTree::allocate_slots(int num_slots, std::vector<int32_t>& out,
     int got = pool->allocate(num_slots, out.data());
     out.resize(got);
     assert(component == ComponentType::FULL || got == num_slots);
+    if (generation) *generation = header()->reset_generation.load(std::memory_order_relaxed);
     write_unlock();
     flush_evicted();
     return got;

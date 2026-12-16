@@ -28,20 +28,27 @@ struct XrcConnInfo {
 class IRemoteOpClientTransport {
 public:
     virtual ~IRemoteOpClientTransport() = default;
-    virtual AllocateReply allocate(int n, ComponentType component = ComponentType::FULL) = 0;
+    // With `lease` the target holds the slots in a reservation (reply lease_id) until an
+    // insert or recycle naming it uses them or it expires; renew() extends it.
+    virtual AllocateReply allocate(int n, ComponentType component = ComponentType::FULL,
+                                   bool lease = false) = 0;
     virtual AllocateComponentsReply allocate_components(
-        const std::vector<ComponentCount>& components) = 0;
+        const std::vector<ComponentCount>& components, bool lease = false) = 0;
     virtual QueryReply query(const uint64_t* hashes, int n, const RemoteQuery& q) = 0;
     virtual InsertResult insert(const uint64_t* hashes, int n, int start,
                                 int length, const int32_t* slots,
                                 bool auto_recycle,
-                                ComponentType component = ComponentType::FULL) = 0;
+                                ComponentType component = ComponentType::FULL,
+                                uint64_t lease_id = 0) = 0;
     virtual InsertPathResult insert_path(const uint64_t* hashes, int n, int start, int length,
                                          const int32_t* full_slots,
                                          const std::vector<ComponentRun>& runs,
-                                         bool auto_recycle) = 0;
+                                         bool auto_recycle, uint64_t lease_id = 0) = 0;
     virtual RemoteStatus recycle(const int32_t* slots, int num_slots,
-                                 ComponentType component = ComponentType::FULL) = 0;
+                                 ComponentType component = ComponentType::FULL,
+                                 uint64_t lease_id = 0) = 0;
+    // Idempotent; `renewed` (optional) gets how many reservations were still held.
+    virtual RemoteStatus renew(const uint64_t* lease_ids, int n, int* renewed = nullptr) = 0;
     // Drops a query(lock) pin; never replayed, so a lost reply may leave it.
     virtual RemoteStatus unlock(const uint64_t* hashes, int n, const PinRecord& pin) = 0;
     virtual DedupReply dedup_prefix(const uint64_t* hashes, int n,

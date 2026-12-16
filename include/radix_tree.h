@@ -100,10 +100,12 @@ public:
     void detach();
     void destroy();
 
+    // With `generation`, refuses with RESET (nothing inserted) unless reset_generation() is still it.
     InsertResult insert(const uint64_t* hashes, int n,
                         const int32_t* slots, int num_slots,
                         int start = 0, bool auto_recycle = true,
-                        ComponentType component = ComponentType::FULL);
+                        ComponentType component = ComponentType::FULL,
+                        const uint64_t* generation = nullptr);
     void flush_lru(const uint32_t* node_ids, int count);
 
     // Clear all tree data in place under the write lock (empty tree, single root,
@@ -157,10 +159,10 @@ public:
     // [n - num_slots, n), 1 <= num_slots <= n. The window W only gates queries.
     InsertResult insert_swa(const uint64_t* hashes, int n,
                             const int32_t* slots, int num_slots,
-                            bool auto_recycle = true);
+                            bool auto_recycle = true, const uint64_t* generation = nullptr);
     InsertResult insert_mamba(const uint64_t* hashes, int n,
                               const int32_t* slots, int num_slots,
-                              bool auto_recycle = true);
+                              bool auto_recycle = true, const uint64_t* generation = nullptr);
 
     // Component ABI stamped at create time (from ShmConfig).
     ComponentConfig component_config() const;
@@ -182,8 +184,10 @@ public:
     // Allocate slot IDs from the component's pool (FULL auto-evicts LRU and may
     // return fewer; SWA/Mamba are all-or-none — insufficient capacity returns 0).
     // Without `may_evict`, takes up to num_slots of the free ones.
+    // `generation` gets reset_generation() as of the allocation.
     int allocate_slots(int num_slots, std::vector<int32_t>& out,
-                       ComponentType component = ComponentType::FULL, bool may_evict = true);
+                       ComponentType component = ComponentType::FULL, bool may_evict = true,
+                       uint64_t* generation = nullptr);
 
     // Return allocated slot IDs to the component's pool; safe on never-inserted slots.
     void recycle_slots(const int32_t* slots, int num,

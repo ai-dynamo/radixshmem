@@ -334,6 +334,7 @@ enum class InsertError : uint32_t {
     BAD_REQUEST       = 6,   // component publish: component disabled / bad window shape
     FULL_PATH_MISSING = 7,   // component publish: [0, n) Full path incomplete
     RESET             = 8,
+    LEASE_EXPIRED     = 9,   // remote insert: the slots' reservation is gone (expired or used)
 };
 
 enum class EvictPolicy : uint32_t {
@@ -393,10 +394,23 @@ struct QueryInternalDetail {
     int last_node_matched_blocks = 0;
 };
 
+// Remote allocations reserved with a lease on this node (RemoteOpService).
+struct LeaseStats {
+    uint64_t held = 0;            // reservations now
+    uint64_t held_slots = 0;      // their slots, all pools
+    uint64_t granted = 0;         // reservations made
+    uint64_t expired = 0;         // reclaimed after lease + grace
+    uint64_t expired_slots = 0;
+    uint64_t refused = 0;         // inserts answered LEASE_EXPIRED
+    uint64_t over_cap = 0;        // allocations refused by the half-pool cap
+};
+
 struct AllocateReply {
     RemoteStatus status = RemoteStatus::OK;
     InsertError  error  = InsertError::OK;   // MEMPOOL_FULL when status is OK but nothing was allocated
     std::vector<int32_t> slots;   // target-local reserved slot ids (empty on failure)
+    uint64_t lease_id = 0;        // the reservation an allocate(lease) took; 0 = none
+    uint32_t lease_ms = 0;        // how long it lasts unless an insert, recycle or renew uses it
 };
 
 struct ComponentCount {
@@ -408,6 +422,8 @@ struct AllocateComponentsReply {
     RemoteStatus status = RemoteStatus::OK;
     InsertError  error  = InsertError::OK;
     std::vector<std::vector<int32_t>> slots;
+    uint64_t lease_id = 0;
+    uint32_t lease_ms = 0;
 };
 
 // An SWA cell at block `pos`, or a Mamba checkpoint at the END pos + 1.

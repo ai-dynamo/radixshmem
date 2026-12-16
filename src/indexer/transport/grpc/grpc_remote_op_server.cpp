@@ -107,10 +107,13 @@ struct GrpcRemoteOpServer::Impl final : pb::RemoteOps::Service {
                           pb::AllocateResponse* rep) override {
         return run(ctx, [&] {
             AllocateReply r = svc->allocate(req->num_blocks(), ctx->deadline(),
-                                            static_cast<ComponentType>(req->component()));
+                                            static_cast<ComponentType>(req->component()),
+                                            req->lease());
             if (r.status != RemoteStatus::OK) return to_grpc_status(r.status);
             rep->set_error(static_cast<pb::InsertError>(r.error));
             rep->mutable_slots()->Add(r.slots.begin(), r.slots.end());
+            rep->set_lease_id(r.lease_id);
+            rep->set_lease_ms(r.lease_ms);
             return grpc::Status::OK;
         });
     }
@@ -124,11 +127,14 @@ struct GrpcRemoteOpServer::Impl final : pb::RemoteOps::Service {
                 components[i].component = static_cast<ComponentType>(req->components(i).component());
                 components[i].n = req->components(i).num_blocks();
             }
-            AllocateComponentsReply r = svc->allocate_components(components, ctx->deadline());
+            AllocateComponentsReply r = svc->allocate_components(components, ctx->deadline(),
+                                                                 req->lease());
             if (r.status != RemoteStatus::OK) return to_grpc_status(r.status);
             rep->set_error(static_cast<pb::InsertError>(r.error));
             for (const std::vector<int32_t>& s : r.slots)
                 rep->add_components()->mutable_slots()->Add(s.begin(), s.end());
+            rep->set_lease_id(r.lease_id);
+            rep->set_lease_ms(r.lease_ms);
             return grpc::Status::OK;
         });
     }
@@ -144,8 +150,10 @@ struct GrpcRemoteOpServer::Impl final : pb::RemoteOps::Service {
             QueryReply r = svc->query(req->hashes().data(), req->hashes_size(), q,
                                       ctx->deadline());
             if (r.status != RemoteStatus::OK) return to_grpc_status(r.status);
-            if (!r.pin.empty() && ctx->IsCancelled()) {
-                // The caller gave up and never learns of the pin: drop it here.
+            if (!r.pin.empty() &&
+                (ctx->IsCancelled() || std::chrono::system_clock::now() >= ctx->deadline())) {
+                // The caller gave up and never learns of the pin: drop it here. Its cancel may
+                // not be seen yet; past the deadline it drops the reply anyway.
                 (void)svc->unlock(req->hashes().data(), req->hashes_size(),
                                   std::move(r.pin));
                 return grpc::Status(grpc::StatusCode::CANCELLED,
@@ -168,7 +176,7 @@ struct GrpcRemoteOpServer::Impl final : pb::RemoteOps::Service {
             InsertResult r = svc->insert(
                 req->hashes().data(), req->hashes_size(), req->start(),
                 req->slots_size(), req->slots().data(), req->auto_recycle(),
-                static_cast<ComponentType>(req->component()));
+                static_cast<ComponentType>(req->component()), req->lease_id());
             if (r.remote_status != RemoteStatus::OK)
                 return to_grpc_status(r.remote_status);
             rep->set_error(static_cast<pb::InsertError>(r.error));
@@ -190,7 +198,8 @@ struct GrpcRemoteOpServer::Impl final : pb::RemoteOps::Service {
             }
             InsertPathResult r = svc->insert_path(
                 req->hashes().data(), req->hashes_size(), req->start(),
-                req->full_slots_size(), req->full_slots().data(), runs, req->auto_recycle());
+                req->full_slots_size(), req->full_slots().data(), runs, req->auto_recycle(),
+                req->lease_id());
             if (r.remote_status != RemoteStatus::OK)
                 return to_grpc_status(r.remote_status);
             auto put = [](const InsertResult& in, pb::InsertResponse* o) {
@@ -208,9 +217,20 @@ struct GrpcRemoteOpServer::Impl final : pb::RemoteOps::Service {
         return run(ctx, [&] {
             RemoteStatus st = svc->recycle(req->slots().data(),
                                            req->slots_size(),
-                                           static_cast<ComponentType>(req->component()));
+                                           static_cast<ComponentType>(req->component()),
+                                           req->lease_id());
             return st == RemoteStatus::OK ? grpc::Status::OK
                                           : to_grpc_status(st);
+        });
+    }
+
+    grpc::Status Renew(grpc::ServerContext* ctx, const pb::RenewRequest* req,
+                       pb::RenewResponse* rep) override {
+        return run(ctx, [&] {
+            if (req->lease_ids_size() > MAX_REMOTE_OP_BLOCKS)
+                return to_grpc_status(RemoteStatus::BAD_REQUEST);
+            rep->set_renewed((uint32_t)svc->renew(req->lease_ids().data(), req->lease_ids_size()));
+            return grpc::Status::OK;
         });
     }
 

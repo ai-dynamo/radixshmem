@@ -516,10 +516,13 @@ RadixServer::RadixServer(const std::string& name, const ShmConfig& shm) {
 
 RadixServer::~RadixServer() {
     dedup_writes_->set_active(false);
+    // Peers stop picking this node while it still serves the reads already routed to it.
+    drop_own_routes();
     // Stop remote-op serving before tearing down svc_*.
     rc_stop();
     // Stop the evictor before anything that touches tree_ is torn down.
     stop_evictor();
+    drop_own_routes(false);   // nodes inserted meanwhile
     writeback_.reset();
     // Release the eviction-service client (its evict callback touches tree_).
     svc_client_.reset();   // releases (not frees) the borrowed svc_tree_
@@ -529,6 +532,19 @@ RadixServer::~RadixServer() {
     rdma_.reset();
     // Finally drop the tree shm region.
     if (tree_) { tree_->destroy(); tree_.reset(); }
+}
+
+void RadixServer::drop_own_routes(bool log) {
+    if (!svc_client_) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    int n;
+    {
+        std::lock_guard<std::mutex> g(svc_client_mu_);
+        n = svc_client_->drop_own_routes();
+    }
+    if (log && n > 0)
+        fprintf(stderr, "[RadixServer rank %d] removed its %d routes in %.2f s\n", cfg_.rank, n,
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 }
 
 std::string resolve_cluster_net(RadixServerConfig& cfg) {

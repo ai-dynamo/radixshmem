@@ -69,7 +69,7 @@ The layout of one tree, fixed when the server creates it; processes that attach 
 | `expected_min_nodes` | `int` | `0` | `bootstrap()` waits until this many nodes (with the RDMA RHT, at least `RADIXSHMEM_RHT_SHARDS`) have registered and stayed unchanged for `settle_ms`. > 1 selects cluster mode. |
 | `settle_ms` | `int` | `500` | See `expected_min_nodes`. |
 | `bootstrap_timeout_sec` | `int` | `60` | Timeout of the etcd rendezvous and connection setup. |
-| `lease_ttl_sec` | `int` | `30` | TTL of the node's etcd lease (at least 5): how long the keys of a killed node, or the `/config` of a stopped cluster, outlive it. |
+| `lease_ttl_sec` | `int` | `30` | TTL of the node's etcd lease (at least 5): how long the keys of a killed node, or the `/config` of a stopped cluster, outlive it. A node cut off from etcd for longer, which peers then see leave, gets the lease back under the same id with its keys once it reconnects, while its rank slot still names it. |
 | `register_chunk_tokens` | `int` | `4096` | Copied into `shm.register_chunk_tokens` by `bootstrap()`. |
 | `writeback_enabled` | `bool` | `false` | Background eviction holds evicted slots for write-back; see [write-back queue](#write-back-queue). |
 | `writeback_max_held_ratio` | `float` | `0.05` | Background eviction pauses while unfinished write-backs hold this share of a pool. |
@@ -110,7 +110,7 @@ The RHT (radix hash table) maps a prefix to the nodes that hold it; a query that
 | `RADIXSHMEM_RHT_BACKEND` | `redis` | `redis`: routes in a Redis Cluster ([deployment](redis_deployment.md)). `rdma`: in shards on holder ranks, accessed with one-sided RDMA. |
 | `RADIXSHMEM_REDIS_ADDRS` | | redis, required: `host:port,...` of nodes of the Redis Cluster. |
 | `RADIXSHMEM_REDIS_PASSWORD` | | redis: `AUTH` password. Every server and client process needs it; it is not stored in etcd. |
-| `RADIXSHMEM_REDIS_TIMEOUT_MS` | `50` | redis: deadline of one batch of lookups. Lookups of a master that misses it go to its replica until it answers a PING within the deadline; writes to a master that does not answer at all are held until it does. Writes and connects wait at least 50 ms. |
+| `RADIXSHMEM_REDIS_TIMEOUT_MS` | `50` | redis: deadline of one batch of lookups. Lookups of a master that misses it go to its replica, if that is in sync, until it answers a PING within the deadline; writes to a master that does not answer at all are held until it does. Writes and connects wait at least 50 ms. |
 | `RADIXSHMEM_RHT_SHARDS` | `0` | rdma: number of shards, `0` = one per node. Bootstrap waits for that many nodes. |
 | `RADIXSHMEM_RHT_SHARD_HOLDERS` | ranks `0` to shards − 1 | rdma: ranks that hold the shards, e.g. `0,2,4,6`. |
 | `RADIXSHMEM_RHT_SLOTS` | `4` | rdma: slots per bucket: 1, 2, 4 or 8. |
@@ -125,6 +125,8 @@ The RHT (radix hash table) maps a prefix to the nodes that hold it; a query that
 | `RADIXSHMEM_LAZY_CONNECT` | `0` | `1`: connect to a peer over RDMA on first use instead of at startup. |
 | `RADIXSHMEM_REMOTE_OP_TIMEOUT_MS` | `5000` | Client deadline of one remote operation. |
 | `RADIXSHMEM_REMOTE_OP_MAX_THREADS` | `256` | Server threads for remote operations; a request beyond them gets `RESOURCE_EXHAUSTED`. |
+| `RADIXSHMEM_ALLOC_LEASE_MS` | `300000` | Lease of a `remote_allocate*(lease=true)` reservation; `0` turns reservations off. Set the same on every node. The build default is the macro of that name. |
+| `RADIXSHMEM_ALLOC_LEASE_GRACE_MS` | `30000` | How long after its lease an unused reservation is reclaimed. |
 | `RADIXSHMEM_DISABLE_AUTO_DEDUP` | `0` | `1`: clients send no dedup request after a pull, and servers drop nothing on one. |
 | `RADIXSHMEM_DEDUP_TAIL_BLOCKS` | `256` | `tail_cap` of the dedup requests a pull sends. |
 | `RADIXSHMEM_DEDUP_BRANCH_BLOCKS` | `16` | `branch_cap` of those requests. |
@@ -304,18 +306,22 @@ Remote operations act on another node's tree through its gRPC endpoint. The firs
 #### `remote_allocate`
 
 ```cpp
-AllocateReply remote_allocate(int rank, int n, ComponentType component = ComponentType::FULL);
+AllocateReply remote_allocate(int rank, int n, ComponentType component = ComponentType::FULL,
+                              bool lease = false);
 ```
 
 Allocates `n` slots from the target's pool, bound to no prefix: phase 1 of a remote write. `error` is `MEMPOOL_FULL`, with `slots` empty, when the pool cannot supply all `n`. The slots stay allocated until `remote_insert` takes them or `remote_recycle` returns them.
 
+With `lease`, the target keeps the slots in a reservation, `lease_id` in the reply (`0` when the target keeps none), for `lease_ms`. Only inserts and recycles that name the lease can use them. If neither takes them before the lease plus the grace period ends, the target reclaims them, unless its tree was reset meanwhile. `remote_renew` extends the lease. `MEMPOOL_FULL` is also returned when other reservations already hold slots of the pool and this one would take more than half of it.
+
 #### `remote_allocate_components`
 
 ```cpp
-AllocateComponentsReply remote_allocate_components(int rank, const std::vector<ComponentCount>& components);
+AllocateComponentsReply remote_allocate_components(int rank, const std::vector<ComponentCount>& components,
+                                                   bool lease = false);
 ```
 
-Phase 1 for several pools, all or none: `n` slots from the pool of each `{component, n}`, each component at most once. `slots[i]` belongs to `components[i]`. An empty list returns `OK` without a request.
+Phase 1 for several pools, all or none: `n` slots from the pool of each `{component, n}`, each component at most once. `slots[i]` belongs to `components[i]`. An empty list returns `OK` without a request. With `lease`, all of them go into one reservation, as with `remote_allocate`. `RESET` means the target's tree was reset between two of the pools; nothing is allocated.
 
 #### `remote_insert`
 
@@ -323,10 +329,13 @@ Phase 1 for several pools, all or none: `n` slots from the pool of each `{compon
 InsertResult remote_insert(int rank, const uint64_t* hashes, int n,
                            int start, int length, const int32_t* slots,
                            bool auto_recycle = true,
-                           ComponentType component = ComponentType::FULL);
+                           ComponentType component = ComponentType::FULL,
+                           uint64_t lease_id = 0);
 ```
 
 Phase 2: the target runs [`insert`](#32-insert) with the `length` slots for `hashes[start, start + length)` and publishes the routes; a new prefix uses `start = 0, length = n`. Blocks the target already holds take no slot. With `auto_recycle` the target recycles the unused slots; otherwise return them with `remote_recycle`. A failed request gives `error = REMOTE_FAILED` with the cause in `remote_status`.
+
+With `lease_id`, every slot must still be in that reservation: if one is not, the result is `LEASE_EXPIRED` and nothing changes. If the target's tree was reset since the allocation, the result is `RESET` and nothing is inserted. Without `auto_recycle`, unused slots go back into the reservation. Slots of a reservation sent without their `lease_id` are refused with `BAD_REQUEST`.
 
 #### `remote_insert_path`
 
@@ -334,19 +343,21 @@ Phase 2: the target runs [`insert`](#32-insert) with the `length` slots for `has
 InsertPathResult remote_insert_path(int rank, const uint64_t* hashes, int n,
                                     int start, int length, const int32_t* full_slots,
                                     const std::vector<ComponentRun>& runs,
-                                    bool auto_recycle = true);
+                                    bool auto_recycle = true, uint64_t lease_id = 0);
 ```
 
-Phase 2 for a whole path in one request: the FULL slots of `hashes[start, start + length)` (`length = 0`: none), then each run, `SWA` slots for `hashes[end - slots.size(), end)` or the `MAMBA` checkpoint at `end`. `full` and `runs[i]` are the results of the single inserts; a run whose path `[0, end)` the target lacks gets `FULL_PATH_MISSING`. A malformed request gives `remote_status = BAD_REQUEST` and changes nothing.
+Phase 2 for a whole path in one request: the FULL slots of `hashes[start, start + length)` (`length = 0`: none), then each run, `SWA` slots for `hashes[end - slots.size(), end)` or the `MAMBA` checkpoint at `end`. `full` and `runs[i]` are the results of the single inserts; a run whose path `[0, end)` the target lacks gets `FULL_PATH_MISSING`. A malformed request gives `remote_status = BAD_REQUEST` and changes nothing. With `lease_id`, either every part is taken out of the reservation or the request is refused, with `LEASE_EXPIRED` in `full` and in each run.
 
 #### `remote_recycle`
 
 ```cpp
 RemoteStatus remote_recycle(int rank, const int32_t* slots, int num_slots,
-                            ComponentType component = ComponentType::FULL);
+                            ComponentType component = ComponentType::FULL,
+                            uint64_t lease_id = 0);
+RemoteStatus remote_renew(int rank, const uint64_t* lease_ids, int n, int* renewed = nullptr);
 ```
 
-Returns unpublished slots to the target's pool. Do not repeat it after a failure: the slots may have been recycled and allocated again.
+Returns unpublished slots to the target's pool. Without `lease_id`, do not repeat it after a failure: the slots may have been recycled and allocated again. With `lease_id`, only the slots still in that reservation go back, and only if the target's tree was not reset since the allocation; repeating it is safe. `remote_renew` extends the leases the target still holds and sets `renewed` to their count.
 
 #### `remote_query`
 
@@ -504,7 +515,8 @@ enum class InsertError : uint32_t {
     REMOTE_FAILED     = 5,  // remote inserts: see InsertResult::remote_status
     BAD_REQUEST       = 6,  // SWA / MAMBA publish: invalid arguments
     FULL_PATH_MISSING = 7,  // SWA / MAMBA publish: the FULL path [0, n) is missing
-    RESET             = 8,  // adopt: the tree was reset after its slots were allocated
+    RESET             = 8,  // adopt, leased remote inserts: the tree was reset after its slots were allocated
+    LEASE_EXPIRED     = 9,  // leased remote inserts: a slot is no longer in the reservation
 };
 
 enum class RemoteStatus : uint16_t {
@@ -554,7 +566,7 @@ The server goes from `starting` to `waiting` (no geometry yet), `configuring` an
 | `describe()` | The `NodeInfo` ([5.2](#52-radixshmemradixclient)). |
 | `nodes()` | Every live server of the cluster as a dict (`node_name`, `role`, `rank`, `mode`, `data_plane`, `endpoint`), ranked nodes first. |
 | `stats()` | A dict of counters: transfers, jobs, the index and its pools, and `writeback` when write-back runs. |
-| `close()` | Stops the server. |
+| `close()` | Stops the server. It first removes the routes of its tree's nodes from the RHT, so peers stop picking it, then stops serving them and leaves the cluster. A killed server leaves its routes until it rejoins. |
 | `mode`, `geometry`, `endpoint`, `index`, `writeback_handler` | Properties; `index` is the `_core.RadixServer`. |
 
 ### 5.2 `radixshmem.RadixClient`
@@ -589,9 +601,9 @@ Queries the cluster, has the server copy the remote part into local slots, and p
 push_async(rank, hashes, full_slots, swa=(), mamba=(), *, valid=None, timeout_ms=30000, block=True) -> PushJob
 ```
 
-Writes the path `hashes` from local slots to node `rank` and publishes it there. `swa`: `(end, slots)` runs covering `[end - len(slots), end)`; `mamba`: `(end, slot)` checkpoints; every `end` at most `len(hashes)`. The target keeps the prefix it already holds; the rest is reserved there with one `remote_allocate_components`, written, and published with one `remote_insert_path` if every write landed and `valid()`, when given, still returns True. `PushJob.wait()` returns `PushResult(common_hit, remote_hit, remote_blocks, remote_bytes, complete)` and never raises; `PushJob.no_space` is True when the target had no room. Keep the local slots until the job is done.
+Writes the path `hashes` from local slots to node `rank` and publishes it there. `swa`: `(end, slots)` runs covering `[end - len(slots), end)`; `mamba`: `(end, slot)` checkpoints; every `end` at most `len(hashes)`. The target keeps the prefix it already holds; the rest is reserved there with one leased `remote_allocate_components`, written, and published with one `remote_insert_path` if every write landed and `valid()`, when given, still returns True. The writes must end 2 s before the lease does: `timeout_ms` is shortened to that. `PushJob.wait()` returns `PushResult(common_hit, remote_hit, remote_blocks, remote_bytes, complete)` and never raises; `PushJob.no_space` is True when the target had no room. Keep the local slots until the job is done.
 
-A job that gives up while its transfer is in flight leaves the destination slots allocated, local for a pull and on the target for a push, since the data may still land; `check_health` reports them as leaked.
+A transfer that fails while the engine still holds its batch is answered `"in flight"`: the data may still land, so its destination slots stay allocated. A pull's local slots go back once the server's next release of the batch succeeds (it retries every second), unless the tree was reset meanwhile; until then `check_health` reports them as leaked and `RadixServer.stats()["zombies"]` counts the batches. A push's slots on the target stay in its reservation: the server renews the lease while the engine holds the batch and returns the slots with `remote_recycle(lease_id)` once it is released. A push whose result the client never gets (server unreachable) leaves its slots to the lease. A batch the engine never lets go keeps its slots. A pull's items name the peer run its query was answered by, a push's the run the target was in before it reserved the slots: after the peer restarts, the server opens its new data segment for items of the new run and fails, without a transfer, items of the old one.
 
 `Geometry(block_size, full_slot_bytes=0, swa_slot_bytes=0, swa_window_blocks=0, mamba_slot_bytes=0, full_slots=0, swa_slots=0, mamba_slots=0, slot_align=0, register_chunk_tokens=0, hash_scheme="")` is the client's slot shape. A data-mode server takes the byte sizes and sizes the pools from `data_bytes`; an index-only server takes the counts. A pool exists when its bytes or its count is > 0; `slot_align` and `register_chunk_tokens` `0` mean the server's default. `hash_scheme` names how the client derives block hashes (`""` = `xxh64-v1`, `compute_hashes`); a client or cluster node with another scheme is refused like any geometry mismatch. `radixshmem.check_pools_aligned(index, store)` checks that the index pools match the SlotStore pools.
 
@@ -640,13 +652,13 @@ The C++ classes, with these differences:
 - `query(hashes, mask=COMPONENT_MASK_FULL, local_only=False, lock=False, update_meta=True)`; a `ComponentType` as `mask` raises `TypeError`. `ComponentQueryResult` has `full_fragments` as `[(source_rank, offset, slots)]`, `swa_source_rank`, `swa_start`, `swa_slots`, and `mamba` as `None` or `(source_rank, slot_id)`.
 - `finalize` is callable; `bool(finalize)` and `finalize.empty()` tell whether it is armed. A result keeps its client alive.
 - `allocate_slots(num_slots, component=FULL)` returns an `int32` array, empty on an SWA or Mamba shortfall, and raises `ValueError` where C++ returns -1. `recycle_slots(slots, component=FULL)`.
-- `remote_allocate(rank, n, component=FULL)`, `remote_allocate_components(rank, [(component, n), ...])`, `remote_insert(rank, hashes, start, length, slots, auto_recycle=True, component=FULL)`, `remote_insert_path(rank, hashes, start, full_slots, [(component, end, slots), ...], auto_recycle=True)`, `remote_recycle(rank, slots, component=FULL)`, `remote_query(rank, hashes, lock=False, update_meta=True)`, `remote_dedup_prefix(rank, hashes)` (a `DedupReply` with `status` and `freed`), `dedup_move(rank, hashes, tail_cap, branch_cap, landing)`.
+- `remote_allocate(rank, n, component=FULL, lease=False)`, `remote_allocate_components(rank, [(component, n), ...], lease=False)`, `remote_insert(rank, hashes, start, length, slots, auto_recycle=True, component=FULL, lease_id=0)`, `remote_insert_path(rank, hashes, start, full_slots, [(component, end, slots), ...], auto_recycle=True, lease_id=0)`, `remote_recycle(rank, slots, component=FULL, lease_id=0)`, `remote_renew(rank, lease_ids)` (returns `(status, renewed)`), `remote_query(rank, hashes, lock=False, update_meta=True)`, `remote_dedup_prefix(rank, hashes)` (a `DedupReply` with `status` and `freed`), `dedup_move(rank, hashes, tail_cap, branch_cap, landing)`.
 - `InsertResult` has `error`, `remote_status` and `unused_slots`.
 - `check_health()` and `health_report()` on both classes; `HealthFlag` is an arithmetic enum (`int(HealthFlag.FULL_SLOT_LEAK)`). `peer_fault_counts()` returns a dict, `dump_tree(max_nodes=0, max_blocks=0)` a dict of numpy arrays.
 - `RadixServer` adds `pop_writeback`, `complete_writeback`, `drop_writeback`, `set_writeback_active`, `writeback_stats` and `reset_generation` for the write-back queue.
 - `compute_hashes(token_ids, tokens_per_block)`, also as `radixshmem.compute_hashes`.
 - `kvevent_enabled()` and `kvevent_drain(max_hashes)` on `RadixClient` read the region's KV-event ring ([5.6](#56-kv-event-stream)); `kvevent_drain` returns `(records, overflow)`, records as `(kind, uint64 hashes)`. One reader per process; the server's publisher is the intended one.
-- `EtcdKv(registry)`: `put`, `create` (put if absent), `get`, `get_prefix`, `count`, `delete`, `grant_lease`, `keep_alive`, `keep_alive_stop`, `revoke`.
+- `EtcdKv(registry)`: `put`, `create` (put if absent), `get`, `get_prefix`, `count`, `delete`, `grant_lease`, `keep_alive`, `keep_alive_owned`, `keep_alive_stop`, `revoke`. `keep_alive` renews a lease again after a gap while it exists. `keep_alive_owned(lease, guard_key="", guard_value="")` is for a lease the process granted and uses alone: once it expired it is granted again under the same id with the keys the process put on it, unless one of them was taken meanwhile or `guard_key` no longer holds `guard_value`.
 - Calls release the GIL while they run in C++.
 
 ### 5.6 KV-event stream

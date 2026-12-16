@@ -49,23 +49,26 @@ public:
     RemotePeer& operator=(const RemotePeer&) = delete;
 
     // pure slot alloc from the target's `component` pool; no hashes, no dedup
-    AllocateReply allocate(int n, ComponentType component = ComponentType::FULL);
+    AllocateReply allocate(int n, ComponentType component = ComponentType::FULL,
+                           bool lease = false);
 
-    AllocateComponentsReply allocate_components(const std::vector<ComponentCount>& components);
+    AllocateComponentsReply allocate_components(const std::vector<ComponentCount>& components,
+                                                bool lease = false);
 
     InsertResult insert(const uint64_t* hashes, int n, int start, int length,
                         const int32_t* slots, bool auto_recycle = true,
-                        ComponentType component = ComponentType::FULL);
+                        ComponentType component = ComponentType::FULL, uint64_t lease_id = 0);
 
     InsertPathResult insert_path(const uint64_t* hashes, int n, int start, int length,
                                  const int32_t* full_slots, const std::vector<ComponentRun>& runs,
-                                 bool auto_recycle = true);
+                                 bool auto_recycle = true, uint64_t lease_id = 0);
 
     QueryReply query(const uint64_t* hashes, int n, const RemoteQuery& q);
 
     // Both return the target's comms status: OK on success, BAD_REQUEST/TIMEOUT/... on failure.
     RemoteStatus recycle(const int32_t* slots, int num_slots,
-                         ComponentType component = ComponentType::FULL);
+                         ComponentType component = ComponentType::FULL, uint64_t lease_id = 0);
+    RemoteStatus renew(const uint64_t* lease_ids, int n, int* renewed = nullptr);
     RemoteStatus unlock(const uint64_t* hashes, int n, const PinRecord& pin);
     DedupReply dedup_prefix(const uint64_t* hashes, int n, const DedupRequest& req = {});
 
@@ -133,11 +136,13 @@ public:
     // ==================== Datapath ====================
 
     // One call publishes one component; FULL is the positional prefix insert.
-    // SWA/MAMBA use component-specific payload and pool contracts.
+    // SWA/MAMBA use component-specific payload and pool contracts. With `generation`,
+    // the tree refuses with RESET unless no reset() happened since it was read.
     InsertResult insert(const uint64_t* hashes, int n,
                         const int32_t* slots, int num_slots,
                         int start = 0, bool auto_recycle = true,
-                        ComponentType component = ComponentType::FULL);
+                        ComponentType component = ComponentType::FULL,
+                        const uint64_t* generation = nullptr);
 
     // lock=true pins whole-node coverage, released only via the one-shot
     // result.finalize(); local_only=false adds at most one remote continuation.
@@ -180,33 +185,50 @@ public:
     struct EvictedKey { uint64_t first_hash; uint32_t tree_node_id; };
     void remove_evicted_from_rht(const EvictedKey* entries, int count);
 
+    // recycle_slots while the tree's reset_generation() is still `generation`, checked under its lock.
+    void recycle_slots_if(uint64_t generation, const int32_t* slots, int num, ComponentType component);
+    // The instance id `rank` registered with; 0 while it is down or unknown.
+    uint64_t peer_instance(int rank) const;
+    // Server-side, on shutdown: removes the routes of every node of the local tree, so
+    // peers stop picking this rank at once. Returns how many it removed.
+    int drop_own_routes();
+
     // Remote ops are rank-first and stateless from the caller's view: the client
     // opens/reuses one cached session per rank internally. An illegal rank yields
     // BAD_TARGET / REMOTE_FAILED in the op result (never throws).
 
     // Phase 1: allocate `n` slots from the peer's `component` pool (no hashes, no dedup).
+    // With `lease` the peer reserves them (reply lease_id) until an insert or recycle
+    // naming the lease uses them, or the lease expires; remote_renew extends it.
     AllocateReply remote_allocate(int rank, int n,
-                                  ComponentType component = ComponentType::FULL);
+                                  ComponentType component = ComponentType::FULL,
+                                  bool lease = false);
 
     AllocateComponentsReply remote_allocate_components(
-        int rank, const std::vector<ComponentCount>& components);
+        int rank, const std::vector<ComponentCount>& components, bool lease = false);
 
     // Phase 2: publish `slots` on the peer; dedup + surplus recycle happen here.
     // FULL is the positional prefix insert; SWA / MAMBA follow the local insert's
     // component contract (start == 0, slots cover the tail / the END).
+    // With `lease_id`, every slot must still be in that reservation, else LEASE_EXPIRED.
     InsertResult remote_insert(int rank, const uint64_t* hashes, int n,
                                int start, int length, const int32_t* slots,
                                bool auto_recycle = true,
-                               ComponentType component = ComponentType::FULL);
+                               ComponentType component = ComponentType::FULL,
+                               uint64_t lease_id = 0);
 
     InsertPathResult remote_insert_path(int rank, const uint64_t* hashes, int n, int start,
                                         int length, const int32_t* full_slots,
                                         const std::vector<ComponentRun>& runs,
-                                        bool auto_recycle = true);
+                                        bool auto_recycle = true, uint64_t lease_id = 0);
 
-    // Recycle unpublished slots into the peer's `component` pool (abort / surplus).
+    // Recycle unpublished slots into the peer's `component` pool (abort / surplus); with
+    // `lease_id` only those still in that reservation. Idempotent then.
     RemoteStatus remote_recycle(int rank, const int32_t* slots, int num_slots,
-                                ComponentType component = ComponentType::FULL);
+                                ComponentType component = ComponentType::FULL,
+                                uint64_t lease_id = 0);
+    // Extends the reservations still held; `renewed` (optional) gets how many were.
+    RemoteStatus remote_renew(int rank, const uint64_t* lease_ids, int n, int* renewed = nullptr);
 
     QueryResult remote_query(int rank, const uint64_t* hashes, int n,
                              bool lock = false, bool update_meta = true);
@@ -288,7 +310,7 @@ private:
     // Distributed datapath (renamed to avoid colliding with the public facade).
     InsertResult dist_insert(const uint64_t* hashes, int n,
                              const int32_t* slots, int num_slots,
-                             int start, bool auto_recycle);
+                             int start, bool auto_recycle, const uint64_t* generation);
     // Republish the root→leaf chain of [0, n) plus a split suffix off it (idempotent).
     void publish_chain(const uint64_t* hashes, int n, const InsertResult& r, int start);
     void         dist_flush();

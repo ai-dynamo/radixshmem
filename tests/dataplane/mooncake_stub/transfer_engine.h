@@ -44,6 +44,7 @@ inline Status::Code release_code = Status::OK;
 inline TransferStatusEnum transfer_state = TransferStatusEnum::PENDING;
 inline std::vector<BatchID> release_calls;
 inline int retired_batches = 0;
+inline int task_reads = 0;
 } // namespace test
 
 struct SegmentDesc {
@@ -89,6 +90,10 @@ public:
         out.s = test::transfer_state;
         out.transferred_bytes = out.s == TransferStatusEnum::COMPLETED ? it->second : 0;
         return {};
+    }
+    Status getTransferStatus(BatchID id, size_t, TransferStatus& out) {
+        ++test::task_reads;
+        return getBatchTransferStatus(id, out);
     }
     Status freeBatchID(BatchID id) {
         test::release_calls.push_back(id);

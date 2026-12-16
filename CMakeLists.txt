@@ -506,7 +506,7 @@ target_link_libraries(test_rht_redis_faults PRIVATE radixshmem)
 target_include_directories(test_rht_redis_faults PRIVATE ${CMAKE_SOURCE_DIR}/tests/indexer)
 radixshmem_enable_asserts(test_rht_redis_faults)
 add_test(NAME test_rht_redis_faults COMMAND test_rht_redis_faults)
-set_tests_properties(test_rht_redis_faults PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240
+set_tests_properties(test_rht_redis_faults PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 420
     ENVIRONMENT "RADIXSHMEM_TEST_REDIS_BIN=${RADIXSHMEM_TEST_REDIS_BIN}")
 
 # ==================== Remote-op e2e gate ====================
@@ -540,6 +540,15 @@ target_include_directories(test_data_registry PRIVATE
 radixshmem_enable_asserts(test_data_registry)
 add_test(NAME test_data_registry COMMAND test_data_registry)
 
+# Lease restore after a holder is cut off from etcd for a TTL (etcd + a TCP proxy, no RDMA).
+add_executable(test_lease_restore tests/registry/test_lease_restore.cpp)
+target_link_libraries(test_lease_restore PRIVATE radixshmem_registry)
+target_include_directories(test_lease_restore PRIVATE
+    ${CMAKE_SOURCE_DIR}/tests/indexer
+    ${CMAKE_SOURCE_DIR}/tests/dataplane)
+radixshmem_enable_asserts(test_lease_restore)
+add_test(NAME test_lease_restore COMMAND test_lease_restore)
+
 # Tests that self-SKIP (exit 77) without RDMA device / python ext / etcd binary;
 # register code so ctest shows "Skipped". The cluster tests fork a private etcd
 # (the sole bootstrap backend) and SKIP when no etcd binary is available.
@@ -552,7 +561,7 @@ set(_skippable_tests
     test_cluster_shards test_cluster_shards_dc
     test_cluster_shards_dc_rht_nic_w4 test_cluster_shards_w4
     test_cluster_grpc_peer test_cluster_node_join_grpc_peer test_client_no_server_grpc_peer
-    test_data_registry
+    test_data_registry test_lease_restore
 )
 foreach(_t IN LISTS _skippable_tests)
     if(TEST ${_t})

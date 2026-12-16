@@ -106,6 +106,7 @@ struct ComponentQueryResult {
     std::vector<ComponentSlotFragment> full_fragments;
     ComponentSlotFragment swa;
     std::optional<ComponentCheckpoint> mamba;
+    uint64_t remote_instance = 0;   // run of the rank that answered the remote part; 0 when none
     int rdma_read_count = 0;
     int rdma_atomic_count = 0;
     FinalizeFn finalize;

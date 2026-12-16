@@ -88,6 +88,7 @@ private:
         mooncake::BatchID id       = mooncake::INVALID_BATCH_ID;
         uint64_t          bytes    = 0;
         bool              failed   = false;
+        size_t            tasks    = 0;   // TransferRequests submitted, one Mooncake task each
     };
 
     // All three want mu_ held.
@@ -462,13 +463,13 @@ BatchHandle MooncakeBackend::submit(const TransferDesc* descs, int n) {
         if (engine_->freeBatchID(bid).ok()) return INVALID_BATCH;
         lk.lock();
         const BatchHandle h = next_batch_++;
-        batches_[h] = Batch{false, bid, total, true};
+        batches_[h] = Batch{false, bid, total, true, static_cast<size_t>(n)};
         return h;
     }
     lk.lock();
 
     const BatchHandle h = next_batch_++;
-    batches_[h] = Batch{false, bid, total};
+    batches_[h] = Batch{false, bid, total, false, static_cast<size_t>(n)};
     return h;
 }
 
@@ -522,7 +523,15 @@ int MooncakeBackend::release(BatchHandle h) {
 
     // Mooncake decides: it refuses a batch with an unfinished transfer
     // (multi_transport.cpp:101). Erasing regardless stranded the descriptor.
-    const auto st = engine_->freeBatchID(it->second.id);
+    auto st = engine_->freeBatchID(it->second.id);
+    if (st.IsBatchBusy()) {
+        // Only a status read marks a task finished, and the batch status stops at the first
+        // failed task: read every task, then ask again.
+        mooncake::TransferStatus ts{};
+        for (size_t t = 0; t < it->second.tasks; ++t)
+            (void)engine_->getTransferStatus(it->second.id, t, ts);
+        st = engine_->freeBatchID(it->second.id);
+    }
     if (!st.ok()) {
         if (st.IsBatchBusy()) return XFER_EBUSY;
         fprintf(stderr, "[radixshmem] MooncakeBackend: freeBatchID failed: %.*s\n",

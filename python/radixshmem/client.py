@@ -22,6 +22,7 @@ import copy
 import os
 import sys
 import threading
+import time
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -42,13 +43,18 @@ MODE_CLOSED = "closed"
 
 _ATTACH_TIMEOUT_MS = 30000          # a ready server's SlotStore is complete; attach never spins long
 
-# (peer_rank, kind, remote_slots, local_slots[, op]) -> (ok, bytes, descriptors, error).
-# op is XFER_READ ("r", the default: peer -> local) or XFER_WRITE ("w": local -> peer).
-TransferItem = Union[Tuple[int, int, List[int], List[int]], Tuple[int, int, List[int], List[int], str]]
+# (peer_rank, kind, remote_slots, local_slots[, op[, instance[, lease]]]) -> (ok, bytes, descriptors, error).
+# op is XFER_READ ("r", the default: peer -> local) or XFER_WRITE ("w": local -> peer); instance is the
+# peer run whose slots these are (a query's remote_instance), 0 when unknown; lease is the peer's
+# reservation of a write's remote slots, which the server renews and returns if the write turns zombie.
+TransferItem = Union[Tuple[int, int, List[int], List[int]], Tuple[int, int, List[int], List[int], str],
+                     Tuple[int, int, List[int], List[int], str, int],
+                     Tuple[int, int, List[int], List[int], str, int, int]]
 XFER_READ, XFER_WRITE = "r", "w"
 XFER_IN_FLIGHT = "in flight"
 CLIENT_CLOSED = "client closed"
 PUSH_SETTLE_THREADS = 16
+PUSH_LEASE_MARGIN_S = 2.0   # a push's write ends this long before the target's reservation does
 DEDUP_QUEUE = 1024
 DEDUP_LANDING = (256, 512, 64)   # slots per pool a dedup source may move into
 TransferReply = Tuple[bool, int, int, str]
@@ -176,6 +182,8 @@ class PushJob:
         self._want: List[ComponentType] = []
         self._items: List[TransferItem] = []
         self._reserved: Dict[ComponentType, np.ndarray] = {}
+        self._lease = 0                 # the target's reservation of _reserved, 0 when it keeps none
+        self._lease_end = 0.0           # time.monotonic() when it runs out
         self._parts: Dict[ComponentType, List[Tuple[int, int]]] = {}
         self._valid: Optional[Callable[[], bool]] = None
         self._ticket = -1
@@ -216,7 +224,7 @@ class _Rpc:
 
     def submit(self, items, timeout_ms) -> int:
         req = {"items": [[int(it[0]), int(it[1]), [int(x) for x in it[2]], [int(x) for x in it[3]],
-                          *it[4:5]] for it in items], "timeout_ms": int(timeout_ms)}
+                          *it[4:5], *(int(x) for x in it[5:7])] for it in items], "timeout_ms": int(timeout_ms)}
         return int(self._stub.call("Submit", req, timeout=30)["ticket"])
 
     def wait_any(self, tickets, timeout_ms) -> Dict[str, Any]:
@@ -503,8 +511,12 @@ class RadixClient:
         except Exception as e:  # noqa: BLE001 - the push gives up; its pin and slots are returned
             self._complete_push(job, [(False, 0, 0, str(e))] * len(job._items))
             return job
+        if job._lease:
+            timeout_ms = min(timeout_ms, int((job._lease_end - time.monotonic() - PUSH_LEASE_MARGIN_S) * 1000))
         if not job._items:
             self._complete_push(job, [])
+        elif timeout_ms <= 0:
+            self._complete_push(job, [(False, 0, 0, "reservation too short")] * len(job._items))
         else:
             self._submit(job, timeout_ms, block)
         return job
@@ -552,7 +564,11 @@ class RadixClient:
                     job = self._pending.pop(ticket, None)
                 if job is None:
                     continue
-                replies = rep["done"].get(ticket) or [(False, 0, 0, lost)] * len(job._items)
+                replies = rep["done"].get(ticket)
+                if replies is None:
+                    # A push the server may still be writing: its slots stay reserved until the lease runs out.
+                    lost_as = XFER_IN_FLIGHT if isinstance(job, PushJob) else lost
+                    replies = [(False, 0, 0, lost_as)] * len(job._items)
                 if isinstance(job, PushJob):
                     self._settle_later(job, replies)
                 else:
@@ -621,13 +637,18 @@ class RadixClient:
             return
         local = [np.concatenate([s for _, s in parts]) for _, parts in pieces]
         counts = [(kind, len(x)) for (kind, _), x in zip(pieces, local)]
-        r = job._index.remote_allocate_components(job._rank, counts)
+        inst = int(job._index.peer_instance(job._rank))   # before: slots of a later run fail the write
+        asked = time.monotonic()
+        r = job._index.remote_allocate_components(job._rank, counts, lease=True)
         if r.status != _core.RemoteStatus.OK or r.error != _core.InsertError.OK:
             job.no_space = r.status == _core.RemoteStatus.OK and r.error == _core.InsertError.MEMPOOL_FULL
             return
+        job._lease = int(r.lease_id)
+        job._lease_end = asked + int(r.lease_ms) / 1000
         for (kind, parts), src, dst in zip(pieces, local, r.slots):
             remote = np.asarray(dst, dtype=np.int32)
-            job._items.append((job._rank, int(kind), remote.tolist(), src.tolist(), XFER_WRITE))
+            job._items.append((job._rank, int(kind), remote.tolist(), src.tolist(), XFER_WRITE, inst,
+                               job._lease))
             job._reserved[kind] = remote
             job._parts[kind] = [(e, len(s)) for e, s in parts]
 
@@ -649,7 +670,7 @@ class RadixClient:
         if not publish:
             for kind, remote in job._reserved.items():
                 if kind not in late:
-                    job._index.remote_recycle(job._rank, remote, kind)
+                    job._index.remote_recycle(job._rank, remote, kind, job._lease)
         n, hit = len(job._hashes), job._hit
         landed = self._publish(job) if publish else {}
         whole = [k for k, count in landed.items() if count == len(job._reserved[k])]
@@ -667,8 +688,11 @@ class RadixClient:
                 runs.append((kind, end, job._reserved[kind][a:a + count]))
                 a += count
         full = job._reserved.get(FULL, _empty())
-        res = job._index.remote_insert_path(job._rank, job._hashes, job._hit, full, runs, True)
+        res = job._index.remote_insert_path(job._rank, job._hashes, job._hit, full, runs, True, job._lease)
         if res.remote_status != _core.RemoteStatus.OK:
+            if job._lease:   # whether or not the insert ran, recycling only what is still reserved is safe
+                for kind, remote in job._reserved.items():
+                    job._index.remote_recycle(job._rank, remote, kind, job._lease)
             return {}
         landed = dict.fromkeys(job._reserved, 0)
         if FULL in job._reserved and res.full.error == _core.InsertError.OK:
@@ -680,6 +704,7 @@ class RadixClient:
 
     def _stage(self, job: PullJob, hit: int) -> int:
         q, me = job._q, int(self._index.rank())
+        inst = int(q.remote_instance)   # every remote piece comes from the one rank that answered
         remote = [(int(r), int(o), np.asarray(s, dtype=np.int32))
                   for r, o, s in q.full_fragments if r >= 0 and r != me]
         job.local_hit = int(remote[0][1]) if remote else hit
@@ -690,13 +715,13 @@ class RadixClient:
                 self._recycle(st, FULL)
                 self.staging_shortfalls += 1
                 return off
-            job._items.append((job._src, int(FULL), rs.tolist(), st.tolist()))
+            job._items.append((job._src, int(FULL), rs.tolist(), st.tolist(), XFER_READ, inst))
             job._staged[FULL] = (off, st)
         swa_rank, swa = int(q.swa_source_rank), np.asarray(q.swa_slots, dtype=np.int32)
         if len(swa) and swa_rank >= 0 and swa_rank != me:
             st = self._index.allocate_slots(len(swa), SWA)
             if len(st) == len(swa):
-                job._items.append((swa_rank, int(SWA), swa.tolist(), st.tolist()))
+                job._items.append((swa_rank, int(SWA), swa.tolist(), st.tolist(), XFER_READ, inst))
                 job._staged[SWA] = (0, st)
             else:
                 self._recycle(st, SWA)
@@ -706,7 +731,7 @@ class RadixClient:
         if mamba is not None and int(mamba[0]) >= 0 and int(mamba[0]) != me:
             st = self._index.allocate_slots(1, MAMBA)
             if len(st) == 1:
-                job._items.append((int(mamba[0]), int(MAMBA), [int(mamba[1])], st.tolist()))
+                job._items.append((int(mamba[0]), int(MAMBA), [int(mamba[1])], st.tolist(), XFER_READ, inst))
                 job._staged[MAMBA] = (0, st)
             else:
                 self._recycle(st, MAMBA)
@@ -715,8 +740,8 @@ class RadixClient:
         return hit
 
     def _complete(self, job: PullJob, replies: Sequence[TransferReply]) -> None:
-        ok = {ComponentType(k): rep[0] for (_, k, _, _), rep in zip(job._items, replies)}
-        late = {ComponentType(k) for (_, k, _, _), rep in zip(job._items, replies) if rep[3] == XFER_IN_FLIGHT}
+        ok = {ComponentType(it[1]): rep[0] for it, rep in zip(job._items, replies)}
+        late = {ComponentType(it[1]) for it, rep in zip(job._items, replies) if rep[3] == XFER_IN_FLIGHT}
         self.transfer_failures += sum(not v for v in ok.values())
         job._q.finalize()   # unpinned parent absorbs the promoted leaf; an evicted prefix fails the insert (slots auto-recycled)
         hit, pulled, nbytes = job._hit, 0, 0

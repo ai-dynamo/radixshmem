@@ -165,6 +165,17 @@ struct Client {
         check(RadixEtcdKeepAlive((long long)lease, &err), err, "RadixEtcdKeepAlive");
     }
 
+    // A lease this process granted and uses alone: once it expires it is granted
+    // again under the same id with the keys put on it, while guard_key holds
+    // guard_value ("" = no guard) and nobody took those keys.
+    void keep_alive_owned(int64_t lease, const std::string& guard_key = "",
+                          const std::string& guard_value = "") {
+        char* err = nullptr;
+        check(RadixEtcdKeepAliveOwned((long long)lease, const_cast<char*>(guard_key.c_str()),
+                                      const_cast<char*>(guard_value.c_str()), &err),
+              err, "RadixEtcdKeepAliveOwned");
+    }
+
     void keep_alive_stop(int64_t lease) { RadixEtcdKeepAliveStop((long long)lease); }
 
     void revoke(int64_t lease) {

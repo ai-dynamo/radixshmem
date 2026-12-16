@@ -30,14 +30,14 @@ LocalTreeConnector& LocalTreeConnector::operator=(LocalTreeConnector&& other) no
 InsertResult LocalTreeConnector::insert(const uint64_t* hashes, int n,
                                 const int32_t* slots, int num_slots,
                                 int start, bool auto_recycle,
-                                ComponentType component) {
+                                ComponentType component, const uint64_t* generation) {
     return tree_.insert(hashes, n, slots, num_slots, start, auto_recycle,
-                        component);
+                        component, generation);
 }
 
 int LocalTreeConnector::allocate_slots(int num_slots, std::vector<int32_t>& out,
-                                       ComponentType component) {
-    return tree_.allocate_slots(num_slots, out, component);
+                                       ComponentType component, uint64_t* generation) {
+    return tree_.allocate_slots(num_slots, out, component, true, generation);
 }
 
 void LocalTreeConnector::recycle_slots(const int32_t* slots, int num,

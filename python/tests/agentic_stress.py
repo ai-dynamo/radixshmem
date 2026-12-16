@@ -10,7 +10,9 @@ launcher (this process)
 
 Each session is a multi-turn conversation whose hashes are drawn once; every
 turn appends isl_step input and osl output blocks and is sent to a random
-worker, so most turns cross nodes. Theoretical hit = history / input.
+worker, so most turns cross nodes. Theoretical hit = history / input. With
+--idle-s a session waits between turns with no request out, its newest blocks
+on the worker of its last turn.
 
 Data mode (default): every node owns a small SlotStore (128 B FULL, 64 B SWA,
 256 B Mamba slots) and a request runs pull_async -> wait -> verify the bytes ->
@@ -22,12 +24,15 @@ bytes are a function of the block hash h: FULL [h, h+1, ...], SWA [~h, ~h+1,
     python tests/agentic_stress.py                      # defaults: 8 nodes, 128 sessions, 60 s
     python tests/agentic_stress.py --nodes 2 --concurrency 16 --duration 20 --index-only
     python tests/agentic_stress.py --nodes 4 --monitor-port 9810 --trace .../traces.jsonl --trace-speedup 100
+    python tests/agentic_stress.py --nodes 8 --index-only --fault 30:3:kill --fault 60:5:leave:20
 """
 
 import argparse
 import asyncio
 import glob
+import hashlib
 import json
+import math
 import os
 import queue
 import random
@@ -104,8 +109,14 @@ class Config:
     trace_sessions: int = 0           # 0 = every trace in the file
     trace_speedup: float = 1.0
     trace_stagger: float = 1.0        # seconds between the first traces' starts
+    trace_loop: bool = False          # at the end of the file start over, every pass under new salts
+    trace_idle_max_s: float = 0.0     # > 0: gaps between a session's requests capped at this (trace time)
     subagent_sticky: float = 0.0      # chance a subagent starts on the main stream's worker
     decode_nodes: int = 0
+    faults: List[str] = field(default_factory=list)   # T:W:kill|stop|leave[:BACK]
+    idle_s: List[float] = field(default_factory=list)  # [p50, p90] of the lognormal wait between turns
+    idle_max_s: float = 600.0
+    idle_scale: float = 1.0
     # internal (filled by the launcher)
     run_id: str = ""
     etcd_port: int = 0
@@ -113,6 +124,11 @@ class Config:
 
 def parse_range(s: str) -> List[int]:
     a, b = (int(x) for x in s.split(","))
+    return [a, b]
+
+
+def parse_frange(s: str) -> List[float]:
+    a, b = (float(x) for x in s.split(","))
     return [a, b]
 
 
@@ -178,10 +194,28 @@ def parse_args():
     p.add_argument("--trace-sessions", type=int, default=d.trace_sessions, help="0 = all")
     p.add_argument("--trace-speedup", type=float, default=d.trace_speedup)
     p.add_argument("--trace-stagger", type=float, default=d.trace_stagger)
+    p.add_argument("--trace-loop", action="store_true",
+                   help="at the end of the file start over: every pass replays the sessions again as new ones "
+                        "(another salt), until --trace-sessions or the duration")
+    p.add_argument("--trace-idle-max-s", type=float, default=d.trace_idle_max_s,
+                   help="> 0: cap each gap between a session's consecutive requests at this many seconds of "
+                        "trace time, before --trace-speedup")
     p.add_argument("--subagent-sticky", type=float, default=d.subagent_sticky)
     p.add_argument("--decode-nodes", type=int, default=d.decode_nodes,
                    help="the last N ranks are decode servers: prefill ranks write back to them, "
                         "requests go to prefill ranks only")
+    p.add_argument("--idle-s", type=parse_frange, default=d.idle_s, metavar="P50,P90",
+                   help="synthetic sessions wait between turns, no request out: lognormal with this "
+                        "median and 90th percentile (AgentX main stream: 12.5,174), capped at "
+                        "--idle-max-s, times --idle-scale. A session starts after a uniform wait "
+                        "in [0, cap) and ends at its next wait once the duration is reached")
+    p.add_argument("--idle-max-s", type=float, default=d.idle_max_s)
+    p.add_argument("--idle-scale", type=float, default=d.idle_scale)
+    p.add_argument("--fault", dest="faults", action="append", default=[], metavar="T:W:ACTION[:BACK]",
+                   help="T s after warmup, take worker W out: kill (SIGKILL), stop (SIGSTOP) or leave "
+                        "(drain, then a clean shutdown); requests go elsewhere, an in-flight one is "
+                        "retried. BACK s later the worker returns: kill/leave restart it with the same "
+                        "rank, stop gets SIGCONT. Repeatable")
     p.add_argument("--role", choices=["launcher", "worker"], default="launcher")
     p.add_argument("--rank", type=int, default=-1)
     p.add_argument("--config-json", default="")
@@ -193,7 +227,35 @@ def parse_args():
                         if hasattr(a, k)})
     if not 0 <= cfg.decode_nodes < cfg.nodes:
         p.error("--decode-nodes must leave at least one prefill rank")
+    try:
+        for f in parse_faults(cfg):
+            if not 0 <= f.worker < cfg.nodes - cfg.decode_nodes:
+                p.error(f"--fault {f.spec}: no prefill worker {f.worker}")
+    except ValueError as e:
+        p.error(str(e))
+    if cfg.idle_s and not 0 < cfg.idle_s[0] <= cfg.idle_s[1]:
+        p.error("--idle-s wants 0 < P50 <= P90")
     return cfg, a.role, a.rank
+
+
+@dataclass
+class Fault:
+    spec: str
+    at: float
+    worker: int
+    action: str
+    back: float   # < 0: never
+
+
+def parse_faults(cfg: Config) -> List[Fault]:
+    out = []
+    for spec in cfg.faults:
+        parts = spec.split(":")
+        if len(parts) not in (3, 4) or parts[2] not in ("kill", "stop", "leave"):
+            raise ValueError(f"--fault {spec}: want T:W:kill|stop|leave[:BACK]")
+        out.append(Fault(spec, float(parts[0]), int(parts[1]), parts[2],
+                         float(parts[3]) if len(parts) == 4 else -1.0))
+    return sorted(out, key=lambda f: f.at)
 
 
 def query_mask(cfg: Config) -> int:
@@ -396,7 +458,13 @@ class Worker:
 
     def execute(self, hdr: dict, payload: bytes) -> dict:
         c = self.client
-        hashes = np.frombuffer(payload, dtype=np.uint64)
+        if "gen_sid" in hdr:
+            hashes = session_hashes(self.cfg, hdr["gen_sid"], hdr["input_blocks"] + hdr["output_blocks"])
+        elif "trace_salt" in hdr:
+            ids = np.frombuffer(payload, dtype=np.int32).astype(np.int64)
+            hashes = radixshmem.compute_hashes(np.concatenate(([hdr["trace_salt"]], ids)), 1)[1:]
+        else:
+            hashes = np.frombuffer(payload, dtype=np.uint64)
         inp = hashes[:hdr["input_blocks"]]
         n = n0 = len(hashes)
         verify_us, xfer_us, remote_bytes, err, gen, have0 = 0.0, 0.0, 0, "", {}, 0
@@ -648,28 +716,59 @@ class Session:
     turns: int
     isl_blocks: List[int]
     osl_blocks: List[int]
-    hashes: np.ndarray
 
 
 def make_session(cfg: Config, sid: int, rng: random.Random) -> Session:
     turns = rng.randint(cfg.turns[0], cfg.turns[1])
     isl = rng.randint(cfg.isl_step[0], cfg.isl_step[1]) // cfg.block_size
     osl = rng.randint(cfg.osl[0], cfg.osl[1]) // cfg.block_size
-    total = turns * (isl + osl)
+    return Session(sid, turns, [isl] * turns, [osl] * turns)
+
+
+def session_hashes(cfg: Config, sid: int, n: int) -> np.ndarray:
+    """The first n block hashes of session sid; a request carries sid, not the hashes,
+    and the worker draws them (any length gives a prefix of the same stream)."""
     nrng = np.random.default_rng((cfg.seed << 32) ^ sid ^ 0x9E3779B97F4A7C15)
-    hashes = nrng.integers(1, 2**63 - 1, size=total, dtype=np.uint64)
-    return Session(sid, turns, [isl] * turns, [osl] * turns, hashes)
+    return nrng.integers(1, 2**63 - 1, size=n, dtype=np.uint64)
+
+
+class WorkerGone(ConnectionError):
+    pass
 
 
 class WorkerConn:
     def __init__(self, idx: int, reader, writer):
         self.idx = idx
+        self.lock = asyncio.Lock()
+        self.stats: Optional[dict] = None
+        self.attach(reader, writer)
+
+    def attach(self, reader, writer):
         self.reader = reader
         self.writer = writer
-        self.lock = asyncio.Lock()
         self.futures: Dict[int, asyncio.Future] = {}
-        self.stats: Optional[dict] = None
         self.closed = asyncio.Event()
+        self.routable = True
+
+    def abandon(self):
+        """Sends it nothing more and fails its in-flight requests (retried elsewhere)."""
+        self.routable = False
+        for fut in self.futures.values():
+            if not fut.done():
+                fut.set_exception(WorkerGone(f"worker {self.idx} gone"))
+        self.futures.clear()
+
+    async def request(self, req: dict, payload: bytes) -> dict:
+        if not self.routable:
+            raise WorkerGone(f"worker {self.idx} gone")
+        fut = asyncio.get_running_loop().create_future()
+        self.futures[req["req_id"]] = fut
+        try:
+            await self.send(MSG_REQ, req, payload)
+        except Exception:
+            self.futures.pop(req["req_id"], None)
+            raise WorkerGone(f"worker {self.idx} gone")
+        return await fut
 
     async def send(self, msg_type: int, hdr: dict, payload: bytes = b""):
         h = json.dumps(hdr, separators=(",", ":")).encode()
@@ -698,10 +797,7 @@ class WorkerConn:
         except (asyncio.IncompleteReadError, ConnectionError):
             pass
         finally:
-            for fut in self.futures.values():
-                if not fut.done():
-                    fut.set_exception(ConnectionError(f"worker {self.idx} gone"))
-            self.futures.clear()
+            self.abandon()
             self.closed.set()
 
 
@@ -716,6 +812,8 @@ class Recorder:
         self.errors: Dict[str, int] = {}
         self.sessions_done = 0
         self.sessions_truncated = 0
+        self.retried = 0
+        self.faults: List[dict] = []
         self.t_start = time.time()
         self.t_steady = 0.0
         self.t_drain = 0.0
@@ -756,7 +854,6 @@ class Recorder:
                    for k in ("query_us", "insert_us", "insert_full_us", "finalize_us", "actual_hit",
                              "local_hit", "remote_hit", "rdma_reads", "rdma_atomics",
                              "inserted_blocks")}}) + "\n")
-            self.slow_log.flush()
         self.win.append((now, done["actual_hit"], req["history_blocks"],
                          done["query_us"], done["insert_us"], done.get("remote_bytes", 0)))
 
@@ -781,10 +878,65 @@ class Recorder:
                 + f"sessions={self.sessions_done}  in-flight={in_flight}")
 
 
+def pick_worker(conns: List[WorkerConn], rng: random.Random) -> int:
+    live = [i for i, c in enumerate(conns) if c.routable]
+    return rng.choice(live) if live else -1
+
+
+async def send_turn(conns: List[WorkerConn], rec: Recorder, rng: random.Random, w: int,
+                    req: dict, payload: bytes):
+    """Sends req to worker w, or to a random routable one while w is out; retries
+    a request whose worker went away. Returns (worker, done)."""
+    while True:
+        if w < 0 or not conns[w].routable:
+            w = pick_worker(conns, rng)
+            if w < 0:
+                await asyncio.sleep(0.1)
+                continue
+        try:
+            return w, await conns[w].request(req, payload)
+        except WorkerGone:
+            rec.retried += 1
+            w = -1
+
+
+class Idle:
+    """The wait between two turns of a session (--idle-s)."""
+
+    def __init__(self, cfg: Config):
+        p50, p90 = cfg.idle_s
+        self.mu, self.sigma = math.log(p50), math.log(p90 / p50) / 1.2815515655446004
+        self.cap, self.scale = cfg.idle_max_s, cfg.idle_scale
+
+    def draw(self, rng: random.Random) -> float:
+        return min(rng.lognormvariate(self.mu, self.sigma), self.cap) * self.scale
+
+    def first(self, rng: random.Random) -> float:
+        return rng.uniform(0, self.cap * self.scale)
+
+
+async def idle_wait(idlers: set, stop: asyncio.Event, secs: float) -> bool:
+    """Sleeps secs; False when the run ended before or meanwhile (the clock cancels idlers)."""
+    if stop.is_set():
+        return False
+    me = asyncio.current_task()
+    idlers.add(me)
+    try:
+        await asyncio.sleep(secs)
+        return True
+    except asyncio.CancelledError:
+        return False
+    finally:
+        idlers.discard(me)
+
+
 async def session_loop(cfg: Config, conns: List[WorkerConn], rec: Recorder,
                        rng: random.Random, stop_new: asyncio.Event,
                        drain_deadline: List[float], next_sid: List[int],
-                       in_flight: List[int]):
+                       in_flight: List[int], idlers: set):
+    idle = Idle(cfg) if cfg.idle_s else None
+    if idle and not await idle_wait(idlers, stop_new, idle.first(rng)):
+        return
     while not stop_new.is_set():
         sid = next_sid[0]
         next_sid[0] += 1
@@ -803,22 +955,21 @@ async def session_loop(cfg: Config, conns: List[WorkerConn], rec: Recorder,
                 w = prev_w
             else:
                 w = rng.randrange(len(conns))
-            conn = conns[w]
             req = {"req_id": (sid << 20) | turn, "session_id": sid, "turn": turn,
                    "history_blocks": hist, "input_blocks": inp,
-                   "output_blocks": out, "visits": list(visits)}
-            visits.append(w)
-            fut = asyncio.get_running_loop().create_future()
-            conn.futures[req["req_id"]] = fut
+                   "output_blocks": out, "visits": list(visits), "gen_sid": sid}
             in_flight[0] += 1
             try:
-                await conn.send(MSG_REQ, req, sess.hashes[:inp + out].tobytes())
-                done = await fut
+                w, done = await send_turn(conns, rec, rng, w, req, b"")
             finally:
                 in_flight[0] -= 1
+            visits.append(w)
             rec.record(req, done)
             hist = inp + out
             prev_w = w
+            if idle and turn + 1 < sess.turns and not await idle_wait(idlers, stop_new, idle.draw(rng)):
+                truncated = True
+                break
         if truncated:
             rec.sessions_truncated += 1
         else:
@@ -827,27 +978,37 @@ async def session_loop(cfg: Config, conns: List[WorkerConn], rec: Recorder,
 
 @dataclass
 class TraceStream:
-    times: List[float]
-    hashes: List[np.ndarray]
+    times: np.ndarray           # replay offsets from the session's first request, trace seconds
+    ids: List[np.ndarray]       # per request: the trace's block ids (int32, local to the session)
     subagent: bool
 
 
-def load_trace(line: str):
-    """One AgentX session: the main stream and one stream per subagent group.
-    hash_ids are local to the session, so a session salt keeps them apart."""
+def load_trace(line: str, idle_max_s: float = 0.0):
+    """One AgentX session: its id, its largest block id, the main stream and one stream per subagent
+    group. The gaps between the session's consecutive requests are capped at idle_max_s (0 = as recorded)."""
     r = json.loads(line)
-    salt = int(r["id"][:15], 16)
-
-    def stream(reqs, sub):
-        reqs = [q for q in reqs if q.get("hash_ids")]
-        return TraceStream([float(q["t"]) for q in reqs],
-                           [radixshmem.compute_hashes(np.asarray([salt] + q["hash_ids"], dtype=np.int64), 1)[1:]
-                            for q in reqs], sub)
-
     reqs = r["requests"]
-    streams = [stream([q for q in reqs if q.get("type") != "subagent"], False)]
-    streams += [stream(g["requests"], True) for g in reqs if g.get("type") == "subagent"]
-    return [st for st in streams if st.times]
+    groups = [[q for q in reqs if q.get("type") != "subagent"]]
+    groups += [g["requests"] for g in reqs if g.get("type") == "subagent"]
+    groups = [[q for q in g if q.get("hash_ids")] for g in groups]
+    times = [np.zeros(len(g)) for g in groups]
+    now, prev = 0.0, None
+    for t, k, i in sorted((float(q["t"]), k, i) for k, g in enumerate(groups) for i, q in enumerate(g)):
+        if prev is not None:
+            now += min(t - prev, idle_max_s) if idle_max_s > 0 else t - prev
+        prev = t
+        times[k][i] = now
+    streams = [TraceStream(times[k], [np.asarray(q["hash_ids"], dtype=np.int32) for q in g], k > 0)
+               for k, g in enumerate(groups) if g]
+    top = max((int(ids.max()) for st in streams for ids in st.ids if len(ids)), default=0)
+    return r["id"], top, streams
+
+
+def trace_salt(trace_id: str, copy: int) -> int:
+    """hash_ids are local to a session: the salt keeps sessions, and copies of one, apart."""
+    if copy == 0:
+        return int(trace_id[:15], 16)
+    return int.from_bytes(hashlib.blake2b(f"{trace_id}/{copy}".encode(), digest_size=8).digest(), "little") >> 4
 
 
 def trace_block_size(path: str) -> int:
@@ -856,20 +1017,41 @@ def trace_block_size(path: str) -> int:
 
 
 class TraceFeed:
+    """The file's sessions in order; with --trace-loop every one is parsed once and kept, and each
+    pass after the first replays them under new salts."""
+
     def __init__(self, cfg: Config):
         self.f = open(cfg.trace)
+        self.loop, self.idle_max_s = cfg.trace_loop, cfg.trace_idle_max_s
         self.left = cfg.trace_sessions or -1
-        self.sid = 0
+        self.sid = self.pos = self.copy = 0
+        self.cache: list = []
         self.lock = threading.Lock()
 
     def next(self):
         with self.lock:
-            line = self.f.readline() if self.left != 0 else ""
-            if not line:
+            if self.left == 0:
                 return None
+            copy = self.copy
+            if copy == 0:
+                line = self.f.readline()
+                if line:
+                    item = load_trace(line, self.idle_max_s)
+                    if self.loop:
+                        self.cache.append(item)
+                elif not (self.loop and self.cache):
+                    return None
+                else:
+                    copy = self.copy = 1
+            if copy > 0:
+                item = self.cache[self.pos]
+                self.pos += 1
+                if self.pos == len(self.cache):
+                    self.pos, self.copy = 0, self.copy + 1
             self.left -= 1
             sid, self.sid = self.sid, self.sid + 1
-        return sid, load_trace(line)
+        trace_id, top, streams = item
+        return sid, trace_salt(trace_id, copy), top, streams
 
 
 async def trace_loop(cfg: Config, conns: List[WorkerConn], rec: Recorder,
@@ -880,17 +1062,16 @@ async def trace_loop(cfg: Config, conns: List[WorkerConn], rec: Recorder,
         item = await asyncio.to_thread(feed.next)
         if item is None:
             return
-        sid, streams = item
-        seen: set = set()
+        sid, salt, top, streams = item
+        seen = np.zeros(top + 1, dtype=bool)   # blocks of this session's finished requests
         main_w = [rng.randrange(len(conns))]
-        base = min(st.times[0] for st in streams)
         t0 = time.monotonic()
         seq = [0]
 
         async def play(st: TraceStream) -> bool:
             w = -1
-            for i, (t, h) in enumerate(zip(st.times, st.hashes)):
-                wait = t0 + (t - base) / cfg.trace_speedup - time.monotonic()
+            for i, (t, ids) in enumerate(zip(st.times, st.ids)):
+                wait = t0 + t / cfg.trace_speedup - time.monotonic()
                 if wait > 0:
                     try:
                         await asyncio.wait_for(stop_new.wait(), wait)
@@ -906,25 +1087,21 @@ async def trace_loop(cfg: Config, conns: List[WorkerConn], rec: Recorder,
                     w = rng.randrange(len(conns))
                 if not st.subagent:
                     main_w[0] = w
-                ids = h.tolist()
-                hist = 0
-                while hist < len(ids) and ids[hist] in seen:
-                    hist += 1
+                held = seen[ids]
+                hist = len(ids) if held.all() else int(np.argmin(held))
                 req = {"req_id": (sid << 20) | seq[0], "session_id": sid, "turn": i,
                        "history_blocks": hist, "input_blocks": len(ids), "output_blocks": 0,
-                       "visits": []}
+                       "visits": [], "trace_salt": salt}
                 seq[0] += 1
-                conn = conns[w]
-                fut = asyncio.get_running_loop().create_future()
-                conn.futures[req["req_id"]] = fut
                 in_flight[0] += 1
                 try:
-                    await conn.send(MSG_REQ, req, h.tobytes())
-                    done = await fut
+                    w, done = await send_turn(conns, rec, rng, w, req, ids.tobytes())
                 finally:
                     in_flight[0] -= 1
+                if not st.subagent:
+                    main_w[0] = w
                 rec.record(req, done)
-                seen.update(ids)
+                seen[ids] = True
             return False
 
         truncated = await asyncio.gather(*(play(st) for st in streams))
@@ -934,7 +1111,7 @@ async def trace_loop(cfg: Config, conns: List[WorkerConn], rec: Recorder,
             rec.sessions_done += 1
 
 
-async def run_generator(cfg: Config) -> dict:
+async def run_generator(cfg: Config, procs=None, respawn=None) -> dict:
     conns: List[WorkerConn] = []
     for i in range(cfg.nodes):
         r, w = await asyncio.open_connection("127.0.0.1", cfg.base_port + i)
@@ -954,6 +1131,7 @@ async def run_generator(cfg: Config) -> dict:
     next_sid = [0]
     in_flight = [0]
     serving = conns[:cfg.nodes - cfg.decode_nodes]
+    idlers: set = set()   # synthetic sessions waiting between turns
     if cfg.trace:
         feed = TraceFeed(cfg)
         tasks = [asyncio.create_task(trace_loop(cfg, serving, rec, rng, feed, stop_new, drain_deadline,
@@ -961,7 +1139,7 @@ async def run_generator(cfg: Config) -> dict:
                  for i in range(cfg.concurrency)]
     else:
         tasks = [asyncio.create_task(session_loop(cfg, serving, rec, rng, stop_new,
-                                                  drain_deadline, next_sid, in_flight))
+                                                  drain_deadline, next_sid, in_flight, idlers))
                  for _ in range(cfg.concurrency)]
 
     async def clock():
@@ -971,6 +1149,8 @@ async def run_generator(cfg: Config) -> dict:
         await asyncio.sleep(cfg.duration)
         rec.t_drain = time.time()
         stop_new.set()
+        for t in list(idlers):
+            t.cancel()
         if cfg.drain_timeout > 0:
             drain_deadline[0] = rec.t_drain + cfg.drain_timeout
         print(f"--- duration reached, draining {in_flight[0]} in-flight "
@@ -980,15 +1160,119 @@ async def run_generator(cfg: Config) -> dict:
         while True:
             await asyncio.sleep(cfg.report_sec)
             print(rec.progress_line(time.time(), in_flight[0]), flush=True)
+            if rec.slow_log is not None:
+                rec.slow_log.flush()
+
+    faults = parse_faults(cfg)
+    retired: List[dict] = []
+    expected_exit: set = set()
+    stopped: set = set()
+    fault_log = open(os.path.join(cfg.workdir, "faults.jsonl"), "w") if faults else None
+
+    def note(f: Fault, what: str, **kv):
+        e = {"ts": round(time.time(), 3), "t": round(time.time() - rec.t_start, 3), "spec": f.spec,
+             "worker": f.worker, "action": f.action, "event": what, **kv}
+        rec.faults.append(e)
+        fault_log.write(json.dumps(e) + "\n")
+        fault_log.flush()
+        print(f"--- fault {f.spec}: worker {f.worker} {what}"
+              + "".join(f" {k}={v}" for k, v in kv.items()) + " ---", flush=True)
+
+    async def restart(i: int) -> float:
+        t0 = time.time()
+        procs[i], ready = respawn(i)
+        deadline = t0 + cfg.bootstrap_timeout + 180
+        while not await asyncio.to_thread(ready.wait, 1.0):
+            if procs[i].poll() is not None or time.time() > deadline:
+                raise RuntimeError(f"worker {i} did not come back")
+        r, w = await asyncio.open_connection("127.0.0.1", cfg.base_port + i)
+        w.get_extra_info("socket").setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        conns[i].attach(r, w)
+        readers.append(asyncio.create_task(conns[i].read_loop()))
+        return round(time.time() - t0, 2)
+
+    async def take_out(f: Fault):
+        i = f.worker
+        c, p = conns[i], procs[i]
+        if f.action == "kill":
+            expected_exit.add(i)
+            c.abandon()
+            p.kill()
+            note(f, "killed")
+            await asyncio.to_thread(p.wait)
+        elif f.action == "stop":
+            c.abandon()
+            os.kill(p.pid, signal.SIGSTOP)
+            stopped.add(i)
+            note(f, "stopped")
+        else:
+            expected_exit.add(i)
+            c.routable = False
+            note(f, "draining", in_flight=len(c.futures))
+            t0 = time.monotonic()
+            while c.futures and time.monotonic() - t0 < 30:
+                await asyncio.sleep(0.05)
+            c.abandon()
+            await c.send(MSG_STOP, {})
+            await asyncio.wait_for(c.closed.wait(), 300)
+            if c.stats:
+                retired.append(dict(c.stats, left=True))
+                c.stats = None
+            await asyncio.to_thread(p.wait)
+            note(f, "left", drain_s=round(time.monotonic() - t0, 2))
+        if f.back < 0:
+            return
+        await asyncio.sleep(f.back)
+        if f.action == "stop":
+            os.kill(p.pid, signal.SIGCONT)
+            stopped.discard(i)
+            c.routable = True
+            note(f, "continued")
+        else:
+            note(f, "back", restart_s=await restart(i))
+            expected_exit.discard(i)
+
+    async def run_faults():
+        while not rec.t_steady:
+            await asyncio.sleep(0.05)
+        pending = []
+        for f in faults:
+            delay = rec.t_steady + f.at - time.time()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            if stop_new.is_set():
+                break
+            pending.append(asyncio.create_task(take_out(f)))
+        await asyncio.gather(*pending)
+
+    async def watch():
+        """Counts workers that exit without a fault taking them out."""
+        gone: set = set()
+        while True:
+            await asyncio.sleep(1.0)
+            for i, p in enumerate(procs):
+                if p.poll() is not None and i not in expected_exit and i not in gone:
+                    gone.add(i)
+                    rec.errors["WORKER_EXITED"] = rec.errors.get("WORKER_EXITED", 0) + 1
+                    print(f"--- worker {i} exited (rc={p.returncode}) ---", flush=True)
 
     clock_task = asyncio.create_task(clock())
     prog_task = asyncio.create_task(progress())
+    fault_task = asyncio.create_task(run_faults()) if faults else None
+    watch_task = asyncio.create_task(watch()) if procs else None
     try:
         await asyncio.gather(*tasks)
     finally:
         prog_task.cancel()
         clock_task.cancel()
+        for t in (fault_task, watch_task):
+            if t:
+                t.cancel()
+        for i in stopped:
+            os.kill(procs[i].pid, signal.SIGCONT)
         rec.t_end = time.time()
+        if rec.slow_log is not None:
+            rec.slow_log.flush()
         for c in conns:
             try:
                 await c.send(MSG_STOP, {})
@@ -1000,7 +1284,7 @@ async def run_generator(cfg: Config) -> dict:
             c.writer.close()
         for t in readers:
             t.cancel()
-    return build_report(cfg, rec, [c.stats for c in conns])
+    return build_report(cfg, rec, [c.stats for c in conns] + retired)
 
 
 # ======================================================================
@@ -1057,6 +1341,7 @@ def build_report(cfg: Config, rec: Recorder, stats: List[Optional[dict]]) -> dic
             "blocks_per_sec": float(steady[:, 3].sum() / span) if steady.size else 0.0,
             "sessions_done": rec.sessions_done,
             "sessions_truncated": rec.sessions_truncated,
+            "retried": rec.retried,
         },
         "hit": hit_block(steady) if steady.size else {},
         "hit_by_worker": {},
@@ -1064,6 +1349,7 @@ def build_report(cfg: Config, rec: Recorder, stats: List[Optional[dict]]) -> dic
         "latency_by_worker": {},
         "latency_by_input_blocks": {},
         "errors": rec.errors,
+        "faults": rec.faults,
         "workers": [s for s in stats if s],
     }
     if steady.size:
@@ -1115,7 +1401,10 @@ def print_report(rep: dict):
     print(f"warmup {t['warmup_sec']:.1f}s  measured {t['measured_sec']:.1f}s "
           f"(incl. drain {t['drain_sec']:.1f}s / {t['drain_requests']} req)")
     print(f"throughput: {th['req_per_sec']:.1f} req/s  {th['blocks_per_sec']:.0f} blocks/s  "
-          f"sessions done={th['sessions_done']} truncated={th['sessions_truncated']}")
+          f"sessions done={th['sessions_done']} truncated={th['sessions_truncated']}"
+          + (f"  retried={th['retried']}" if th.get("retried") else ""))
+    for e in rep.get("faults", []):
+        print(f"fault {e['spec']}: worker {e['worker']} {e['event']} at {e['t']:.1f}s")
     if h:
         print(f"hit: actual {h['actual_hit_rate']:.4f}  theoretical {h['theoretical_hit_rate']:.4f}  "
               f"actual/theoretical {h['actual_over_theoretical']:.4f}  "
@@ -1151,7 +1440,7 @@ def print_report(rep: dict):
     if rep["workers"]:
         print("tree state:")
         for s in rep["workers"]:
-            print(f"  W{s['worker']}: blocks={s['total_blocks']}  nodes={s['total_radix_nodes']}  "
+            print(f"  W{s['worker']}{' (left)' if s.get('left') else ''}: blocks={s['total_blocks']}  nodes={s['total_radix_nodes']}  "
                   f"mempool {s['mempool_used']}/{s['mempool_total']} "
                   f"({100.0 * s['mempool_used'] / max(s['mempool_total'], 1):.1f}%)  "
                   f"peak queue={s['peak_queue_depth']}  errors={s['errors']}  "
@@ -1207,29 +1496,31 @@ def start_etcd(workdir: str):
     raise RuntimeError("etcd did not come up")
 
 
-def spawn_workers(cfg: Config, workdir: str):
-    procs, ready = [], [threading.Event() for _ in range(cfg.nodes)]
-    cfg_json = json.dumps(asdict(cfg))
-    for i in range(cfg.nodes):
-        log = open(os.path.join(workdir, f"worker{i}.log"), "wb")
-        p = subprocess.Popen([sys.executable, os.path.abspath(__file__),
-                              "--role", "worker", "--rank", str(i),
-                              "--config-json", cfg_json],
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             env=dict(os.environ, PYTHONUNBUFFERED="1"))
-        procs.append(p)
+def spawn_worker(cfg: Config, workdir: str, i: int, append: bool = False):
+    log = open(os.path.join(workdir, f"worker{i}.log"), "ab" if append else "wb")
+    p = subprocess.Popen([sys.executable, os.path.abspath(__file__),
+                          "--role", "worker", "--rank", str(i),
+                          "--config-json", json.dumps(asdict(cfg))],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         env=dict(os.environ, PYTHONUNBUFFERED="1"))
+    ready = threading.Event()
 
-        def tee(proc=p, f=log, ev=ready[i], idx=i):
-            for line in proc.stdout:
-                f.write(line)
-                f.flush()
-                if line.startswith(b"READY "):
-                    ev.set()
-                elif line.startswith(b"[W") and (b"done" in line or (idx == 0 and b"] monitor " in line)):
-                    sys.stdout.write(line.decode(errors="replace"))
-            f.close()
-        threading.Thread(target=tee, daemon=True).start()
-    return procs, ready
+    def tee():
+        for line in p.stdout:
+            log.write(line)
+            log.flush()
+            if line.startswith(b"READY "):
+                ready.set()
+            elif line.startswith(b"[W") and (b"done" in line or (i == 0 and b"] monitor " in line)):
+                sys.stdout.write(line.decode(errors="replace"))
+        log.close()
+    threading.Thread(target=tee, daemon=True).start()
+    return p, ready
+
+
+def spawn_workers(cfg: Config, workdir: str):
+    started = [spawn_worker(cfg, workdir, i) for i in range(cfg.nodes)]
+    return [p for p, _ in started], [ev for _, ev in started]
 
 
 def tail(path: str, n: int = 20) -> str:
@@ -1276,8 +1567,9 @@ def run_launcher(cfg: Config) -> int:
     cfg.run_id = f"{os.getpid():x}{int(time.time()) & 0xffff:x}"
     if cfg.trace:
         cfg.block_size = trace_block_size(cfg.trace)
-        print(f"trace {cfg.trace}: block {cfg.block_size} tokens, sessions {cfg.trace_sessions or 'all'}, "
-              f"speedup {cfg.trace_speedup:g}, {cfg.concurrency} at a time")
+        print(f"trace {cfg.trace}: block {cfg.block_size} tokens, sessions {cfg.trace_sessions or 'all'}"
+              f"{' (looped)' if cfg.trace_loop else ''}, speedup {cfg.trace_speedup:g}, idle cap "
+              f"{cfg.trace_idle_max_s or 'none'}, {cfg.concurrency} at a time")
     workdir = cfg.workdir or f"/tmp/agentic_stress_{os.getpid()}"
     os.makedirs(workdir, exist_ok=True)
     cfg.workdir = workdir
@@ -1312,7 +1604,7 @@ def run_launcher(cfg: Config) -> int:
         if cfg.monitor_port:
             print(f"grafana: cluster {f'agentic_{cfg.run_id}' if cfg.nodes > 1 else 'default'} "
                   f"(Prometheus finds the servers through worker 0's /sd)")
-        rep = asyncio.run(run_generator(cfg))
+        rep = asyncio.run(run_generator(cfg, procs, lambda i: spawn_worker(cfg, workdir, i, append=True)))
         print_report(rep)
         if cfg.json_out:
             with open(cfg.json_out, "w") as f:

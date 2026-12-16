@@ -247,11 +247,11 @@ void RadixClient::update_rht(const uint64_t* hashes, int n, const InsertResult& 
 
 InsertResult RadixClient::dist_insert(const uint64_t* hashes, int n,
                                       const int32_t* slots, int num_slots,
-                                      int start, bool auto_recycle) {
+                                      int start, bool auto_recycle, const uint64_t* generation) {
     auto& tree = local_->tree();
     // Node boundaries align to cs so peer RHT probes land on a node first_hash.
     InsertResult result = tree.insert(hashes, n, slots, num_slots,
-                                      start, auto_recycle);
+                                      start, auto_recycle, ComponentType::FULL, generation);
     // Republish the whole root→leaf chain (idempotent), so merge/collision can't leave any node unrouted.
     if (result.error == InsertError::OK)
         publish_chain(hashes, n, result, start);
@@ -289,6 +289,18 @@ void RadixClient::dist_flush() { if (rht_) rht_->flush(); }
 
 PeerFaultCounters* RadixClient::peer_faults() const {
     return local_ ? local_->tree().peer_faults() : nullptr;
+}
+
+int RadixClient::drop_own_routes() {
+    if (!rht_ || !local_) return 0;
+    const int32_t rank = peer_reg_->my_rank();
+    if (rank < 0) return 0;
+    std::vector<RhtRemoveEntry> own;
+    for (const NodeHead& h : local_->tree().node_heads()) own.push_back({h.first_hash, rank, h.tree_node_id});
+    if (own.empty()) return 0;
+    rht_->remove_batch(own.data(), (int)own.size());
+    rht_->flush();
+    return (int)own.size();
 }
 
 void RadixClient::remove_evicted_from_rht(const EvictedKey* entries, int count) {
@@ -431,15 +443,15 @@ RadixClient::~RadixClient() {
 InsertResult RadixClient::insert(const uint64_t* hashes, int n,
                                  const int32_t* slots, int num_slots,
                                  int start, bool auto_recycle,
-                                 ComponentType component) {
+                                 ComponentType component, const uint64_t* generation) {
     if (!local_)
         throw std::runtime_error(
             "RadixClient::insert: no local tree (observer client is read-only)");
     require_writable("insert");
     if (distributed_ && component == ComponentType::FULL)
-        return dist_insert(hashes, n, slots, num_slots, start, auto_recycle);
+        return dist_insert(hashes, n, slots, num_slots, start, auto_recycle, generation);
     InsertResult result = local_->insert(hashes, n, slots, num_slots, start,
-                                         auto_recycle, component);
+                                         auto_recycle, component, generation);
     if (distributed_ && component != ComponentType::FULL &&
         result.topology_changed)
         update_rht(hashes, n, result);
@@ -757,6 +769,7 @@ ComponentQueryResult RadixClient::query_components_remote_from(
     const int L = r.hit_length;
     const int c = std::min(f, L);
     result.common_hit = L;
+    result.remote_instance = r.pin.source_instance;
     if ((component_mask & COMPONENT_MASK_FULL) != 0) {
         if (c > 0 && !result.full_fragments.empty())
             result.full_fragments[0].slot_ids.resize((size_t)c);
@@ -793,6 +806,20 @@ void RadixClient::recycle_slots(const int32_t* slots, int num,
             "RadixClient::recycle_slots: no local tree (observer client)");
     require_writable("recycle_slots");
     local_->recycle_slots(slots, num, component);
+}
+
+void RadixClient::recycle_slots_if(uint64_t generation, const int32_t* slots, int num,
+                                   ComponentType component) {
+    if (!local_)
+        throw std::runtime_error(
+            "RadixClient::recycle_slots_if: no local tree (observer client)");
+    require_writable("recycle_slots_if");
+    local_->tree().recycle_slots_if(generation, slots, num, component, false);
+}
+
+uint64_t RadixClient::peer_instance(int rank) const {
+    PeerEntry e;
+    return peer_reg_ && peer_reg_->entry(rank, e) ? e.instance_id : 0;
 }
 
 void RadixClient::reset() {
@@ -865,28 +892,29 @@ static void release_remote_pin(RemotePeer& peer, const std::vector<uint64_t>& ha
                 peer.peer_rank(), (int)st);
 }
 
-AllocateReply RadixClient::remote_allocate(int rank, int n, ComponentType component) {
+AllocateReply RadixClient::remote_allocate(int rank, int n, ComponentType component,
+                                           bool lease) {
     AllocateReply out;
     if (n <= 0) return out;                       // nothing to allocate, status OK
     auto p = peer_for(rank);
     if (!p) { out.status = missing_peer_status(rank); return out; }
-    return p->allocate(n, component); // serializes + caps internally
+    return p->allocate(n, component, lease); // serializes + caps internally
 }
 
 AllocateComponentsReply RadixClient::remote_allocate_components(
-        int rank, const std::vector<ComponentCount>& components) {
+        int rank, const std::vector<ComponentCount>& components, bool lease) {
     AllocateComponentsReply out;
     if (components.empty()) return out;
     auto p = peer_for(rank);
     if (!p) { out.status = missing_peer_status(rank); return out; }
-    return p->allocate_components(components);
+    return p->allocate_components(components, lease);
 }
 
 InsertResult RadixClient::remote_insert(int rank,
                                         const uint64_t* hashes, int n,
                                         int start, int length,
                                         const int32_t* slots, bool auto_recycle,
-                                        ComponentType component) {
+                                        ComponentType component, uint64_t lease_id) {
     InsertResult out;
     auto p = peer_for(rank);
     if (!p) {
@@ -894,15 +922,16 @@ InsertResult RadixClient::remote_insert(int rank,
         out.remote_status = missing_peer_status(rank);
         return out;
     }
-    return p->insert(hashes, n, start, length, slots, auto_recycle, component);
+    return p->insert(hashes, n, start, length, slots, auto_recycle, component, lease_id);
 }
 
 InsertPathResult RadixClient::remote_insert_path(int rank, const uint64_t* hashes, int n,
                                                  int start, int length, const int32_t* full_slots,
                                                  const std::vector<ComponentRun>& runs,
-                                                 bool auto_recycle) {
+                                                 bool auto_recycle, uint64_t lease_id) {
     auto p = peer_for(rank);
-    if (p) return p->insert_path(hashes, n, start, length, full_slots, runs, auto_recycle);
+    if (p) return p->insert_path(hashes, n, start, length, full_slots, runs, auto_recycle,
+                                 lease_id);
     InsertPathResult out;
     out.remote_status = missing_peer_status(rank);
     out.full.error = InsertError::REMOTE_FAILED;
@@ -912,11 +941,20 @@ InsertPathResult RadixClient::remote_insert_path(int rank, const uint64_t* hashe
 }
 
 RemoteStatus RadixClient::remote_recycle(int rank, const int32_t* slots, int num_slots,
-                                         ComponentType component) {
+                                         ComponentType component, uint64_t lease_id) {
     if (!slots || num_slots <= 0) return RemoteStatus::BAD_REQUEST;
     auto p = peer_for(rank);
     if (!p) return missing_peer_status(rank);
-    return retry_unexecuted([&] { return p->recycle(slots, num_slots, component); });
+    return retry_unexecuted([&] { return p->recycle(slots, num_slots, component, lease_id); });
+}
+
+RemoteStatus RadixClient::remote_renew(int rank, const uint64_t* lease_ids, int n, int* renewed) {
+    if (renewed) *renewed = 0;
+    if (n <= 0) return RemoteStatus::OK;
+    if (!lease_ids) return RemoteStatus::BAD_REQUEST;
+    auto p = peer_for(rank);
+    if (!p) return missing_peer_status(rank);
+    return retry_unexecuted([&] { return p->renew(lease_ids, n, renewed); });
 }
 
 QueryResult RadixClient::remote_query(int rank, const uint64_t* hashes, int n,
