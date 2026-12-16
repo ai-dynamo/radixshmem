@@ -3,6 +3,7 @@
 
 // Checkpoint bindings (load, structure check, quarantine), part of radixshmem._core.
 
+#include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -25,6 +26,9 @@ using namespace radixshmem;
 using namespace radixshmem::persist;
 
 namespace {
+
+using SlotIds = py::array_t<int64_t, py::array::c_style>;
+using SlotHashes = py::array_t<uint64_t, py::array::c_style>;
 
 // check_structure() runs without the GIL and rewrites the structure fields, so the mutex orders it
 // against their getters. parse() fixed the header, geometry and size, which need no lock.
@@ -194,6 +198,22 @@ void bind_persist(py::module_& m) {
         .def_property_readonly("storage_id", [](const SlotMetaWriter& w) { return w.header().storage_id; })
         .def_property_readonly("num_slots", [](const SlotMetaWriter& w) { return w.header().num_slots; })
         .def("invalidate", &SlotMetaWriter::invalidate, py::call_guard<py::gil_scoped_release>())
+        .def("invalidate_batch", [](SlotMetaWriter& w, ComponentType c, const SlotIds& slots) {
+            if (slots.ndim() != 1) throw std::invalid_argument("slots must be 1-D");
+            const auto* ids = slots.data();
+            const auto count = slots.size();
+            py::gil_scoped_release release;
+            w.invalidate_batch(c, ids, count);
+        })
+        .def("publish_batch", [](SlotMetaWriter& w, ComponentType c, const SlotIds& slots, const SlotHashes& hashes) {
+            if (slots.ndim() != 1 || hashes.ndim() != 1 || slots.size() != hashes.size())
+                throw std::invalid_argument("slots and hashes must be 1-D and the same length");
+            const auto* ids = slots.data();
+            const auto* values = hashes.data();
+            const auto count = slots.size();
+            py::gil_scoped_release release;
+            w.publish_batch(c, ids, values, count);
+        })
         .def("invalidate_all", &SlotMetaWriter::invalidate_all, py::call_guard<py::gil_scoped_release>(),
              "Clear every pool in place after draining writers and before resetting the index.")
         .def("publish", &SlotMetaWriter::publish, py::call_guard<py::gil_scoped_release>())

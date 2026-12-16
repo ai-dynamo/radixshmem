@@ -387,14 +387,33 @@ uint64_t SlotMetaWriter::offset_of(ComponentType c, uint64_t slot) const {
     return hdr_.array_offset[k] + 8 * slot;
 }
 
-void SlotMetaWriter::put(ComponentType c, uint64_t slot, uint64_t value) {
+void SlotMetaWriter::put(ComponentType c, uint64_t slot, const uint64_t* values, size_t count) {
     const uint64_t off = offset_of(c, slot);
-    const auto* p = reinterpret_cast<const uint8_t*>(&value);
-    if (const int e = sys::pwrite_all(fd_, p, sizeof(value), off, nullptr))
+    const auto* p = reinterpret_cast<const uint8_t*>(values);
+    if (const int e = sys::pwrite_all(fd_, p, count * sizeof(*values), off, nullptr))
         throw std::system_error(e, std::generic_category(), "slot meta: write");
 }
 
-void SlotMetaWriter::invalidate(ComponentType c, uint64_t slot) { put(c, slot, 0); }
+void SlotMetaWriter::put_batch(ComponentType c, const int64_t* slots, const uint64_t* hashes, size_t count) {
+    for (size_t i = 0; i < count; ++i) offset_of(c, slots[i]);
+    // Other writers may own slots in the gaps.
+    for (size_t i = 0; i < count;) {
+        size_t end = i + 1;
+        while (end < count && slots[end] == slots[end - 1] + 1) ++end;
+        put(c, slots[i], hashes + i, end - i);
+        i = end;
+    }
+}
+
+void SlotMetaWriter::invalidate(ComponentType c, uint64_t slot) {
+    const uint64_t zero = 0;
+    put(c, slot, &zero, 1);
+}
+
+void SlotMetaWriter::invalidate_batch(ComponentType c, const int64_t* slots, size_t count) {
+    const std::vector<uint64_t> zeros(count);
+    put_batch(c, slots, zeros.data(), count);
+}
 
 void SlotMetaWriter::invalidate_all() {
     // Clear the arrays in place so existing workers keep using the same file.
@@ -414,7 +433,13 @@ void SlotMetaWriter::invalidate_all() {
 
 void SlotMetaWriter::publish(ComponentType c, uint64_t slot, uint64_t hash) {
     if (hash == 0) throw std::invalid_argument("slot meta: hash 0 means invalid; use invalidate()");
-    put(c, slot, hash);
+    put(c, slot, &hash, 1);
+}
+
+void SlotMetaWriter::publish_batch(ComponentType c, const int64_t* slots, const uint64_t* hashes, size_t count) {
+    for (size_t i = 0; i < count; ++i)
+        if (!hashes[i]) throw std::invalid_argument("slot meta: hash 0 means invalid; use invalidate_batch()");
+    put_batch(c, slots, hashes, count);
 }
 
 uint64_t SlotMetaWriter::read(ComponentType c, uint64_t slot) const {

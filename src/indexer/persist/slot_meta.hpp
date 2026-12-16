@@ -1,10 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-// Slot meta file (design 6.1): per storage slot, the hash of the block last written whole into
-// it, 0 while it is being written. At bring-up the server reads it and keeps only the checkpoint
-// blocks whose entry equals the block's hash (design 6.4 step 4). The client writes it; the server
-// only reads it.
+// Recovery keeps only slots whose nonzero hash matches the checkpoint.
 
 #pragma once
 
@@ -116,10 +113,7 @@ MetaCheck check_against_meta(const LoadedCheckpoint& ck, const SlotMetaArrays& m
 IoResult create_slot_meta(const std::string& path, const std::string& storage_id,
                           const PoolSlots& num_slots);
 
-// Writes entries of an existing meta file, each with one 8-byte pwrite through the page cache,
-// so writers in other threads or processes never overwrite each other's entries. For every write
-// into a slot S (design 6.1): invalidate(S); write the data and wait for all of it;
-// publish(S, hash); insert. Without power-loss protection no fsync is needed.
+// Invalidate before writing data, then publish hashes before indexing.
 class SlotMetaWriter {
 public:
     // Opens path read-write and checks the header; throws std::runtime_error.
@@ -132,16 +126,19 @@ public:
     // Throw std::out_of_range for a slot outside the pool and std::system_error on I/O errors,
     // EIO when the file has shrunk.
     void invalidate(ComponentType c, uint64_t slot);
+    void invalidate_batch(ComponentType c, const int64_t* slots, size_t count);
     // Drain all writers first. On error, retry the full clear before resetting the index.
     void invalidate_all();
     void publish(ComponentType c, uint64_t slot, uint64_t hash);   // invalid_argument for 0
+    void publish_batch(ComponentType c, const int64_t* slots, const uint64_t* hashes, size_t count);
     uint64_t read(ComponentType c, uint64_t slot) const;
     // fdatasync: with power-loss protection, after invalidations and before the data writes.
     void sync();
 
 private:
     uint64_t offset_of(ComponentType c, uint64_t slot) const;
-    void put(ComponentType c, uint64_t slot, uint64_t value);
+    void put(ComponentType c, uint64_t slot, const uint64_t* values, size_t count);
+    void put_batch(ComponentType c, const int64_t* slots, const uint64_t* hashes, size_t count);
 
     int        fd_ = -1;
     MetaHeader hdr_;

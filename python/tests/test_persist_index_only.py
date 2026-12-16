@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from radixshmem import ClusterConfig, GeometryMismatch, RadixClient, RadixServer, ServerConfig
@@ -66,6 +67,24 @@ def wait_for(predicate, timeout=10):
     while not predicate():
         assert time.monotonic() < deadline, "timed out waiting for server"
         time.sleep(0.02)
+
+
+def test_slot_meta_batch(storage):
+    meta = SlotMetaWriter(storage.meta)
+    slots = np.array([6, 7, 1, 2, 4], dtype=np.int64)
+    hashes = np.array([2**64 - 1, 9, 8, 7, 6], dtype=np.uint64)
+    meta.publish(FULL, 3, 42)
+    meta.publish_batch(FULL, slots, hashes)
+    assert [meta.read(FULL, i) for i in slots] == hashes.tolist()
+    with pytest.raises(ValueError):
+        meta.publish_batch(FULL, slots, hashes[:-1])
+    with pytest.raises(ValueError):
+        meta.publish_batch(FULL, [1, 2, 4], [10, 11, 0])
+    with pytest.raises(IndexError):
+        meta.invalidate_batch(FULL, [1, 7, 8])
+    assert [meta.read(FULL, i) for i in slots] == hashes.tolist()
+    meta.invalidate_batch(FULL, slots)
+    assert [meta.read(FULL, i) for i in range(8)] == [0, 0, 0, 42, 0, 0, 0, 0]
 
 
 def test_geometry(cfg, storage):
