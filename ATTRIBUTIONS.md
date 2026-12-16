@@ -37,9 +37,9 @@ The Python wheels bundle the third-party code listed below, at the versions the 
 | golang.org/x/net | v0.64.0 | BSD-3-Clause | `libradix_etcd.so` (static) | https://pkg.go.dev/golang.org/x/net@v0.64.0 |
 | golang.org/x/sys | v0.50.0 | BSD-3-Clause | `libradix_etcd.so` (static) | https://pkg.go.dev/golang.org/x/sys@v0.50.0 |
 | golang.org/x/text | v0.44.0 | BSD-3-Clause | `libradix_etcd.so` (static) | https://pkg.go.dev/golang.org/x/text@v0.44.0 |
-| google.golang.org/genproto/googleapis/api | v0.0.0-20260817212433-ac3dfec99bb1 | Apache-2.0 | `libradix_etcd.so` (static) | https://pkg.go.dev/google.golang.org/genproto/googleapis/api@v0.0.0-20260817212433-ac3dfec99bb1 |
-| google.golang.org/genproto/googleapis/rpc | v0.0.0-20260817212433-ac3dfec99bb1 | Apache-2.0 | `libradix_etcd.so` (static) | https://pkg.go.dev/google.golang.org/genproto/googleapis/rpc@v0.0.0-20260817212433-ac3dfec99bb1 |
-| google.golang.org/grpc | v1.85.0 | Apache-2.0 | `libradix_etcd.so` (static) | https://pkg.go.dev/google.golang.org/grpc@v1.85.0 |
+| google.golang.org/genproto/googleapis/api | v0.0.0-20260921155816-b14227669459 | Apache-2.0 | `libradix_etcd.so` (static) | https://pkg.go.dev/google.golang.org/genproto/googleapis/api@v0.0.0-20260921155816-b14227669459 |
+| google.golang.org/genproto/googleapis/rpc | v0.0.0-20260921155816-b14227669459 | Apache-2.0 | `libradix_etcd.so` (static) | https://pkg.go.dev/google.golang.org/genproto/googleapis/rpc@v0.0.0-20260921155816-b14227669459 |
+| google.golang.org/grpc | v1.86.0 | Apache-2.0 | `libradix_etcd.so` (static) | https://pkg.go.dev/google.golang.org/grpc@v1.86.0 |
 | google.golang.org/protobuf | v1.36.12 | BSD-3-Clause | `libradix_etcd.so` (static) | https://pkg.go.dev/google.golang.org/protobuf@v1.36.12 |
 | Mooncake Transfer Engine | e5598b09 | Apache-2.0 | `libradixshmem_mooncake.so` (static) | https://github.com/kvcache-ai/Mooncake |
 | yaLanTingLibs | 7801bc9a (headers) | Apache-2.0 | `libradixshmem_mooncake.so` | https://github.com/alibaba/yalantinglibs |
