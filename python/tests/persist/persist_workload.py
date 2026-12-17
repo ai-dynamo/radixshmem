@@ -1,15 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Force slot reuse across all pools during a server restart.
-
-Drop the old index and pins before reconnecting. Wait for the parent's `go`
-before resuming writes. With --post, run only the final burst.
-"""
+"""Reuse slots in all pools across a server restart and wait for the parent to audit recovery."""
 
 import ctypes
 import gc
-import json
 import os
 import signal
 import sys
@@ -103,11 +98,6 @@ def replaced(c):
         return False
 
 
-def count(ctl, i):
-    (ctl / "ops.tmp").write_text(str(i))
-    os.replace(ctl / "ops.tmp", ctl / "ops")
-
-
 def wait_file(path, timeout=60):
     deadline = time.monotonic() + timeout
     while not path.exists():
@@ -115,7 +105,7 @@ def wait_file(path, timeout=60):
         time.sleep(POLL_S)
 
 
-def main(directory, name, ctl, post=False):
+def main(directory, name, ctl):
     # Exit with the parent even if a dead server left the tree locked.
     ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL)   # PR_SET_PDEATHSIG
     if os.getppid() != int(os.environ.get("PERSIST_WORKLOAD_PARENT", os.getppid())):
@@ -125,34 +115,30 @@ def main(directory, name, ctl, post=False):
     geometry = storage.geometry()
     c = connect(name, geometry)
     pins = pin_control(c, storage)
+    old_id = c.info.index_id
+    for i in range(WARMUP):
+        op(c, storage, i)
     (ctl / "ready").touch()
-    i, polled, left, reattached = 0, 0.0, POST_OPS if post else None, 0
-    while left != 0:
-        if left is None and time.monotonic() - polled >= POLL_S:
-            polled = time.monotonic()
-            if replaced(c):
-                c.close()
-                del c, pins
-                gc.collect()
-                (ctl / "detached").touch()
-                c = connect(name, geometry)
-                (ctl / "reattached").write_text(c.info.index_id)
-                wait_file(ctl / "go")
-                pins = pin_control(c, storage)
-                left, reattached = POST_OPS, reattached + 1
-                continue
+    i = WARMUP
+    while not replaced(c):
         op(c, storage, i)
         i += 1
-        count(ctl, i)
-        if left is not None:
-            left -= 1
-        elif i > WARMUP:
-            time.sleep(1 / RATE)
+        time.sleep(1 / RATE)
+
+    c.close()
+    del c, pins
+    gc.collect()
+    c = connect(name, geometry)
+    assert c.info.index_id and c.info.index_id != old_id
+    (ctl / "reattached").touch()
+    wait_file(ctl / "go")
+    pins = pin_control(c, storage)
+    for j in range(i, i + POST_OPS):
+        op(c, storage, j)
     for q in pins:
         q.finalize()
-    (ctl / "done.json").write_text(json.dumps({"ops": i, "reattached": reattached}))
     c.close()
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:4], post="--post" in sys.argv[4:])
+    main(*sys.argv[1:4])

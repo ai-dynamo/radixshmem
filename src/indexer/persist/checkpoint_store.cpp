@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "checkpoint_store.hpp"
-#include "failpoint.hpp"
 #include "sys_io.hpp"
 
 #include <algorithm>
@@ -17,14 +16,8 @@ namespace radixshmem::persist {
 namespace {
 
 int read_all(int fd, uint8_t* p, size_t len) {
-    const int e = sys::pread_all(fd, p, len, 0, fp::READ);
+    const int e = sys::pread_all(fd, p, len, 0);
     return e == sys::SHORT_READ ? EIO : e;
-}
-
-int fsync_dir(const std::string& dir) { return sys::fsync_dir(dir, fp::DIR_FSYNC); }
-int unlink_file(const std::string& path) { return sys::unlink_file(path, fp::UNLINK); }
-int rename_file(const std::string& from, const std::string& to) {
-    return sys::rename_file(from, to, fp::RENAME);
 }
 
 LoadResult load_failure(LoadStatus s, int err, std::string reason) {
@@ -64,22 +57,21 @@ const char* io_operation_name(IoOperation s) {
 LoadResult load_checkpoint(const std::string& dir, const std::string& stem) {
     const CkptPaths path = ckpt_paths(dir, stem);
     // Recovery ignores .tmp, so cleanup is best effort.
-    if (const int e = unlink_file(path.tmp); e != 0 && e != ENOENT)
+    if (const int e = sys::unlink_file(path.tmp); e != 0 && e != ENOENT)
         fprintf(stderr, "[radixshmem] checkpoint: cannot remove %s: %s\n", path.tmp.c_str(),
                 strerror(e));
     // Persist prior renames and unlinks before trusting the directory.
-    if (const int e = fsync_dir(path.dir)) return io_error(e, "fsync " + path.dir);
+    if (const int e = sys::fsync_dir(path.dir)) return io_error(e, "fsync " + path.dir);
 
     int fd = -1;
     // Avoid blocking on a FIFO before fstat.
-    if (const int e =
-            sys::open_file(path.ckpt, O_RDONLY | O_CLOEXEC | O_NONBLOCK, 0, fd, fp::OPEN)) {
+    if (const int e = sys::open_file(path.ckpt, O_RDONLY | O_CLOEXEC | O_NONBLOCK, 0, fd)) {
         if (e == ENOENT) return load_failure(LoadStatus::ABSENT, 0, "");
         return io_error(e, "open " + path.ckpt);
     }
     sys::FdCloser closer{fd};
     struct stat st;
-    if (const int e = sys::fstat_fd(fd, st, fp::FSTAT)) return io_error(e, "fstat " + path.ckpt);
+    if (const int e = sys::fstat_fd(fd, st)) return io_error(e, "fstat " + path.ckpt);
     if (!S_ISREG(st.st_mode))
         return load_failure(LoadStatus::IO_ERROR, EINVAL, path.ckpt + " is not a regular file");
     const uint64_t size = (uint64_t)st.st_size;
@@ -110,34 +102,31 @@ IoResult write_checkpoint(const std::string& dir, const std::string& stem, const
                           size_t len) {
     const CkptPaths path = ckpt_paths(dir, stem);
     // O_EXCL prevents opening a stale symlink or FIFO.
-    if (const int e = unlink_file(path.tmp); e != 0 && e != ENOENT) return {IoOperation::UNLINK, e};
+    if (const int e = sys::unlink_file(path.tmp); e != 0 && e != ENOENT) return {IoOperation::UNLINK, e};
     int fd = -1;
-    if (const int e = sys::open_file(path.tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644, fd,
-                                     fp::OPEN))
+    if (const int e = sys::open_file(path.tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644, fd))
         return {IoOperation::OPEN, e};
     IoResult r;
-    if (const int e = sys::pwrite_all(fd, data, len, 0, fp::WRITE)) r = {IoOperation::WRITE, e};
+    if (const int e = sys::pwrite_all(fd, data, len, 0)) r = {IoOperation::WRITE, e};
     if (r.ok()) {
-        if (const int e = sys::fsync_fd(fd, fp::FSYNC)) r = {IoOperation::FSYNC, e};
+        if (const int e = sys::fsync_fd(fd)) r = {IoOperation::FSYNC, e};
     }
-    if (const int e = sys::close_fd(fd, fp::CLOSE); e != 0 && r.ok()) r = {IoOperation::CLOSE, e};
+    if (const int e = sys::close_fd(fd); e != 0 && r.ok()) r = {IoOperation::CLOSE, e};
     if (r.ok()) {
-        fp::hit(fp::BEFORE_RENAME);
-        if (const int e = rename_file(path.tmp, path.ckpt)) r = {IoOperation::RENAME, e};
+        if (const int e = sys::rename_file(path.tmp, path.ckpt)) r = {IoOperation::RENAME, e};
     }
     if (!r.ok()) {
-        unlink_file(path.tmp);
+        sys::unlink_file(path.tmp);
         return r;
     }
-    fp::hit(fp::AFTER_RENAME);
-    if (const int e = fsync_dir(path.dir)) return {IoOperation::DIR_FSYNC, e};
+    if (const int e = sys::fsync_dir(path.dir)) return {IoOperation::DIR_FSYNC, e};
     return r;
 }
 
 IoResult quarantine_checkpoint(const std::string& dir, const std::string& stem) {
     const CkptPaths path = ckpt_paths(dir, stem);
-    if (const int e = rename_file(path.ckpt, path.bad)) return {IoOperation::RENAME, e};
-    if (const int e = fsync_dir(path.dir)) return {IoOperation::DIR_FSYNC, e};
+    if (const int e = sys::rename_file(path.ckpt, path.bad)) return {IoOperation::RENAME, e};
+    if (const int e = sys::fsync_dir(path.dir)) return {IoOperation::DIR_FSYNC, e};
     return {};
 }
 

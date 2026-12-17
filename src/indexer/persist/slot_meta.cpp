@@ -3,7 +3,6 @@
 
 #include "slot_meta.hpp"
 #include "crc32c.hpp"
-#include "failpoint.hpp"
 #include "sys_io.hpp"
 
 #include <algorithm>
@@ -133,21 +132,19 @@ std::string parse_meta_header(const uint8_t* hdr, uint64_t file_size, MetaHeader
 enum class HeaderUse { RESTORE, WRITER };
 
 MetaLoadResult read_meta_header(int fd, const std::string& path, MetaHeader& out, HeaderUse use) {
-    const bool restore = use == HeaderUse::RESTORE;
     const auto failed = [&](int e, const char* op) {
-        if (restore) return io_error(e, std::string(op) + " " + path);
+        if (use == HeaderUse::RESTORE) return io_error(e, std::string(op) + " " + path);
         throw SlotMetaIOError(e, op, path);
     };
     struct stat st;
-    if (const int e = sys::fstat_fd(fd, st, restore ? fp::META_FSTAT : nullptr))
-        return failed(e, "fstat");
+    if (const int e = sys::fstat_fd(fd, st)) return failed(e, "fstat");
     if (!S_ISREG(st.st_mode))
         return load_failure(MetaStatus::IO_ERROR, path + " is not a regular file");
     const uint64_t size = (uint64_t)st.st_size;
     uint8_t hdr[META_HEADER_LEN];
     if (size < sizeof(hdr))
         return mismatch(path + ": " + std::to_string(size) + " bytes, shorter than the header");
-    const int e = sys::pread_all(fd, hdr, sizeof(hdr), 0, restore ? fp::META_READ : nullptr);
+    const int e = sys::pread_all(fd, hdr, sizeof(hdr), 0);
     if (e == sys::SHORT_READ) return mismatch(path + ": the file shrank while it was read");
     if (e != 0) return failed(e, "read");
     const std::string why = parse_meta_header(hdr, size, out);
@@ -163,9 +160,9 @@ int zero_chunks(int fd, uint64_t off, uint64_t stop, bool blind) {
     uint8_t buf[sizeof(zeros)];
     while (off < stop) {
         const size_t n = std::min<uint64_t>(stop - off, sizeof(zeros));
-        int e = blind ? 0 : sys::pread_all(fd, buf, n, off, nullptr);
+        int e = blind ? 0 : sys::pread_all(fd, buf, n, off);
         if (e == sys::SHORT_READ) return EIO;
-        if (!e && (blind || !all_zero(buf, n))) e = sys::pwrite_all(fd, zeros, n, off, nullptr);
+        if (!e && (blind || !all_zero(buf, n))) e = sys::pwrite_all(fd, zeros, n, off);
         if (e) return e;
         off += n;
     }
@@ -208,8 +205,7 @@ MetaLoadResult load_slot_meta(const std::string& path, const std::string& storag
     validate_meta_config(storage_id, num_slots, "load_slot_meta");
     sys::FdCloser file{-1};
     // Avoid blocking on a FIFO before fstat.
-    if (const int e =
-            sys::open_file(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK, 0, file.fd, fp::META_OPEN)) {
+    if (const int e = sys::open_file(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK, 0, file.fd)) {
         if (e == ENOENT) return load_failure(MetaStatus::ABSENT, path + " does not exist");
         return io_error(e, "open " + path);
     }
@@ -236,7 +232,7 @@ MetaLoadResult load_slot_meta(const std::string& path, const std::string& storag
         if (num_slots[k] == 0) continue;
         auto* data = reinterpret_cast<uint8_t*>(r.arrays.pool[k].data());
         const int e = sys::pread_all(file.fd, data, sizeof(uint64_t) * num_slots[k],
-                                     h.array_offset[k], fp::META_READ);
+                                     h.array_offset[k]);
         if (e == sys::SHORT_READ) return mismatch(path + ": the file shrank while it was read");
         if (e != 0) return io_error(e, "read " + path);
     }
@@ -336,39 +332,38 @@ IoResult create_slot_meta(const std::string& path, const std::string& storage_id
     h.crc32c = header_crc(h);
 
     const std::string tmp = path + ".tmp";
-    if (const int e = sys::unlink_file(tmp, nullptr); e != 0 && e != ENOENT)
+    if (const int e = sys::unlink_file(tmp); e != 0 && e != ENOENT)
         return {IoOperation::UNLINK, e};
     int fd = -1;
-    if (const int e =
-            sys::open_file(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644, fd, nullptr))
+    if (const int e = sys::open_file(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644, fd))
         return {IoOperation::OPEN, e};
     IoResult r;
     // ftruncate leaves all hashes zero.
-    if (const int e = sys::ftruncate_fd(fd, end, nullptr)) r = {IoOperation::WRITE, e};
+    if (const int e = sys::ftruncate_fd(fd, end)) r = {IoOperation::WRITE, e};
     if (r.ok()) {
         const auto* bytes = reinterpret_cast<const uint8_t*>(&h);
-        if (const int e = sys::pwrite_all(fd, bytes, sizeof(h), 0, nullptr))
+        if (const int e = sys::pwrite_all(fd, bytes, sizeof(h), 0))
             r = {IoOperation::WRITE, e};
     }
     if (r.ok()) {
-        if (const int e = sys::fsync_fd(fd, nullptr)) r = {IoOperation::FSYNC, e};
+        if (const int e = sys::fsync_fd(fd)) r = {IoOperation::FSYNC, e};
     }
-    if (const int e = sys::close_fd(fd, nullptr); e != 0 && r.ok()) r = {IoOperation::CLOSE, e};
+    if (const int e = sys::close_fd(fd); e != 0 && r.ok()) r = {IoOperation::CLOSE, e};
     if (r.ok()) {
-        if (const int e = sys::rename_file(tmp, path, nullptr)) r = {IoOperation::RENAME, e};
+        if (const int e = sys::rename_file(tmp, path)) r = {IoOperation::RENAME, e};
     }
     if (!r.ok()) {
-        sys::unlink_file(tmp, nullptr);
+        sys::unlink_file(tmp);
         return r;
     }
-    if (const int e = sys::fsync_dir(sys::dir_of(path), nullptr))
+    if (const int e = sys::fsync_dir(sys::dir_of(path)))
         return {IoOperation::DIR_FSYNC, e};
     return r;
 }
 
 SlotMetaWriter::SlotMetaWriter(const std::string& path) : path_(path) {
     sys::FdCloser file{-1};
-    if (const int e = sys::open_file(path, O_RDWR | O_CLOEXEC, 0, file.fd, nullptr))
+    if (const int e = sys::open_file(path, O_RDWR | O_CLOEXEC, 0, file.fd))
         throw SlotMetaIOError(e, "open", path);
     const auto result = read_meta_header(file.fd, path, hdr_, HeaderUse::WRITER);
     if (result.status != MetaStatus::OK) throw std::runtime_error(result.reason);
@@ -376,7 +371,7 @@ SlotMetaWriter::SlotMetaWriter(const std::string& path) : path_(path) {
 }
 
 SlotMetaWriter::~SlotMetaWriter() {
-    if (fd_ >= 0) sys::close_fd(fd_, nullptr);
+    if (fd_ >= 0) sys::close_fd(fd_);
 }
 
 uint64_t SlotMetaWriter::offset_of(ComponentType c, uint64_t slot) const {
@@ -392,7 +387,7 @@ uint64_t SlotMetaWriter::offset_of(ComponentType c, uint64_t slot) const {
 void SlotMetaWriter::put(ComponentType c, uint64_t slot, const uint64_t* hashes, size_t count) {
     const uint64_t off = offset_of(c, slot);
     const auto* p = reinterpret_cast<const uint8_t*>(hashes);
-    if (const int e = sys::pwrite_all(fd_, p, count * sizeof(*hashes), off, nullptr))
+    if (const int e = sys::pwrite_all(fd_, p, count * sizeof(*hashes), off))
         throw SlotMetaIOError(e, "slot meta: write", path_);
 }
 
@@ -422,13 +417,13 @@ void SlotMetaWriter::invalidate_all() {
         const uint64_t off = hdr_.array_offset[k];
         const uint64_t end = off + hdr_.num_slots[k] * sizeof(uint64_t);
         if (end == off) continue;
-        int err = sys::punch_hole(fd_, off, end - off, fp::META_CLEAR);
+        int err = sys::punch_hole(fd_, off, end - off);
         if (err == EOPNOTSUPP || err == ENOSYS || err == EINVAL) {
             err = zero_chunks(fd_, off, end, false);  // without hole punching, skip zero chunks to keep holes
         } else if (err == ENOSPC || err == EDQUOT) {
             // ext4 with blocks smaller than pages can fail after zeroing cached pages; sync so a failed write raises.
             err = zero_after_failed_punch(fd_, off, end);
-            if (!err) err = sys::fdatasync_fd(fd_, nullptr);
+            if (!err) err = sys::fdatasync_fd(fd_);
         }
         if (err) throw SlotMetaIOError(err, "slot meta: invalidate_all", path_);
     }
@@ -446,7 +441,7 @@ void SlotMetaWriter::publish_batch(ComponentType c, const int64_t* slots, const 
 }
 
 void SlotMetaWriter::sync() {
-    if (const int e = sys::fdatasync_fd(fd_, nullptr))
+    if (const int e = sys::fdatasync_fd(fd_))
         throw SlotMetaIOError(e, "slot meta: fdatasync", path_);
 }
 

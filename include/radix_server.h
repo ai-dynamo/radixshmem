@@ -101,11 +101,11 @@ public:
 
     // Call before bootstrap() with a checkpoint validated for these pool sizes.
     // Use this node's storage ID and absolute slot_meta_path.
-    void set_restore(std::shared_ptr<const persist::CheckpointReader> ck, std::string storage_id,
-                     std::string slot_meta_path);
+    void set_restore_source(std::shared_ptr<const persist::CheckpointReader> ck,
+                            std::string storage_id, std::string slot_meta_path);
 
     // Stop checkpointing before releasing the lock, even if Python retains the index.
-    void finish_persistence();
+    void finalize_persistence();
 
     bool is_distributed() const { return cfg_.world_size > 1; }
     int  rank()       const { return cfg_.rank; }

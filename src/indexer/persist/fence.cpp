@@ -23,9 +23,9 @@ enum class Mode { IF_PRESENT, SHARED, EXCLUSIVE };
 int open_lock(const std::string& path, bool create, int& fd) {
     const int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
     for (;;) {
-        int e = sys::open_file(path, flags, 0, fd, nullptr);
+        int e = sys::open_file(path, flags, 0, fd);
         if (e != ENOENT || !create) return e;
-        e = sys::open_file(path, flags | O_CREAT | O_EXCL, 0666, fd, nullptr);
+        e = sys::open_file(path, flags | O_CREAT | O_EXCL, 0666, fd);
         if (e != EEXIST) return e;
     }
 }
@@ -51,7 +51,7 @@ int acquire(const std::string& region, Mode mode, double wait_s, const std::atom
         throw std::system_error(e, std::generic_category(), "open writer fence " + path);
     }
     struct stat st{};
-    if (int e = sys::fstat_fd(file.fd, st, nullptr))
+    if (int e = sys::fstat_fd(file.fd, st))
         throw std::system_error(e, std::generic_category(), "stat writer fence " + path);
     if (!S_ISREG(st.st_mode))
         throw std::runtime_error("expected a regular writer fence file at " + path);

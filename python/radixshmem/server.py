@@ -720,7 +720,7 @@ class RadixServer:
             del store
             _data.SlotStore.destroy(name, hp)
         if self._checkpoints and index is not None:
-            _core._finish_persistence(index)
+            _core._finalize_persistence(index)
         del index
 
     @property
@@ -985,7 +985,7 @@ class RadixServer:
         except BaseException:
             # A traceback can keep the old writer alive across a retry.
             if self._checkpoints:
-                _core._finish_persistence(index)
+                _core._finalize_persistence(index)
             raise
         if store is not None and index.is_distributed():
             self._data_plane_up(index, store)

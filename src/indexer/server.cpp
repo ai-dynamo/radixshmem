@@ -538,7 +538,7 @@ RadixServer::~RadixServer() {
     rht_holder_.reset();   // its MR lives on rdma_'s PD
     rdma_.reset();
     // Take the final checkpoint after stopping local writers.
-    finish_persistence();
+    finalize_persistence();
     // Finally drop the tree shm region.
     if (tree_) { tree_->destroy(); tree_.reset(); }
 }
@@ -556,7 +556,7 @@ void RadixServer::drop_own_routes(bool log) {
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 }
 
-void RadixServer::finish_persistence() {
+void RadixServer::finalize_persistence() {
     if (persist_) {
         stop_evictor();
         persist_->final_checkpoint();
@@ -589,10 +589,10 @@ std::string resolve_cluster_net(RadixServerConfig& cfg) {
     return sel.summary();
 }
 
-void RadixServer::set_restore(std::shared_ptr<const persist::CheckpointReader> ck,
-                              std::string storage_id, std::string slot_meta_path) {
-    if (tree_) throw std::logic_error("RadixServer: set_restore() after bootstrap()");
-    if (!ck) throw std::invalid_argument("RadixServer: set_restore() without a checkpoint");
+void RadixServer::set_restore_source(std::shared_ptr<const persist::CheckpointReader> ck,
+                                     std::string storage_id, std::string slot_meta_path) {
+    if (tree_) throw std::logic_error("RadixServer: set_restore_source() after bootstrap()");
+    if (!ck) throw std::invalid_argument("RadixServer: set_restore_source() without a checkpoint");
     // Client and server working directories may differ.
     if (slot_meta_path.empty() || slot_meta_path[0] != '/')
         throw std::invalid_argument("RadixServer: slot_meta_path must be absolute");

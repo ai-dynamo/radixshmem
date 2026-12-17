@@ -45,11 +45,6 @@ precedence over `PYTHONPATH`):
 cmake -S . -B build && cmake --build build -j && ctest --test-dir build
 ```
 
-Persistence fault injection is off by default, including in the published wheels. For the full persistence
-test suite, add `-DRADIXSHMEM_ENABLE_FAILPOINTS=ON` to the CMake configure command and rebuild. That build
-reads `RADIXSHMEM_FAILPOINTS` at startup. To disable injection again, configure with
-`-DRADIXSHMEM_ENABLE_FAILPOINTS=OFF` and rebuild.
-
 The PyPI wheels are built as described in [packaging/README.md](packaging/README.md).
 
 ## Start the server

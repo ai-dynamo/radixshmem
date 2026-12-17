@@ -122,12 +122,7 @@ def _stride(slot_bytes: int, align: int) -> int:
 
 
 def plan(spec: Dict[str, Any], cfg: Any) -> Dict[str, Any]:
-    """Resolve a client's geometry against the server (``ServerConfig``:
-    name, distributed, data_bytes, swa_ratio, mamba_ratio, slot_align, register_chunk_tokens,
-    max_nodes, hugepage_path, data_name). Data mode plans every count from the
-    budget: SWA and Mamba get ``ratio x data_bytes`` worth of slots, FULL what
-    is left. Index-only takes the counts from the spec. ValueError on a
-    malformed spec, one for the other mode, or a budget that fits no slot."""
+    """Validate the geometry and use client slot counts or derive them from the server's data budget."""
     validate_spec(spec)
     pools = spec["pools"]
     block_size = int(spec["block_size"])

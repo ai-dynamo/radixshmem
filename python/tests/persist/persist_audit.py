@@ -1,10 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Verify recovery independently from checkpoint bytes and slot metadata.
-
-Each block includes its full hash path to detect restoration under the wrong parent.
-"""
+"""Check restored hash paths and slots against the checkpoint and slot metadata."""
 
 import os
 import struct

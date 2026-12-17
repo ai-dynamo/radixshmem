@@ -364,9 +364,7 @@ class RadixClient:
         return self.info
 
     def index_changed(self) -> bool:
-        """Has the server replaced our attached index? Reset alone is not replacement.
-        An unreachable server raises: retry Describe before deciding to discard the client.
-        """
+        """Check whether the attached UUID changed or disappeared. RPC errors propagate."""
         uuid = self._attached_uuid
         return uuid is not None and self.status().index_id.partition(".")[0] != uuid
 

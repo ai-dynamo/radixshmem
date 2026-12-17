@@ -20,7 +20,6 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
-option(RADIXSHMEM_ENABLE_FAILPOINTS "Enable persistence fault injection for tests" OFF)
 set(RADIXSHMEM_TEST_REDIS "" CACHE STRING
     "host:port of a Redis Cluster for the Redis RHT tests; empty skips them")
 set(RADIXSHMEM_TEST_REDIS_BIN "" CACHE PATH
@@ -103,9 +102,6 @@ set(_radixshmem_sources
     src/indexer/remote_op_service.cpp
     src/indexer/transport/remote_op_factory.cpp)
 add_library(radixshmem STATIC ${_radixshmem_sources})
-if(RADIXSHMEM_ENABLE_FAILPOINTS)
-    target_sources(radixshmem PRIVATE src/indexer/persist/failpoint.cpp)
-endif()
 set_property(TARGET radixshmem PROPERTY POSITION_INDEPENDENT_CODE ON)
 
 target_include_directories(radixshmem PUBLIC
@@ -131,8 +127,7 @@ target_include_directories(radixshmem PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/indexer/rht
 )
 
-target_compile_definitions(radixshmem PUBLIC XXH_INLINE_ALL
-    RADIXSHMEM_ENABLE_FAILPOINTS=$<BOOL:${RADIXSHMEM_ENABLE_FAILPOINTS}>)
+target_compile_definitions(radixshmem PUBLIC XXH_INLINE_ALL)
 target_link_libraries(radixshmem PUBLIC rt pthread ${CMAKE_DL_LIBS})
 
 # Redis RHT backend: static hiredis when available, so nothing extra is needed at runtime.
@@ -787,11 +782,12 @@ if(BUILD_PYTHON_MODULES)
 
         execute_process(COMMAND ${Python3_EXECUTABLE} -c "import pytest"
             RESULT_VARIABLE _pytest_rc OUTPUT_QUIET ERROR_QUIET)
-        foreach(_t test_geometry test_server_rpc test_radixshmem test_geometry_registry test_writeback
-                   test_monitor test_transfer_jobs test_slot_transfer test_persist_crash)
+        foreach(_test_path test_geometry test_server_rpc test_radixshmem test_geometry_registry test_writeback
+                           test_monitor test_transfer_jobs test_slot_transfer persist/test_persist_crash)
+            get_filename_component(_t "${_test_path}" NAME)
             if(_pytest_rc EQUAL 0)
                 add_test(NAME py_${_t}
-                         COMMAND ${Python3_EXECUTABLE} -m pytest -q tests/${_t}.py)
+                         COMMAND ${Python3_EXECUTABLE} -m pytest -q tests/${_test_path}.py)
             else()
                 add_test(NAME py_${_t}
                          COMMAND ${Python3_EXECUTABLE} -c "print('SKIP: pytest not installed'); raise SystemExit(77)")
@@ -905,4 +901,3 @@ if(SKBUILD)
 endif()
 
 message(STATUS "Build type: ${CMAKE_BUILD_TYPE}")
-message(STATUS "Persistence failpoints: ${RADIXSHMEM_ENABLE_FAILPOINTS}")

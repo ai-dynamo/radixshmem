@@ -30,7 +30,7 @@ namespace {
 using SlotIds = py::array_t<int64_t, py::array::c_style>;
 using SlotHashes = py::array_t<uint64_t, py::array::c_style>;
 
-// Serializes check_structure() and _set_restore(), which run without the GIL.
+// Serializes check_structure() and _set_restore_source(), which run without the GIL.
 struct PyCheckpoint {
     std::shared_ptr<CheckpointReader> ckpt;
     std::mutex mu;
@@ -53,8 +53,6 @@ py::str utf8_lossy(const std::string& s) {
 } // namespace
 
 void bind_persist(py::module_& m) {
-    m.attr("_failpoints_enabled") = bool(RADIXSHMEM_ENABLE_FAILPOINTS);
-
     py::class_<WriterLock>(m, "WriterLock",
                            "Shared lock for an I/O process without an index mapping. "
                            "Drain writes before releasing it.")
@@ -155,12 +153,12 @@ void bind_persist(py::module_& m) {
         cfg.persist = {dir, stem, interval_ms, geometry, index_uuid};
         validate(cfg.persist);
     });
-    m.def("_set_restore", [](RadixServer& s, PyCheckpoint& c, const std::string& id,
-                             const std::string& path) {
+    m.def("_set_restore_source", [](RadixServer& s, PyCheckpoint& c, const std::string& id,
+                                    const std::string& path) {
         std::lock_guard<std::mutex> guard(c.mu);
-        s.set_restore(c.ckpt, id, path);
+        s.set_restore_source(c.ckpt, id, path);
     }, py::call_guard<py::gil_scoped_release>());
-    m.def("_finish_persistence", &RadixServer::finish_persistence,
+    m.def("_finalize_persistence", &RadixServer::finalize_persistence,
           py::call_guard<py::gil_scoped_release>());
     m.def("_cancel_bootstrap", &RadixServer::cancel_bootstrap);
     m.def("_persist_stats", [](const RadixServer& s) {

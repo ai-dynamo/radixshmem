@@ -4,7 +4,6 @@
 #include "export.hpp"
 
 #include "checkpoint_format.hpp"
-#include "failpoint.hpp"
 #include "radix_tree.h"
 
 #include <algorithm>
@@ -93,7 +92,6 @@ CheckpointExport RadixShmemTree::export_checkpoint(CheckpointBuilder& img,
     if (!read_lock_polling(rwlock(), give_up))
         return failed(Status::GAVE_UP, "gave up waiting for the read lock");
     ReadLockGuard lock(*this);
-    persist::fp::hit(persist::fp::EXPORT);
     const uint64_t now = now_ts();
     const ShmHeader* hdr = header();
     CheckpointExport r;

@@ -104,5 +104,5 @@ class _Checkpoints:
                                      json.dumps(geometry, separators=(",", ":")), index_uuid)
         index = _core.RadixServer(config)
         if ck is not None:
-            _core._set_restore(index, ck, geometry["storage_id"], geometry["slot_meta_path"])
+            _core._set_restore_source(index, ck, geometry["storage_id"], geometry["slot_meta_path"])
         return index

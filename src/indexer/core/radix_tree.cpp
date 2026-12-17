@@ -4,7 +4,6 @@
 #include "radix_tree.h"
 #include "cluster_manifest.h"
 #include "component_set.hpp"
-#include "failpoint.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -576,7 +575,6 @@ RadixShmemTree RadixShmemTree::attach(const std::string& name,
     tree.is_owner_ = false;
     // Lock before opening to avoid mapping the old inode.
     if (writer_lock) tree.writer_lock_ = persist::WriterLock::if_present(name);
-    if (writer_lock && !tree.writer_lock_) persist::fp::hit(persist::fp::ATTACH_UNLOCKED);
 
     // Try hugepage path first
     if (!hugepage_path.empty()) {

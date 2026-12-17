@@ -4,7 +4,6 @@
 #include "persist_worker.hpp"
 #include "checkpoint_store.hpp"
 #include "export.hpp"
-#include "failpoint.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -163,7 +162,6 @@ Outcome PersistWorker::run_locked(const std::function<bool()>& give_up) {
         count_failure(err);
         fprintf(stderr, "[radixshmem] checkpoint %s failed (%llu in a row): %s\n", path_.c_str(),
                 (unsigned long long)counters_.failed_in_row.load(std::memory_order_relaxed), why);
-        fp::hit(fp::AFTER_FAILURE);
         return outcome;
     }
     // Update only on success to allow retries.
