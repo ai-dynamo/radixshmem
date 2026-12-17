@@ -47,9 +47,11 @@ ComponentType kind_of(const py::handle& h) {
 
 #define KIND_ARG(name) py::arg_v(name, ComponentType::FULL, "ComponentType.FULL")
 
-py::memoryview view_of(void* p, uint64_t n, const char* what) {
+py::memoryview view_of(SlotStore& store, void* p, uint64_t n, const char* what) {
     if (p == nullptr) throw std::out_of_range(what);
-    return py::memoryview::from_memory(p, (py::ssize_t)n, /*readonly=*/false);
+    // Derived views must retain the mapping and its writer lock.
+    auto owner = py::cast(&store, py::return_value_policy::reference);
+    return py::memoryview(py::array_t<uint8_t>((py::ssize_t)n, static_cast<uint8_t*>(p), owner));
 }
 
 void* slot_or_throw(SlotStore& s, ComponentType c, uint64_t slot_id) {
@@ -258,9 +260,10 @@ void bind_data(py::module_& m) {
     py::class_<SlotStore>(m, "SlotStore")
         .def_static("create", &SlotStore::create, py::arg("config"),
                     "Owner: create the region and publish its geometry.")
-        .def_static("attach", &SlotStore::attach, py::arg("name"),
-                    py::arg("hugepage_path") = "/dev/hugepages",
-                    py::arg("timeout_ms") = 5000,
+        .def_static("attach", [](const std::string& name, const std::string& hp, int timeout,
+                                 py::object /*index*/) { return SlotStore::attach(name, hp, timeout); },
+                    py::arg("name"), py::arg("hugepage_path") = "/dev/hugepages",
+                    py::arg("timeout_ms") = 5000, py::arg("index") = py::none(), py::keep_alive<0, 4>(),
                     "Non-owner: map an existing region and read its geometry.")
         .def_static("destroy", &SlotStore::destroy, py::arg("name"),
                     py::arg("hugepage_path") = "/dev/hugepages",
@@ -295,22 +298,21 @@ void bind_data(py::module_& m) {
         .def("slot_view",
              [](SlotStore& s, uint64_t slot_id, py::object k) {
                  const ComponentType c = kind_of(k);
-                 return view_of(slot_or_throw(s, c, slot_id), s.slot_bytes(c), "slot");
+                 return view_of(s, slot_or_throw(s, c, slot_id), s.slot_bytes(c), "slot");
              },
-             py::arg("slot_id"), KIND_ARG("kind"), py::keep_alive<0, 1>(),
+             py::arg("slot_id"), KIND_ARG("kind"),
              "Writable memoryview over one slot.")
         .def("pool_view",
              [](SlotStore& s, py::object k) {
                  const ComponentType c = kind_of(k);
                  if (!s.has_pool(c))
                      throw std::out_of_range(std::string("store has no ") + component_type_name(c) + " pool");
-                 return view_of(s.pool_base(c), s.pool_bytes(c), "pool");
+                 return view_of(s, s.pool_base(c), s.pool_bytes(c), "pool");
              },
-             py::arg("kind"), py::keep_alive<0, 1>(),
+             py::arg("kind"),
              "Writable memoryview over one whole pool (num_slots x slot_bytes).")
         .def("data_view",
-             [](SlotStore& s) { return view_of(s.data_base(), s.data_bytes(), "empty store"); },
-             py::keep_alive<0, 1>(),
+             [](SlotStore& s) { return view_of(s, s.data_base(), s.data_bytes(), "empty store"); },
              "Writable memoryview over the whole registerable range.")
         .def("read_slot",
              [](SlotStore& s, uint64_t slot_id, py::object k) {

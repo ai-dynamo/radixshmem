@@ -7,6 +7,7 @@
 #include "child_table.hpp"
 #include "component_types.h"
 #include "kvevent.h"
+#include "fence.hpp"
 #include "mempool.hpp"
 #include "slot_lru.hpp"
 #include "node_pool.hpp"
@@ -14,6 +15,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -22,6 +24,8 @@ namespace radixshmem {
 
 struct MatchedNodeSpanView;
 class HealthAuditor;   // src/indexer/health_check.cpp (read-only audit)
+struct CheckpointExport;
+namespace persist { class CheckpointBuilder; }
 
 // A node by its RHT key (block-0 hash), its id and its length.
 struct NodeHead {
@@ -92,9 +96,17 @@ public:
     RadixShmemTree& operator=(const RadixShmemTree&) = delete;
 
     static ShmLayoutInfo compute_layout(const ShmConfig& config);
-    static RadixShmemTree create(const std::string& name, const ShmConfig& config);
+    // With attachable=false, attach() fails until make_attachable().
+    static RadixShmemTree create(const std::string& name, const ShmConfig& config,
+                                 bool attachable = true);
+    // Only the owner can publish. Repeated calls are safe.
+    void make_attachable();
+    // Reserve only the listed slots before the first insert and publication.
+    void rebuild_pool(ComponentType component, const int32_t* ids, size_t num);
+    void rebuild_lru();
     static RadixShmemTree attach(const std::string& name,
-                               const std::string& hugepage_path = "/dev/hugepages");
+                               const std::string& hugepage_path = "/dev/hugepages",
+                               bool writer_lock = true);
 
     // Release every live PinRecord before detach(), destroy(), or reset().
     void detach();
@@ -141,10 +153,10 @@ public:
     // Unpins the plan; with `commit`, drops its subtree unless it changed. Returns blocks
     // freed, or -1 after a reset(): the plan's slots may hold other data by now.
     int finish_dedup(DedupPlan& plan, bool commit);
-    // Publishes a moved path [0, n) and leaves what is already there untouched; new
-    // entries take now - age as their access time. Slots not taken go to `unused`.
+    // Adopt only missing entries. Nonzero restore_now defers LRU ordering.
     InsertResult adopt(const uint64_t* hashes, int n, const MovedPath& p,
-                       std::vector<int32_t> unused[NUM_COMPONENT_TYPES], uint64_t generation);
+                       std::vector<int32_t> unused[NUM_COMPONENT_TYPES], uint64_t generation,
+                       uint64_t restore_now = 0);
 
     std::vector<NodeBoundary> get_node_boundaries(const uint64_t* hashes, int n);
 
@@ -216,6 +228,10 @@ public:
     // Every node holding blocks, i.e. what this tree has routes for in the RHT.
     std::vector<NodeHead> node_heads();
 
+    // Export in preorder under a read lock. Call img.complete() on success.
+    CheckpointExport export_checkpoint(persist::CheckpointBuilder& img,
+                                       const std::function<bool()>& give_up = {});
+
     // Stats
     uint32_t total_radix_nodes() const;
     uint64_t total_blocks() const;
@@ -254,6 +270,11 @@ public:
     void write_unlock();
 
 private:
+    friend class RadixServer;
+    static RadixShmemTree create_unpublished(const std::string& name, const ShmConfig& config,
+                                             bool fenced);
+    void unlink_name();   // keep existing mappings valid
+
     friend class HealthAuditor;
     friend class TreeDumper;
 
@@ -272,7 +293,7 @@ private:
                              const int32_t* ext_slots, int ext_num_slots,
                              int start, bool auto_recycle,
                              const uint64_t* ts = nullptr,
-                             const uint64_t* generation = nullptr);
+                             const uint64_t* generation = nullptr, bool defer_lru = false);
 
     void* base_ = nullptr;
     size_t size_ = 0;
@@ -280,6 +301,7 @@ private:
     bool is_owner_ = false;
     bool is_hugepage_ = false;
     int fd_ = -1;
+    std::unique_ptr<persist::WriterLock> writer_lock_;
 
     NodePool nodes_;
     DataPool data_;
@@ -298,6 +320,7 @@ private:
     bool has_swa_ = false;
     bool has_mamba_ = false;
     bool has_aux_ = false;
+    bool tree_changed_ = false;  // Guarded by the tree write lock.
 
     // Eviction-cleanup plumbing (RHT); pending buffer is thread_local.
     EvictCallback evict_cb_;

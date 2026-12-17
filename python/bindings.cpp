@@ -121,6 +121,7 @@ static py::array_t<uint64_t> py_compute_hashes(py::array_t<int64_t> token_ids,
 }
 
 void bind_data(py::module_& m);
+void bind_persist(py::module_& m);
 
 PYBIND11_MODULE(_core, m) {
     m.doc() = "radixshmem: shared-memory radix tree for KV cache prefix matching";
@@ -272,6 +273,7 @@ PYBIND11_MODULE(_core, m) {
         .def(py::init<>())
         .def_readwrite("name", &RadixServerConfig::name)
         .def_readwrite("shm",  &RadixServerConfig::shm)
+        .def_readwrite("persist_fence_wait_s", &RadixServerConfig::persist_fence_wait_s)
         .def_readwrite("rank", &RadixServerConfig::rank)
         .def_readwrite("world_size", &RadixServerConfig::world_size)
         .def_readwrite("registry", &RadixServerConfig::registry)
@@ -424,6 +426,13 @@ PYBIND11_MODULE(_core, m) {
                    ", duplicate=" + std::to_string(p.duplicate) + ")";
         });
 
+    py::class_<HealthReport::Persist>(m, "HealthPersistReport")
+        .def_readonly("written",                &HealthReport::Persist::written)
+        .def_readonly("failed",                 &HealthReport::Persist::failed)
+        .def_readonly("failed_in_row",          &HealthReport::Persist::failed_in_row)
+        .def_readonly("last_errno",             &HealthReport::Persist::last_errno)
+        .def_readonly("restore_dropped_blocks", &HealthReport::Persist::restore_dropped_blocks);
+
     py::class_<HealthReport>(m, "HealthReport")
         .def_readonly("flags",                  &HealthReport::flags)
         .def_readonly("locks_inspected",        &HealthReport::locks_inspected)
@@ -439,6 +448,7 @@ PYBIND11_MODULE(_core, m) {
         .def_readonly("ref_total",              &HealthReport::ref_total)
         .def_readonly("nodes_reachable",        &HealthReport::nodes_reachable)
         .def_readonly("nodes_in_pool",          &HealthReport::nodes_in_pool)
+        .def_readonly("persist",                &HealthReport::persist)
         .def("ok", &HealthReport::ok)
         .def("describe", &HealthReport::describe)
         .def("__bool__", &HealthReport::ok)
@@ -455,6 +465,7 @@ PYBIND11_MODULE(_core, m) {
             cfg.name = name;
             cfg.shm  = shm;
             auto srv = std::make_unique<RadixServer>(cfg);
+            py::gil_scoped_release release;
             srv->bootstrap();   // single-node form auto-boots
             return srv;
         }), py::arg("name"), py::arg("config") = ShmConfig{},
@@ -639,14 +650,18 @@ PYBIND11_MODULE(_core, m) {
     // ==================== RadixClient ====================
 
     py::class_<RadixClient>(m, "RadixClient")
-        .def(py::init<const std::string&, bool>(),
+        .def(py::init<const std::string&, bool, bool, const std::string&>(),
              py::arg("name"), py::arg("local_read_only") = false,
+             py::arg("writer_lock") = true, py::arg("hugepage_path") = "/dev/hugepages",
+             py::call_guard<py::gil_scoped_release>(),
              "Attach to an existing shm region by name. local_read_only=True attaches "
              "the tree only (no etcd / RDMA / RHT plane even on a cluster region): "
              "query() is always local, is_distributed() is False, and insert / "
-             "allocate_slots / recycle_slots / reset raise RuntimeError.")
+             "allocate_slots / recycle_slots / reset raise RuntimeError. "
+             "writer_lock=True takes a shared lock on the index's lock file when a persistent "
+             "server or WriterLock created it. Only a read-only monitor that never uses slots may pass writer_lock=False.")
         .def(py::init<RadixServer&>(),
-             py::arg("server"),
+             py::arg("server"), py::call_guard<py::gil_scoped_release>(),
              "Embed inside a same-process RadixServer (enables RDMA routing).")
 
         .def("insert", [](RadixClient& c,
@@ -952,4 +967,5 @@ PYBIND11_MODULE(_core, m) {
           "Compute cumulative prefix hashes from token IDs.");
 
     bind_data(m);
+    bind_persist(m);
 }

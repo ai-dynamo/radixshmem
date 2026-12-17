@@ -4,6 +4,7 @@
 #pragma once
 
 #include "types.h"
+#include <cstddef>
 #include <cstdint>
 
 namespace radixshmem {
@@ -20,6 +21,8 @@ public:
 
     // Return every slot to the free stack (dirty-memory safe).
     void reset();
+    // Free all slots except those in ids.
+    void rebuild_with_used(const int32_t* ids, size_t num);
 
     uint32_t num_free() const;
     uint32_t num_used() const;

@@ -22,6 +22,7 @@
 //
 // Loopback-only — all processes run on the host that owns the RDMA NIC.
 
+#include "local.h"
 #include "radix_client.h"
 #include "radix_server.h"
 #include "types.h"
@@ -44,6 +45,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <thread>
+#include <unordered_set>
 #include <unistd.h>
 #include <vector>
 
@@ -323,6 +325,63 @@ int run_split_remote_process(const radixshmem::RadixClientConfig& cc0,
     }
 }
 
+// As in recovery, adopt() populates the tree before RHT publication.
+void check_restored_routes(const radixshmem::RadixClientConfig& cc0, radixshmem::RadixClient& reader) {
+    using namespace radixshmem;
+    constexpr int n = 256, shared = 37;
+    LocalTreeConnector local(shm_name_for(0), "");
+    RadixClient publisher(cc0, &local);  // match the server's RHT-only client
+    auto& tree = local.tree();
+    std::vector<int64_t> tokens(n);
+    std::iota(tokens.begin(), tokens.end(), int64_t{99000});
+    std::vector<uint64_t> hashes[2];
+    std::vector<int32_t> slots[2];
+    for (int branch = 0; branch < 2; ++branch) {
+        const int start = branch ? shared : 0;
+        if (branch) ++tokens[start];
+        hashes[branch] = RadixClient::compute_hashes(tokens.data(), n, kBlockSize);
+        MovedPath path;
+        path.full_from = start;
+        if (local.allocate_slots(n - start, path.full) != n - start)
+            throw std::runtime_error("could not reserve slots for adopt");
+        path.full_age_ns.resize(path.full.size());
+        std::vector<int32_t> unused[NUM_COMPONENT_TYPES];
+        auto result = tree.adopt(hashes[branch].data(), n, path, unused, tree.reset_generation());
+        if (result.error != InsertError::OK || !unused[0].empty())
+            throw std::runtime_error("adopt failed");
+        if (branch) slots[branch].assign(slots[0].begin(), slots[0].begin() + start);
+        slots[branch].insert(slots[branch].end(), path.full.begin(), path.full.end());
+    }
+
+    if (reader.query(hashes[0].data(), n, COMPONENT_MASK_FULL).common_hit != 0)
+        throw std::runtime_error("unexpected route before publication");
+    publisher.publish_restored_routes();
+    for (int branch = 0; branch < 2; ++branch) {
+        auto hit = reader.query(hashes[branch].data(), n, COMPONENT_MASK_FULL);
+        // XRC routes may arrive after flush().
+        for (int i = 0; i < 10 && hit.status == RemoteStatus::OK && hit.common_hit < n; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            hit = reader.query(hashes[branch].data(), n, COMPONENT_MASK_FULL);
+        }
+        if (hit.common_hit != n || remote_src(hit) != 0 ||
+            hit.full_fragments.size() != 1 || hit.full_fragments[0].slot_ids != slots[branch]) {
+            fprintf(stderr, "[rht_probe] branch=%d hit=%d source=%d reads=%d local_nodes=%zu\n",
+                    branch, hit.common_hit, remote_src(hit), hit.rdma_read_count, tree.node_heads().size());
+            throw std::runtime_error("restored path did not match the published slots");
+        }
+    }
+    auto fresh = reader.remote_allocate(0, n);
+    if (fresh.status != RemoteStatus::OK || fresh.slots.size() != n)
+        throw std::runtime_error("remote allocation after publication failed");
+    std::unordered_set<int32_t> reserved(fresh.slots.begin(), fresh.slots.end());
+    for (const auto& path : slots)
+        for (int32_t slot : path)
+            if (reserved.count(slot)) throw std::runtime_error("remote allocation reused a live slot");
+    if (reader.remote_recycle(0, fresh.slots.data(), n) != RemoteStatus::OK)
+        throw std::runtime_error("recycling remote reservation failed");
+    fprintf(stderr, "[rht_probe] OK restored routes for two paths sharing %d blocks\n", shared);
+}
+
 // RHT-aligned probe: writer inserts a long cs-aligned prefix on rank 0; reader
 // on rank 1 queries it back in full via RDMA remote walk.
 int run_rht_aligned_probe_process(const radixshmem::RadixClientConfig& cc0,
@@ -356,6 +415,8 @@ int run_rht_aligned_probe_process(const radixshmem::RadixClientConfig& cc0,
             return 84;
         }
         if (remote_src(qr) != 0) return 85;
+
+        check_restored_routes(cc0, r);
         fprintf(stderr,
                 "[rht_probe] OK %d-block cs-aligned prefix found via RHT\n",
                 kLen);

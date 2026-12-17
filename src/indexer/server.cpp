@@ -24,6 +24,11 @@
 #include "remote_op_service.hpp"
 #include "remote_op_factory.hpp"
 #include "etcd_registry.hpp"   // EtcdRegistry (sole bootstrap path)
+#include "checkpoint_format.hpp"
+#include "checkpoint_restore.hpp"
+#include "fence.hpp"
+#include "persist_worker.hpp"
+#include "slot_meta.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -34,6 +39,7 @@
 #include <cstring>
 #include <strings.h>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -502,6 +508,7 @@ namespace {
 bool want_cluster(const RadixServerConfig& c) {
     return c.expected_min_nodes > 1 || c.world_size > 1;
 }
+
 } // namespace
 
 RadixServer::RadixServer(const RadixServerConfig& cfg) : cfg_(cfg) {
@@ -530,6 +537,8 @@ RadixServer::~RadixServer() {
     registry_.reset();     // revokes the lease: peers see this node leave at once
     rht_holder_.reset();   // its MR lives on rdma_'s PD
     rdma_.reset();
+    // Take the final checkpoint after stopping local writers.
+    finalize_persistence();
     // Finally drop the tree shm region.
     if (tree_) { tree_->destroy(); tree_.reset(); }
 }
@@ -545,6 +554,16 @@ void RadixServer::drop_own_routes(bool log) {
     if (log && n > 0)
         fprintf(stderr, "[RadixServer rank %d] removed its %d routes in %.2f s\n", cfg_.rank, n,
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+}
+
+void RadixServer::finalize_persistence() {
+    if (persist_) {
+        stop_evictor();
+        persist_->final_checkpoint();
+        persist_.reset();
+        // Unlink under the checkpoint lock before another server reuses the name.
+        tree_->unlink_name();
+    }
 }
 
 std::string resolve_cluster_net(RadixServerConfig& cfg) {
@@ -570,11 +589,70 @@ std::string resolve_cluster_net(RadixServerConfig& cfg) {
     return sel.summary();
 }
 
+void RadixServer::set_restore_source(std::shared_ptr<const persist::CheckpointReader> ck,
+                                     std::string storage_id, std::string slot_meta_path) {
+    if (tree_) throw std::logic_error("RadixServer: set_restore_source() after bootstrap()");
+    if (!ck) throw std::invalid_argument("RadixServer: set_restore_source() without a checkpoint");
+    // Client and server working directories may differ.
+    if (slot_meta_path.empty() || slot_meta_path[0] != '/')
+        throw std::invalid_argument("RadixServer: slot_meta_path must be absolute");
+    restore_src_ = std::make_unique<RestoreSource>(
+        RestoreSource{std::move(ck), std::move(storage_id), std::move(slot_meta_path)});
+}
+
+void RadixServer::restore_from_checkpoint(const std::string& shm_name, const ShmConfig& shm,
+                                          const RestoreSource& src) {
+    const auto& ck = *src.ck;
+    const persist::PoolSlots pools = {shm.max_blocks, shm.swa_max_blocks, shm.mamba_max_slots};
+    for (int k = 0; k < NUM_COMPONENT_TYPES; k++)
+        if (!ck.structure_checked() || ck.pool_slots((ComponentType)k) != pools[k])
+            throw std::invalid_argument(
+                "RadixServer: the checkpoint was not checked against this config's pool sizes");
+
+    persist::RestoreReport report{};
+    std::optional<persist::MetaCheck> check;
+    {   // Free slot arrays before allocating the tree.
+        const auto meta = persist::load_slot_meta(src.slot_meta_path, src.storage_id, pools);
+        if (meta.status == persist::MetaStatus::IO_ERROR)
+            throw std::runtime_error("RadixServer: cannot read the slot meta file: " + meta.reason);
+        if (meta.status == persist::MetaStatus::OK) {
+            check = persist::check_against_meta(ck, meta.arrays);
+        } else {
+            report.meta = meta.status;
+            report.reason = meta.status == persist::MetaStatus::ABSENT
+                                ? "no file at " + src.slot_meta_path
+                                : meta.reason;
+            report.records = ck.num_records();
+            for (int k = 0; k < NUM_COMPONENT_TYPES; k++)
+                report.checkpoint[k] = ck.used_slot_count((ComponentType)k);
+        }
+    }
+
+    auto tree = std::make_unique<RadixShmemTree>(
+        RadixShmemTree::create_unpublished(shm_name, shm, /*fenced=*/true));
+    try {
+        if (check) report = persist::restore_tree(*tree, ck, *check);
+        static_cast<ShmHeader*>(tree->shm_base())
+            ->persist.restore_dropped_blocks.store(report.dropped(), std::memory_order_relaxed);
+        fprintf(stderr, "[RadixServer] %s\n", report.describe().c_str());
+    } catch (...) {
+        tree->destroy();
+        throw;
+    }
+    tree_ = std::move(tree);
+}
+
 bool RadixServer::bootstrap() {
+    // Cluster startup can destroy the tree after consuming the restore source.
+    if (tree_ || !shm_name_.empty())
+        throw std::logic_error("RadixServer: bootstrap() already created a tree. Use a new RadixServer");
+    if (bootstrap_cancelled_.load(std::memory_order_relaxed))
+        throw std::runtime_error("RadixServer: bootstrap cancelled");
     const bool distributed = want_cluster(cfg_);
     const float held_ratio = cfg_.writeback_max_held_ratio;
     if (cfg_.writeback_enabled && !(held_ratio > 0.0f && held_ratio <= 1.0f))
         throw std::runtime_error("RadixServer: writeback_max_held_ratio must be in (0, 1]");
+    if (cfg_.persist.enabled()) persist::validate(cfg_.persist);
     if (distributed) {
         read_rht_env();
         read_peer_index_env();
@@ -605,12 +683,31 @@ bool RadixServer::bootstrap() {
     if (distributed && !cfg_.node_name.empty())
         shm_name = cfg_.name + "_" + cfg_.node_name;
 
-    // Bring up the shm region + evictor.
-    tree_ = std::make_unique<RadixShmemTree>(RadixShmemTree::create(shm_name, shm));
-    shm_name_        = shm_name;
+    const bool has_checkpoint = restore_src_ != nullptr;
+    // Fence old writers until the new tree is attachable.
+    std::optional<persist::WriterLock> peer_fence;
+    if (distributed && persist::WriterLock::file_exists(shm_name + ".peer"))
+        peer_fence.emplace(shm_name + ".peer", cfg_.persist_fence_wait_s, &bootstrap_cancelled_);
+    std::optional<persist::WriterLock> fence;
+    // Old writers may still hold the lock after persistence is disabled.
+    if (cfg_.persist.enabled() || has_checkpoint || persist::WriterLock::file_exists(shm_name)) {
+        fence.emplace(shm_name, cfg_.persist_fence_wait_s, &bootstrap_cancelled_);
+        if (bootstrap_cancelled_.load(std::memory_order_relaxed))
+            throw std::runtime_error("RadixServer: bootstrap cancelled");
+    }
+
+    if (has_checkpoint) {
+        restore_from_checkpoint(shm_name, shm, *restore_src_);
+        restore_src_.reset();
+    } else {
+        tree_ = std::make_unique<RadixShmemTree>(
+            RadixShmemTree::create_unpublished(shm_name, shm, fence.has_value()));
+    }
+    shm_name_ = shm_name;
+    tree_->make_attachable();
+    fence.reset();  // local clients need shared locks
     if (cfg_.writeback_enabled)
         writeback_ = std::make_unique<WritebackQueue>(*tree_);
-    start_evictor();
 
     if (distributed) {
         publish_ip_ = publish_ip;   // published as PeerEntry.host
@@ -619,14 +716,13 @@ bool RadixServer::bootstrap() {
             rc_stop();
             rht_holder_.reset();
             rdma_.reset();       // deregisters the tree MR before the shm goes
-            stop_evictor();
             writeback_.reset();
             if (tree_) { tree_->destroy(); tree_.reset(); }
             return false;
         }
         // rank + observed world size were written by the rendezvous into cfg_.
         const bool want_evict = cfg_.shm.background_evict_ratio > 0.0f;
-        svc_tree_ = std::make_unique<LocalTreeConnector>(shm_name);
+        svc_tree_ = std::make_unique<LocalTreeConnector>(shm_name, shm.hugepage_path);
         RadixClientConfig cc;
         cc.bootstrap_timeout_sec = cfg_.bootstrap_timeout_sec;
         cc.rht_only = true;
@@ -646,7 +742,6 @@ bool RadixServer::bootstrap() {
             rc_stop();
             rht_holder_.reset();
             rdma_.reset();
-            stop_evictor();
             writeback_.reset();
             if (tree_) { tree_->destroy(); tree_.reset(); }
             return false;
@@ -674,8 +769,19 @@ bool RadixServer::bootstrap() {
                     keys.push_back({e.first_hash, e.tree_node_id});
                 ec->remove_evicted_from_rht(keys.data(), (int)keys.size());
             });
+        // Publish with the rank assigned at rendezvous.
+        if (has_checkpoint) {
+            std::lock_guard<std::mutex> g(svc_client_mu_);
+            svc_client_->publish_restored_routes();
+        }
     }
+    // Publish routes before eviction can remove them.
+    start_evictor();
     rc_spawn();
+    if (cfg_.persist.enabled()) {
+        persist_ = std::make_unique<persist::PersistWorker>(*tree_, cfg_.persist);
+        persist_->start();
+    }
     return true;
 }
 

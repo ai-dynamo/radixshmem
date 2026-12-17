@@ -79,6 +79,7 @@ class NodeInfo:
     role: str = "prefill"           # PD disaggregation role: "prefill" | "decode"
     # New whenever the index starts over (new region, reconfiguration, reset); "" before it is up.
     index_id: str = ""
+    persist_enabled: bool = False  # available before Configure
 
 
 _NODE_INFO_FIELDS = frozenset(NodeInfo.__dataclass_fields__)
@@ -103,6 +104,10 @@ class PullResult:
     remote_bytes: int
     source_rank: int
     finalize: Callable[[], None]
+
+    def _discard(self) -> None:
+        self.finalize()
+        self.finalize = lambda: None  # drop the finalizer's reference
 
 
 class PullJob:
@@ -191,6 +196,10 @@ class PushJob:
 
     def done(self) -> bool:
         return self._f.done()
+
+    def _finish(self, result: PushResult) -> None:
+        self._q = self._index = self._store = self._valid = None
+        self._f.set_result(result)
 
     def wait(self, timeout: Optional[float] = None) -> PushResult:
         try:
@@ -315,6 +324,7 @@ class RadixClient:
         self._init(server.cfg.name, _LocalTransport(server), max_outstanding, False)
         self.info = self._t.describe()
         self._index, self._store = server._iclient, server._store
+        self._attached_uuid = self.info.index_id.partition(".")[0]
         return self
 
     def _init(self, name: str, transport, max_outstanding: int, local_read_only: bool) -> None:
@@ -322,6 +332,7 @@ class RadixClient:
         self.local_read_only = local_read_only
         self._index = None
         self._store = None
+        self._attached_uuid = None
         self._attach_mu = threading.Lock()
         self._t = transport
         self.transfer_failures = 0
@@ -351,6 +362,11 @@ class RadixClient:
         """The server's state now: one RPC, no waiting. Refreshes ``info``."""
         self.info = self._t.describe()
         return self.info
+
+    def index_changed(self) -> bool:
+        """Check whether the attached UUID changed or disappeared. RPC errors propagate."""
+        uuid = self._attached_uuid
+        return uuid is not None and self.status().index_id.partition(".")[0] != uuid
 
     def configure(self, geometry) -> NodeInfo:
         """Hand the server a geometry; returns as soon as it is validated and
@@ -385,13 +401,28 @@ class RadixClient:
             info = self.info if self.info.mode == MODE_READY else self.status()
             if info.mode != MODE_READY:
                 raise ServerNotReady(info.mode, info.last_error)
-            index = _core.RadixClient(info.index_name, local_read_only=self.local_read_only)
+            index = _core.RadixClient(info.index_name, local_read_only=self.local_read_only,
+                                      hugepage_path=info.hugepage_path)
+            uuid = info.index_id.partition(".")[0]
             store = None
-            if info.data_plane:
-                from radixshmem import _data
+            try:
+                if info.geometry.get("storage_id"):
+                    # A restart while waiting for the lock can invalidate cached READY.
+                    now = self._t.describe()
+                    if now.mode != MODE_READY:
+                        raise ServerNotReady(now.mode, now.last_error)
+                    if now.index_id.partition(".")[0] != uuid:
+                        raise RuntimeError("index changed during attach, reconfigure with a new client")
+                if info.data_plane:
+                    from radixshmem import _data
 
-                store = _data.SlotStore.attach(info.data_name, info.hugepage_path, _ATTACH_TIMEOUT_MS)
-            _geometry.check_attached(info.geometry, index, store)
+                    store = _data.SlotStore.attach(info.data_name, info.hugepage_path, _ATTACH_TIMEOUT_MS,
+                                                   index=index)
+                _geometry.check_attached(info.geometry, index, store)
+            except Exception:
+                del index, store  # keep locks out of tracebacks
+                raise
+            self._attached_uuid = uuid
             self._store, self._index = store, index
             return index
 
@@ -419,23 +450,27 @@ class RadixClient:
         return self.store.slot_view(int(slot), kind)
 
     def close(self) -> None:
-        self._closed = True
+        with self._attach_mu:
+            self._closed = True
         self._work.set()
         if self._completer is not None:
-            self._completer.join(2)
+            self._completer.join()
         with self._mu:
             settlers = self._settlers
-            pushes = {t: j for t, j in self._pending.items() if isinstance(j, PushJob)}
-            for t in pushes:
-                del self._pending[t]
+            pending, self._pending = self._pending, {}
+            for _ in pending:
                 self._slots.release()
+        pushes = [j for j in pending.values() if isinstance(j, PushJob)]
+        for job in pending.values():
+            if isinstance(job, PullJob):
+                self._abandon_pull(job)
         if settlers is not None:
             settlers.shutdown(wait=False)
         if pushes:
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(pushes), 32)) as pool:
-                list(pool.map(lambda job: job._q.finalize(), pushes.values()))
-        for job in pushes.values():
-            job._f.set_result(PushResult(job._hit, job._hit, 0, 0, False))
+                list(pool.map(lambda job: job._q.finalize(), pushes))
+        for job in pushes:
+            job._finish(PushResult(job._hit, job._hit, 0, 0, False))
         if settlers is not None:
             settlers.shutdown(wait=True)
         with self._dedup_cv:
@@ -443,9 +478,27 @@ class RadixClient:
             self._dedup_cv.notify_all()
         if self._deduper is not None:
             self._deduper.join()
+        with self._mu:
+            jobs, self._jobs = self._jobs, {}
+        for job in jobs.values():
+            if isinstance(job, PullJob) and job.done() and not job._cancelled:
+                self._abandon_pull(job)
         self._store = None
         self._index = None
         self._t.close()
+
+    @staticmethod
+    def _abandon_pull(job: PullJob) -> None:
+        # Keep staging slots reserved for in-flight reads.
+        job._cancelled = True
+        if job._q is not None:
+            job._q.finalize()
+            job._q = None
+        if not job._f.done():
+            # No executor will notify wait_any() on cancellation.
+            job._f.set_exception(RuntimeError(f"job {job.job_id} was cancelled"))
+        elif job._f.exception() is None:
+            job._f.result()._discard()
 
     # ----------------------------------------------- pull_async / push_async
 
@@ -538,7 +591,7 @@ class RadixClient:
             r = (job._f.result() if job._f.done() and job._f.exception() is None
                  else None)
         if r is not None:
-            r.finalize()
+            r._discard()
 
     def wait_any(self, jobs: Sequence[Union[PullJob, PushJob]],
                  timeout: Optional[float] = None) -> List[Union[PullJob, PushJob]]:
@@ -565,17 +618,17 @@ class RadixClient:
                 if job is None:
                     continue
                 replies = rep["done"].get(ticket)
-                if replies is None:
-                    # A push the server may still be writing: its slots stay reserved until the lease runs out.
-                    lost_as = XFER_IN_FLIGHT if isinstance(job, PushJob) else lost
-                    replies = [(False, 0, 0, lost_as)] * len(job._items)
                 if isinstance(job, PushJob):
+                    if not replies or len(replies) != len(job._items):
+                        replies = [(False, 0, 0, XFER_IN_FLIGHT)] * len(job._items)
                     self._settle_later(job, replies)
                 else:
                     try:
-                        self._complete(job, replies)
+                        self._complete(job, replies or [(False, 0, 0, lost)] * len(job._items))
                     except Exception as e:  # noqa: BLE001
-                        job._q.finalize()
+                        if job._q is not None:
+                            job._q.finalize()
+                            job._q = None
                         job._f.set_exception(e)
                 self._slots.release()
 
@@ -594,18 +647,24 @@ class RadixClient:
             self._complete_any(job, [(False, 0, 0, "client saturated")] * len(job._items))
             return
         push = isinstance(job, PushJob)
-        if push and self._closed:
+        if self._closed:
             self._slots.release()
-            self._complete_push(job, [(False, 0, 0, CLIENT_CLOSED)] * len(job._items))
+            if push:
+                self._complete_push(job, [(False, 0, 0, CLIENT_CLOSED)] * len(job._items))
+            else:
+                self._abandon_pull(job)
             return
         try:
             job._ticket = self._t.submit(job._items, timeout_ms)
-        except Exception as e:  # noqa: BLE001 - busy or unreachable server: nothing moves
+        except Exception as e:  # noqa: BLE001
             self._slots.release()
-            self._complete_any(job, [(False, 0, 0, str(e))] * len(job._items))
+            # A push may still run after a lost reply.
+            refused = isinstance(e, (rpc.ServerBusy, DataPlaneUnavailable))
+            error = XFER_IN_FLIGHT if push and not refused else str(e)
+            self._complete_any(job, [(False, 0, 0, error)] * len(job._items))
             return
         with self._mu:
-            closed = push and self._closed
+            closed = self._closed
             if not closed:
                 self._pending[job._ticket] = job
                 if push and self._settlers is None:
@@ -617,8 +676,11 @@ class RadixClient:
                     self._completer.start()
         if closed:
             self._slots.release()
+            if not push:
+                self._abandon_pull(job)
+                return
             job._q.finalize()
-            job._f.set_result(PushResult(job._hit, job._hit, 0, 0, False))
+            job._finish(PushResult(job._hit, job._hit, 0, 0, False))
             return
         self._work.set()
 
@@ -660,7 +722,7 @@ class RadixClient:
                   file=sys.stderr)
             job._q.finalize()
             if not job._f.done():
-                job._f.set_result(PushResult(job._hit, job._hit, 0, 0, False))
+                job._finish(PushResult(job._hit, job._hit, 0, 0, False))
 
     def _settle_push(self, job: PushJob, replies: Sequence[TransferReply]) -> None:
         ok = {ComponentType(it[1]): rep[0] for it, rep in zip(job._items, replies)}
@@ -677,8 +739,8 @@ class RadixClient:
         hit = n if FULL in whole else hit
         nbytes = sum(count * int(job._store.pool(k).slot_bytes) for k, count in landed.items())
         job._q.finalize()   # after the inserts: the pin's release covers a node they split
-        job._f.set_result(PushResult(hit, job._hit, sum(landed.values()), nbytes,
-                                     hit == n and all(k in whole for k in job._want)))
+        job._finish(PushResult(hit, job._hit, sum(landed.values()), nbytes,
+                               hit == n and all(k in whole for k in job._want)))
 
     def _publish(self, job: PushJob) -> Dict[ComponentType, int]:
         runs = []
@@ -743,7 +805,8 @@ class RadixClient:
         ok = {ComponentType(it[1]): rep[0] for it, rep in zip(job._items, replies)}
         late = {ComponentType(it[1]) for it, rep in zip(job._items, replies) if rep[3] == XFER_IN_FLIGHT}
         self.transfer_failures += sum(not v for v in ok.values())
-        job._q.finalize()   # unpinned parent absorbs the promoted leaf; an evicted prefix fails the insert (slots auto-recycled)
+        job._q.finalize()   # unpinned parent absorbs the promoted leaf
+        job._q = None
         hit, pulled, nbytes = job._hit, 0, 0
         if FULL in job._staged:
             off, st = job._staged[FULL]
@@ -790,7 +853,7 @@ class RadixClient:
         with self._mu:
             job._f.set_result(res)
             if job._cancelled:      # cancelled between the pin above and here
-                res.finalize()
+                res._discard()
         return common
 
     def _dedup(self, job: PullJob, common: int) -> None:

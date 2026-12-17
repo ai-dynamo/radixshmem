@@ -47,6 +47,15 @@ set(_radixshmem_sources
     src/indexer/core/radix_tree.cpp
     src/indexer/core/dedup_move.cpp
     src/indexer/core/kvevent.cpp
+    # Index persistence
+    src/indexer/persist/crc32c.cpp
+    src/indexer/persist/checkpoint_export.cpp
+    src/indexer/persist/checkpoint_format.cpp
+    src/indexer/persist/checkpoint_io.cpp
+    src/indexer/persist/checkpoint_restore.cpp
+    src/indexer/persist/fence.cpp
+    src/indexer/persist/persist_worker.cpp
+    src/indexer/persist/slot_meta.cpp
     # component match semantics (Full/SWA/Mamba), shared by local + RDMA walkers
     src/indexer/component/component_set.cpp
     src/indexer/component/swa_component.cpp
@@ -105,6 +114,8 @@ target_include_directories(radixshmem PUBLIC
     # peer-plane headers (rdma_peer_index.hpp, peer_registry.hpp, net_util.hpp)
     # are private under src/indexer/peer.
     ${CMAKE_CURRENT_SOURCE_DIR}/src/indexer/peer
+    # radix_server.h exposes WorkerConfig.
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/indexer/persist
 )
 
 target_include_directories(radixshmem PRIVATE
@@ -738,7 +749,8 @@ if(BUILD_PYTHON_MODULES)
             set(_radixshmem_py_dir ${CMAKE_SOURCE_DIR}/python/radixshmem)
         endif()
 
-        pybind11_add_module(radixshmem_core_py python/bindings.cpp python/data_bindings.cpp)
+        pybind11_add_module(radixshmem_core_py python/bindings.cpp python/data_bindings.cpp
+                            python/persist_bindings.cpp)
         set_target_properties(radixshmem_core_py PROPERTIES
             OUTPUT_NAME _core
             LIBRARY_OUTPUT_DIRECTORY ${_radixshmem_py_dir}
@@ -770,11 +782,12 @@ if(BUILD_PYTHON_MODULES)
 
         execute_process(COMMAND ${Python3_EXECUTABLE} -c "import pytest"
             RESULT_VARIABLE _pytest_rc OUTPUT_QUIET ERROR_QUIET)
-        foreach(_t test_geometry test_server_rpc test_radixshmem test_geometry_registry test_writeback
-                   test_monitor test_transfer_jobs test_slot_transfer)
+        foreach(_test_path test_geometry test_server_rpc test_radixshmem test_geometry_registry test_writeback
+                           test_monitor test_transfer_jobs test_slot_transfer persist/test_persist_crash)
+            get_filename_component(_t "${_test_path}" NAME)
             if(_pytest_rc EQUAL 0)
                 add_test(NAME py_${_t}
-                         COMMAND ${Python3_EXECUTABLE} -m pytest -q tests/${_t}.py)
+                         COMMAND ${Python3_EXECUTABLE} -m pytest -q tests/${_test_path}.py)
             else()
                 add_test(NAME py_${_t}
                          COMMAND ${Python3_EXECUTABLE} -c "print('SKIP: pytest not installed'); raise SystemExit(77)")
@@ -815,6 +828,7 @@ if(BUILD_PYTHON_MODULES)
                          --flush-after-insert)
         foreach(_t py_test_geometry py_test_server_rpc py_test_radixshmem py_test_geometry_registry
                    py_test_writeback py_test_monitor py_test_transfer_jobs py_test_slot_transfer
+                   py_test_persist_crash
                    py_test_kv_events py_test_cluster py_test_cluster_auto_index py_test_p2p_pull
                    py_test_dedup_move
                    py_test_writeback_pull

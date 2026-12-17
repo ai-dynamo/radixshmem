@@ -14,6 +14,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <stdexcept>
+#include <system_error>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -64,6 +65,7 @@ RadixShmemTree::~RadixShmemTree() { detach(); }
 RadixShmemTree::RadixShmemTree(RadixShmemTree&& o) noexcept
     : base_(o.base_), size_(o.size_), name_(std::move(o.name_)),
       is_owner_(o.is_owner_), is_hugepage_(o.is_hugepage_), fd_(o.fd_),
+      writer_lock_(std::move(o.writer_lock_)),
       nodes_(o.nodes_), data_(o.data_), child_table_(o.child_table_),
       mempool_(o.mempool_), swa_mempool_(o.swa_mempool_),
       mamba_mempool_(o.mamba_mempool_), swa_lru_(o.swa_lru_),
@@ -85,6 +87,7 @@ RadixShmemTree& RadixShmemTree::operator=(RadixShmemTree&& o) noexcept {
         is_owner_ = o.is_owner_;
         is_hugepage_ = o.is_hugepage_;
         fd_ = o.fd_;
+        writer_lock_ = std::move(o.writer_lock_);
         nodes_ = o.nodes_;
         data_ = o.data_;
         child_table_ = o.child_table_;
@@ -211,7 +214,9 @@ void RadixShmemTree::reset(std::vector<NodeHead>* left, uint64_t since) {
     hdr->insert_error_mempool.store(0, std::memory_order_relaxed);
     for (auto& held : hdr->held_slots)
         held.store(0, std::memory_order_relaxed);
-    hdr->reset_generation.fetch_add(1, std::memory_order_relaxed);
+    // Publish the change before the checkpoint worker can observe the new generation.
+    hdr->mod_count.fetch_add(1, std::memory_order_relaxed);
+    hdr->reset_generation.fetch_add(1, std::memory_order_release);
 
     alloc_root();
 
@@ -266,7 +271,14 @@ ShmLayoutInfo RadixShmemTree::compute_layout(const ShmConfig& config) {
 }
 
 RadixShmemTree RadixShmemTree::create(const std::string& name,
-                                  const ShmConfig& config) {
+                                      const ShmConfig& config, bool attachable) {
+    auto tree = create_unpublished(name, config, /*fenced=*/false);
+    if (attachable) tree.make_attachable();
+    return tree;
+}
+
+RadixShmemTree RadixShmemTree::create_unpublished(const std::string& name,
+                                                 const ShmConfig& config, bool fenced) {
     validate_component_config(config.component_mask,
                               config.swa_window_blocks, "create");
     const int cs = config.effective_register_chunk_size();
@@ -294,13 +306,28 @@ RadixShmemTree RadixShmemTree::create(const std::string& name,
     tree.size_ = layout.total_size;
 
     // ---------- Create shared memory ----------
+    auto unlink_posix = [&] {
+        if (shm_unlink(name.c_str()) < 0 && errno != ENOENT)
+            throw std::system_error(errno, std::generic_category(), "unlink old index " + name);
+    };
+    if (fenced) unlink_posix();  // Retire both names before publishing a new generation.
     bool hugepage_ok = false;
     if (!config.hugepage_path.empty()) {
         tree.size_ = align_up(tree.size_, HUGEPAGE_SIZE);
         std::string base_name = (!name.empty() && name[0] == '/') ? name.substr(1) : name;
         std::string hp_path = config.hugepage_path + "/" + base_name;
-        ::unlink(hp_path.c_str());
-        int fd = ::open(hp_path.c_str(), O_CREAT | O_RDWR, 0666);
+        auto unlink_hugepage = [&] {
+            if (::unlink(hp_path.c_str()) == 0 || errno == ENOENT) return;
+            const int err = errno;
+            // attach() probes this path first, so fallback requires a missing name.
+            struct stat st;
+            if (fenced || ::lstat(hp_path.c_str(), &st) == 0 || (errno != ENOENT && errno != ENOTDIR))
+                throw std::system_error(err, std::generic_category(), "unlink old index " + hp_path);
+        };
+        unlink_hugepage();
+        int fd = ::open(hp_path.c_str(), O_CREAT | O_EXCL | O_RDWR, 0666);
+        if (fd < 0 && errno == EEXIST)
+            throw std::system_error(errno, std::generic_category(), "create hugepage index " + hp_path);
         if (fd >= 0) {
             if (ftruncate(fd, tree.size_) == 0) {
                 void* p = mmap(nullptr, tree.size_, PROT_READ | PROT_WRITE,
@@ -313,13 +340,11 @@ RadixShmemTree RadixShmemTree::create(const std::string& name,
                     hugepage_ok = true;
                     fprintf(stderr, "[radixshmem] Using hugepages: %s (%.1f MB)\n",
                             hp_path.c_str(), tree.size_ / (1024.0 * 1024.0));
-                } else {
-                    close(fd);
-                    ::unlink(hp_path.c_str());
                 }
-            } else {
+            }
+            if (!hugepage_ok) {
                 close(fd);
-                ::unlink(hp_path.c_str());
+                unlink_hugepage();
             }
         }
         if (!hugepage_ok)
@@ -327,19 +352,17 @@ RadixShmemTree RadixShmemTree::create(const std::string& name,
     }
 
     if (!hugepage_ok) {
-        shm_unlink(name.c_str());
-        tree.fd_ = shm_open(name.c_str(), O_CREAT | O_RDWR, 0666);
+        if (!fenced) unlink_posix();
+        tree.fd_ = shm_open(name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0666);
         if (tree.fd_ < 0)
             throw std::runtime_error("shm_open create failed: " + name);
         if (ftruncate(tree.fd_, tree.size_) < 0) {
-            close(tree.fd_);
             shm_unlink(name.c_str());
             throw std::runtime_error("ftruncate failed");
         }
         tree.base_ = mmap(nullptr, tree.size_, PROT_READ | PROT_WRITE,
                            MAP_SHARED, tree.fd_, 0);
         if (tree.base_ == MAP_FAILED) {
-            close(tree.fd_);
             shm_unlink(name.c_str());
             throw std::runtime_error("mmap failed");
         }
@@ -500,17 +523,58 @@ RadixShmemTree RadixShmemTree::create(const std::string& name,
     // ---------- Root node ----------
     tree.alloc_root();
 
-    // Write magic last so concurrent attach() won't succeed until init is done
-    std::atomic_thread_fence(std::memory_order_release);
-    hdr->magic = SHM_MAGIC;
-
     return tree;
 }
 
+void RadixShmemTree::make_attachable() {
+    if (!base_ || !is_owner_)
+        throw std::logic_error("make_attachable: requires an attached owner");
+    // Pairs with the acquire load in attach().
+    if (__atomic_load_n(&header()->magic, __ATOMIC_RELAXED) != SHM_MAGIC)
+        __atomic_store_n(&header()->magic, SHM_MAGIC, __ATOMIC_RELEASE);
+}
+
+void RadixShmemTree::rebuild_pool(ComponentType component, const int32_t* ids, size_t num) {
+    const ShmHeader* hdr = header();
+    if (!hdr || !is_owner_ || __atomic_load_n(&hdr->magic, __ATOMIC_RELAXED) == SHM_MAGIC ||
+        hdr->total_blocks.load(std::memory_order_relaxed) != 0)
+        throw std::logic_error("rebuild_pool: only on a new tree before make_attachable() "
+                               "and before the first insert");
+    Mempool* pool = try_component_pool(component);
+    if (pool == nullptr) throw std::invalid_argument("rebuild_pool: unknown component");
+    pool->rebuild_with_used(ids, num);
+}
+
+void RadixShmemTree::rebuild_lru() {
+    if (!base_ || !is_owner_ || __atomic_load_n(&header()->magic, __ATOMIC_RELAXED) == SHM_MAGIC)
+        throw std::logic_error("rebuild_lru requires an unpublished tree");
+    std::vector<std::pair<uint64_t, uint32_t>> order;
+    auto reorder = [&](auto move_tail) {
+        auto earlier = [](const auto& a, const auto& b) { return a.first < b.first; };
+        if (!std::is_sorted(order.begin(), order.end(), earlier)) {
+            std::stable_sort(order.begin(), order.end(), earlier);
+            for (auto [ts, id] : order) move_tail(id, ts);
+        }
+        order.clear();
+    };
+    for (uint32_t id = header()->leaf_list_head; id != INVALID_NODE_ID; id = nodes_.get(id)->leaf_next)
+        order.emplace_back(nodes_.get(id)->last_access_time.load(std::memory_order_relaxed), id);
+    reorder([&](uint32_t id, uint64_t) { leaf_list_move_to_tail(id); });
+
+    for (auto* lru : {&swa_lru_, &mamba_lru_}) {
+        if (!lru->enabled()) continue;
+        for (uint32_t s = lru->head(); s != INVALID_SLOT_LINK; s = lru->entry(s).next)
+            order.emplace_back(lru->entry(s).ts, s);
+        reorder([&](uint32_t s, uint64_t ts) { lru->move_tail(s, ts); });
+    }
+}
+
 RadixShmemTree RadixShmemTree::attach(const std::string& name,
-                                  const std::string& hugepage_path) {
+                                  const std::string& hugepage_path, bool writer_lock) {
     RadixShmemTree tree;
     tree.is_owner_ = false;
+    // Lock before opening to avoid mapping the old inode.
+    if (writer_lock) tree.writer_lock_ = persist::WriterLock::if_present(name);
 
     // Try hugepage path first
     if (!hugepage_path.empty()) {
@@ -545,22 +609,18 @@ RadixShmemTree RadixShmemTree::attach(const std::string& name,
             throw std::runtime_error("shm_open attach failed: " + name);
 
         struct stat st;
-        if (fstat(tree.fd_, &st) < 0) {
-            close(tree.fd_);
+        if (fstat(tree.fd_, &st) < 0)
             throw std::runtime_error("fstat failed");
-        }
         tree.size_ = st.st_size;
 
         tree.base_ = mmap(nullptr, tree.size_, PROT_READ | PROT_WRITE,
                            MAP_SHARED, tree.fd_, 0);
-        if (tree.base_ == MAP_FAILED) {
-            close(tree.fd_);
+        if (tree.base_ == MAP_FAILED)
             throw std::runtime_error("mmap attach failed");
-        }
     }
 
     ShmHeader* hdr = tree.header();
-    if (hdr->magic != SHM_MAGIC)
+    if (__atomic_load_n(&hdr->magic, __ATOMIC_ACQUIRE) != SHM_MAGIC)
         throw std::runtime_error("Invalid magic number");
     if (hdr->version != SHM_VERSION)
         throw std::runtime_error("Version mismatch");
@@ -587,6 +647,11 @@ RadixShmemTree RadixShmemTree::attach(const std::string& name,
     tree.cs_           = hdr->register_chunk_size;
 
     tree.init_pools();
+    // Retry if the lock file appeared during attach.
+    if (writer_lock && !tree.writer_lock_ && persist::WriterLock::file_exists(name)) {
+        tree.detach();
+        return attach(name, hugepage_path, writer_lock);
+    }
     return tree;
 }
 
@@ -599,6 +664,7 @@ void RadixShmemTree::detach() {
         close(fd_);
         fd_ = -1;
     }
+    writer_lock_.reset();
 }
 
 void RadixShmemTree::destroy() {
@@ -607,6 +673,10 @@ void RadixShmemTree::destroy() {
         pthread_mutex_destroy(&header()->lru_mutex);
     }
     detach();
+    unlink_name();
+}
+
+void RadixShmemTree::unlink_name() {
     if (!name_.empty()) {
         if (is_hugepage_)
             ::unlink(name_.c_str());
@@ -687,6 +757,10 @@ void RadixShmemTree::write_lock() {
 }
 
 void RadixShmemTree::write_unlock() {
+    if (tree_changed_) {
+        header()->mod_count.fetch_add(1, std::memory_order_relaxed);
+        tree_changed_ = false;
+    }
     auto* flag = &header()->rdma_write_flag;
     flag->store(0, std::memory_order_release);
     rdma_rwlock_flush(flag);
@@ -732,6 +806,7 @@ bool RadixShmemTree::add_child(uint32_t parent_id, uint64_t token_hash,
         return false;
     leaf_list_remove(parent_id);   // gaining a child → no longer a leaf
     parent->children_count++;
+    tree_changed_ = true;
     return true;
 }
 
@@ -740,6 +815,7 @@ void RadixShmemTree::remove_child(uint32_t parent_id, uint64_t token_hash,
     TreeNode* parent = nodes_.get(parent_id);
     child_table_.remove(parent_id, token_hash, parent);
     parent->children_count--;
+    tree_changed_ = true;
 }
 
 // ==================== Split & Merge ====================
@@ -1252,7 +1328,7 @@ uint64_t RadixShmemTree::reset_generation() const {
     // Slot reads before this call stay before the load: if it still returns a task's
     // generation, no reset() has handed that task's slots out again.
     std::atomic_thread_fence(std::memory_order_acquire);
-    return header()->reset_generation.load(std::memory_order_relaxed);
+    return header()->reset_generation.load(std::memory_order_acquire);
 }
 
 void RadixShmemTree::post_evict_fixup(uint32_t check_id) {
@@ -1615,7 +1691,7 @@ InsertResult RadixShmemTree::insert_impl(const uint64_t* hashes, int n,
                                        int ext_num_slots,
                                        int start, bool auto_recycle,
                                        const uint64_t* ts,
-                                       const uint64_t* generation) {
+                                       const uint64_t* generation, bool defer_lru) {
     set_write_op("insert");
     InsertResult result;
 
@@ -1793,7 +1869,7 @@ InsertResult RadixShmemTree::insert_impl(const uint64_t* hashes, int n,
             at = std::max(at, ts[skip + slot_idx + i]);
         new_node->last_access_time.store(at, std::memory_order_relaxed);
         if (chunk == remaining) {
-            if (ts) leaf_list_insert_by_access_time(new_id);
+            if (ts && !defer_lru) leaf_list_insert_by_access_time(new_id);
             else leaf_list_add(new_id);
         }
 

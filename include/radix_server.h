@@ -5,6 +5,7 @@
 
 #include "health_check.h"
 #include "dedup_writer.h"
+#include "persist_worker.hpp"
 #include "types.h"
 #include "writeback.h"
 
@@ -31,6 +32,9 @@ class EtcdRegistry;
 struct PeerEntry;
 struct ShardMapMsg;
 class RemoteOpService;
+namespace persist {
+class CheckpointReader;
+}
 
 struct RadixServerConfig {
     // POSIX shm name; identity-based, no rank suffix.
@@ -64,6 +68,10 @@ struct RadixServerConfig {
     std::string       registry   = "etcd://127.0.0.1:2379";
     std::string       cluster_id = "default";   // etcd key namespace: radix/<cluster_id>/...
     std::string       node_name  = "";          // etcd identity; empty → auto "node<host-ip>"
+
+    // An empty persist.dir disables periodic checkpoints.
+    persist::WorkerConfig persist;
+    double persist_fence_wait_s = 30;
 };
 
 // Reservation lease of remote allocations that ask for one, in ms: RADIXSHMEM_ALLOC_LEASE_MS
@@ -86,13 +94,24 @@ public:
     RadixServer(const RadixServer&) = delete;
     RadixServer& operator=(const RadixServer&) = delete;
 
-    // Bring the server up; world_size>1 does etcd+RDMA bootstrap (false on failure).
+    // Cluster startup returns false on failure. After either return value, use a new server to retry.
     bool bootstrap();
+    // bootstrap() throws std::runtime_error if cancelled at entry or during fence acquisition.
+    void cancel_bootstrap() { bootstrap_cancelled_.store(true, std::memory_order_relaxed); }
+
+    // Call before bootstrap() with a checkpoint validated for these pool sizes.
+    // Use this node's storage ID and absolute slot_meta_path.
+    void set_restore_source(std::shared_ptr<const persist::CheckpointReader> ck,
+                            std::string storage_id, std::string slot_meta_path);
+
+    // Stop checkpointing before releasing the lock, even if Python retains the index.
+    void finalize_persistence();
 
     bool is_distributed() const { return cfg_.world_size > 1; }
     int  rank()       const { return cfg_.rank; }
     int  world_size() const { return cfg_.world_size; }
     const std::string& shm_name() const;
+    const std::string& hugepage_path() const { return cfg_.shm.hugepage_path; }
     // etcd identity, resolved by bootstrap (auto "node<ip>" when unset).
     const std::string& node_name() const { return cfg_.node_name; }
     // etcd lease every key of this node hangs on; 0 when standalone.
@@ -139,9 +158,18 @@ private:
     std::string shm_name_;
     std::thread evictor_thread_;
     std::atomic<bool> evictor_running_{false};
+    std::atomic<bool> bootstrap_cancelled_{false};
     std::unique_ptr<WritebackQueue> writeback_;   // refers to *tree_: reset before it
     std::unique_ptr<DedupWriteQueue> dedup_writes_ = std::make_unique<DedupWriteQueue>();
+    std::unique_ptr<persist::PersistWorker> persist_;
+    struct RestoreSource {
+        std::shared_ptr<const persist::CheckpointReader> ck;
+        std::string storage_id, slot_meta_path;
+    };
+    std::unique_ptr<RestoreSource> restore_src_;
 
+    void restore_from_checkpoint(const std::string& shm_name, const ShmConfig& shm,
+                                 const RestoreSource& src);
     void start_evictor();
     void stop_evictor();
     void evictor_loop();

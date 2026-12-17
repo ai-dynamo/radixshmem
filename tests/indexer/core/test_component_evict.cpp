@@ -186,10 +186,16 @@ static void test_publish_and_fww() {
     shm_unlink(name);
     auto t = RadixShmemTree::create(name, cfg(4, 4, 64));
     auto h = seq(0x100, 8);
+    const auto& changes = hdr_of(t)->mod_count;
+    const auto base = changes.load();
     insert_fresh(t, h.data(), 8);
+    assert(changes == base + 1);
+    insert_fresh(t, h.data(), 8);  // Duplicate FULL returns all newly allocated slots.
+    assert(changes == base + 1);
     assert(chain(t, true).empty() && chain(t, false).empty());
 
     publish_swa(t, h.data(), 8, 4);
+    assert(changes == base + 2);
     auto sw = chain(t, true);
     assert(sw.size() == 1);
     const uint32_t B = sw[0];
@@ -201,7 +207,9 @@ static void test_publish_and_fww() {
     assert(chain(t, true) == sw && swa_ts(t, B) > ts0);
     assert(t.swa_mempool_free() == free1);
 
+    assert(changes == base + 2);
     publish_mamba(t, h.data(), 8);
+    assert(changes == base + 3);
     auto mb = chain(t, false);
     assert(mb.size() == 1 && mb[0] == B);
     const uint64_t mts0 = mamba_ts(t, B);
@@ -229,7 +237,9 @@ static void test_publish_and_fww() {
 
     check_membership(t);
 
+    assert(changes == base + 3);
     t.reset();
+    assert(changes == base + 4);
     assert(hdr_of(t)->swa_list.head == INVALID_SLOT_LINK &&
            hdr_of(t)->swa_list.tail == INVALID_SLOT_LINK &&
            hdr_of(t)->mamba_list.head == INVALID_SLOT_LINK &&
@@ -480,10 +490,12 @@ static void test_independent_eviction() {
     assert((chain(t, true) == std::vector<uint32_t>{B, C}));
     assert(t.mamba_mempool_free() == mamba_free + 1);
 
+    const auto before = hdr_of(t)->mod_count.load();
     assert(t.try_evict_component_batch(ComponentType::SWA, 100) == 8);
     assert(t.try_evict_component_batch(ComponentType::SWA, 100) == 0);
     assert(t.try_evict_component_batch(ComponentType::MAMBA, 100) == 2);
     assert(t.try_evict_component_batch(ComponentType::MAMBA, 100) == 0);
+    assert(hdr_of(t)->mod_count == before + 2);
     assert(t.swa_mempool_free() == swa_free + 12);
     assert(t.mamba_mempool_free() == mamba_free + 3);
     assert(cascades == 0);
