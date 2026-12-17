@@ -49,13 +49,13 @@ set(_radixshmem_sources
     src/indexer/core/kvevent.cpp
     # Index persistence
     src/indexer/persist/crc32c.cpp
+    src/indexer/persist/checkpoint_export.cpp
     src/indexer/persist/checkpoint_format.cpp
-    src/indexer/persist/checkpoint_store.cpp
+    src/indexer/persist/checkpoint_io.cpp
+    src/indexer/persist/checkpoint_restore.cpp
     src/indexer/persist/fence.cpp
     src/indexer/persist/persist_worker.cpp
     src/indexer/persist/slot_meta.cpp
-    src/indexer/persist/export.cpp
-    src/indexer/persist/restore.cpp
     # component match semantics (Full/SWA/Mamba), shared by local + RDMA walkers
     src/indexer/component/component_set.cpp
     src/indexer/component/swa_component.cpp

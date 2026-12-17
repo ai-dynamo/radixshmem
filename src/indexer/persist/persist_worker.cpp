@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "persist_worker.hpp"
-#include "checkpoint_store.hpp"
-#include "export.hpp"
+#include "checkpoint_export.hpp"
+#include "checkpoint_io.hpp"
 
 #include <algorithm>
 #include <cerrno>

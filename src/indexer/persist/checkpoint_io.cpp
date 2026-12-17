@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-#include "checkpoint_store.hpp"
+#include "checkpoint_io.hpp"
 #include "sys_io.hpp"
 
 #include <algorithm>

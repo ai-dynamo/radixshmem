@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include "checkpoint_store.hpp"
+#include "checkpoint_io.hpp"
 #include "checkpoint_format.hpp"
 #include "component_kind.h"
 

@@ -5,7 +5,7 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
-#include "checkpoint_store.hpp"
+#include "checkpoint_io.hpp"
 #include "fence.hpp"
 #include "health_check.h"
 #include "radix_server.h"

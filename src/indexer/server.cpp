@@ -25,9 +25,9 @@
 #include "remote_op_factory.hpp"
 #include "etcd_registry.hpp"   // EtcdRegistry (sole bootstrap path)
 #include "checkpoint_format.hpp"
+#include "checkpoint_restore.hpp"
 #include "fence.hpp"
 #include "persist_worker.hpp"
-#include "restore.hpp"
 #include "slot_meta.hpp"
 
 #include <algorithm>
