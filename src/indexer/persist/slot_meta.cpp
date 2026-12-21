@@ -363,7 +363,7 @@ IoResult create_slot_meta(const std::string& path, const std::string& storage_id
 
 SlotMetaWriter::SlotMetaWriter(const std::string& path) : path_(path) {
     sys::FdCloser file{-1};
-    if (const int e = sys::open_file(path, O_RDWR | O_CLOEXEC, 0, file.fd))
+    if (const int e = sys::open_file(path, O_RDWR | O_CLOEXEC | O_NONBLOCK, 0, file.fd))
         throw SlotMetaIOError(e, "open", path);
     const auto result = read_meta_header(file.fd, path, hdr_, HeaderUse::WRITER);
     if (result.status != MetaStatus::OK) throw std::runtime_error(result.reason);

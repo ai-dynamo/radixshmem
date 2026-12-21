@@ -558,6 +558,9 @@ void RadixServer::drop_own_routes(bool log) {
 
 void RadixServer::finalize_persistence() {
     if (persist_) {
+        dedup_writes_->set_active(false);
+        drop_own_routes();
+        rc_stop();
         stop_evictor();
         persist_->final_checkpoint();
         persist_.reset();
