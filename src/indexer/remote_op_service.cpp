@@ -416,6 +416,12 @@ QueryReply RemoteOpService::query(const uint64_t* hashes, int n, const RemoteQue
     TreeComponentQueryResult r = tree_.tree().query_components(
         hashes, n, q.mask, q.lock, q.update_meta, &q.window);
     if (r.status != RemoteStatus::OK) { out.status = r.status; return out; }
+    // The caller may have timed out while we waited for the tree lock.
+    if (!r.pin.empty() && expired(deadline)) {
+        unlock(hashes, n, std::move(r.pin));
+        out.status = RemoteStatus::TIMEOUT;
+        return out;
+    }
     const uint32_t hit = r.common_hit;
     out.hit_length = (int)hit;
     if (!r.full_slots.empty())

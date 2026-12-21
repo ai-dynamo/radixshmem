@@ -368,6 +368,30 @@ def push(index, replies=None, valid=None):
 RUNS = [(SWA, 8, [105, 106, 107, 108]), (MAMBA, 5, [109]), (MAMBA, 8, [110])]
 
 
+@pytest.mark.parametrize("stage", ["submit", "wait", "unknown", "short"])
+def test_unconfirmed_push_keeps_the_reservation(stage):
+    index = StubIndex(hit=3)
+    c = client(index)
+
+    def lost(*_):
+        raise TimeoutError()
+
+    if stage == "submit":
+        c._t.submit = lost
+    elif stage == "wait":
+        c._t.wait_any = lost
+    elif stage == "unknown":
+        c._t.wait_any = lambda *_: {"done": {}, "unknown": [1]}
+    else:
+        c._t.wait_any = lambda *_: {"done": {1: [(True, 1, 1, "")]}, "unknown": []}
+    try:
+        job = c.push_async(2, np.arange(1, 9), np.arange(10, 18), [(8, [20, 21])])
+        assert not job.wait(5).complete
+        assert index.log == [("unlock", 2)]
+    finally:
+        c.close()
+
+
 def test_push_publishes_every_part_in_one_insert_once_all_writes_landed():
     index = StubIndex(hit=3)
     assert push(index) == PushResult(8, 3, 11, 110, True)
@@ -651,12 +675,17 @@ def test_close_releases_the_pins_of_unfinished_pushes_concurrently():
         c._pending[100 + i] = job
         pushes.append(job)
     pull = PullJob(99, c)
+    pins = []
+    pull._q = SimpleNamespace(finalize=lambda: pins.append(99))
     c._pending[7] = pull
     t0 = time.monotonic()
     c.close()
     assert time.monotonic() - t0 < 1.2
     assert sorted(released) == list(range(8))
-    assert list(c._pending.values()) == [pull] and not pull.done()
+    assert not c._pending and pull.done() and pull.cancelled
+    assert pins == [99] and pull._q is None
+    with pytest.raises(RuntimeError, match="cancelled"):
+        pull.wait(0)
     assert all(job.wait(0) == PushResult(3, 3, 0, 0, False) for job in pushes)
 
 

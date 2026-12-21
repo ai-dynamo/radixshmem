@@ -330,10 +330,11 @@ def configure_one(workdir, i):
     geo = radixshmem.Geometry(block_size=BLOCK_SIZE, full_slots=MAX_BLOCKS, mamba_slots=64)
     cl = radixshmem.RadixClient(SHM_PREFIX, endpoint=endpoint(workdir, i))
     info = cl.info
-    check(info.mode == "waiting" and not info.data_plane and info.geometry is None,
+    check(info.mode == "waiting" and not info.index_name and not info.data_plane and info.geometry is None,
           f"node{i} starts waiting for a geometry, index only")
     info = cl.configure(geo)
-    check(info.mode == "configuring", f"node{i} accepted the geometry and returned at once")
+    check(info.mode == "configuring" and info.index_name == info.geometry["index_name"] == "",
+          f"node{i} hides the index name while configuring")
     cl.close()
 
 
@@ -451,6 +452,7 @@ def orchestrate(args) -> int:
             info = cl.wait_ready(10)
             cl.close()
             check(info.mode == "ready" and info.rank == ranks[i] and info.world_size == args.nodes
+                  and info.index_name == info.geometry["index_name"] == f"{SHM_PREFIX}_node{i}"
                   and info.geometry["pools"] == {"full": {"slot_bytes": 0, "num_slots": MAX_BLOCKS},
                                                  "mamba": {"slot_bytes": 0, "num_slots": 64}},
                   f"node{i} publishes the client's counts and its rank")
@@ -534,11 +536,14 @@ def orchestrate(args) -> int:
 
         v = args.nodes - 1
         session = Session(f"{SHM_PREFIX}_node0")
+        from radixshmem.persist import WriterLock
+        writing = WriterLock(f"{SHM_PREFIX}_node{v}.peer")
         print(f"\n[6] node{v} is SIGKILLed (its etcd lease stays) and restarts at once")
         servers[v].kill()
         servers[v].wait(timeout=15)
         for stale in glob.glob(f"/dev/shm{SHM_PREFIX}_node{v}*"):
-            os.unlink(stale)
+            if not stale.endswith(".peer.lock"):
+                os.unlink(stale)
         check(kv.get(geo_key) == geo, "the geometry key outlives a killed holder unchanged")
         mark = len(read(logs[v]))
         servers[v] = launch(server_cmd(v, args.nodes, registry, cluster_id, workdir,
@@ -548,6 +553,9 @@ def orchestrate(args) -> int:
         check({r["node_name"]: r["role"] for r in nodes_of(workdir, 0)}[f"node{v}"] == "prefill",
               f"node{v} restarted as prefill and its record says so at once")
         configure_one(workdir, v)
+        wait_banner([servers[v]], [logs[v]], ".peer.lock (wait", args.timeout, [mark])
+        check("Cluster ready" not in read(logs[v])[mark:], "restart waits for the old peer writer")
+        del writing
         wait_banner([servers[v]], [logs[v]], "Cluster ready", args.timeout, [mark])
         text = read(logs[v])[mark:]
         check("removed the keys of a previous run" in text and "role=rejoin" in text,

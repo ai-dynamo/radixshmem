@@ -8,8 +8,9 @@ namespace radixshmem {
 
 // ==================== LocalTreeConnector ====================
 
-LocalTreeConnector::LocalTreeConnector(const std::string& name)
-    : tree_(RadixShmemTree::attach(name)), name_(name) {}
+LocalTreeConnector::LocalTreeConnector(const std::string& name, const std::string& hugepage_path,
+                                       bool writer_lock)
+    : tree_(RadixShmemTree::attach(name, hugepage_path, writer_lock)), name_(name) {}
 
 LocalTreeConnector::~LocalTreeConnector() {
     tree_.detach();

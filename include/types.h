@@ -22,7 +22,7 @@ using HashType = uint64_t;
 static constexpr uint32_t INVALID_NODE_ID = UINT32_MAX;
 static constexpr uint64_t INVALID_OFFSET = UINT64_MAX;
 static constexpr uint64_t SHM_MAGIC = 0x534852444958ULL;
-static constexpr uint32_t SHM_VERSION = 30;
+static constexpr uint32_t SHM_VERSION = 31;
 // cluster_ready_magic sentinel — same-host clients spin on it as a local ready flag.
 static constexpr uint64_t CLUSTER_MANIFEST_MAGIC = 0x434c5354524d4644ULL; // "CLSTRMFD"
 static constexpr size_t HUGEPAGE_SIZE = 2ULL * 1024 * 1024;
@@ -191,6 +191,16 @@ struct PeerFaultCounters {
     }
 };
 
+// Only the server updates checkpoint counters.
+struct PersistCounters {
+    std::atomic<uint64_t> written;
+    std::atomic<uint64_t> failed;          // export or write failures
+    std::atomic<uint64_t> failed_in_row;
+    std::atomic<int32_t>  last_errno;      // most recent nonzero errno
+    uint32_t              _pad;
+    std::atomic<uint64_t> restore_dropped_blocks;
+};
+
 struct ShmHeader {
     uint64_t magic;
     uint32_t version;
@@ -283,7 +293,23 @@ struct ShmHeader {
 
     pthread_rwlock_t rwlock;
     pthread_mutex_t  lru_mutex;
+
+    // Append only. Peers use fixed offsets for the fields above.
+    std::atomic<uint64_t> mod_count;   // Tree or slot mapping changes, once per write lock.
+    PersistCounters       persist;
 };
+static_assert(offsetof(ShmHeader, root_node_id) == 12 &&
+              offsetof(ShmHeader, node_pool_capacity) == 16 &&
+              offsetof(ShmHeader, node_pool_offset) == 48 &&
+              offsetof(ShmHeader, data_pool_offset) == 56 &&
+              offsetof(ShmHeader, global_ht_offset) == 72 &&
+              offsetof(ShmHeader, global_ht_bucket_count) == 80 &&
+              offsetof(ShmHeader, global_ht_entry_capacity) == 84 &&
+              offsetof(ShmHeader, rdma_write_flag) == 384,
+              "fields peers read remotely must keep their offsets");
+static_assert(offsetof(ShmHeader, mod_count) ==
+              offsetof(ShmHeader, lru_mutex) + sizeof(pthread_mutex_t),
+              "persistence fields start right after lru_mutex");
 static constexpr uint64_t RDMA_READER_COUNT_DELTA = 64;
 static_assert(offsetof(ShmHeader, rdma_reader_count) - offsetof(ShmHeader, rdma_write_flag)
               == RDMA_READER_COUNT_DELTA, "reader count must sit one line after the write flag");

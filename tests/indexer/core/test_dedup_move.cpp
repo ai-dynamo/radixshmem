@@ -295,6 +295,7 @@ static void test_cells() {
     const int32_t own = swa_cell(a, P, 5);
     const uint64_t own_ts = lru_of(a, true)[own].ts;
 
+    const auto before = hdr_of(b)->mod_count.load();
     DedupPlan plan;
     const uint32_t small[3] = {1024, 5, 64};
     assert(b.plan_dedup(P.data(), 10, 256, 16, small, plan));
@@ -309,7 +310,9 @@ static void test_cells() {
     assert(tail.cells.size() == 3 && tail.cells.back().component == ComponentType::MAMBA &&
            tail.cells.back().pos == 11);
     assert(path.base == 10 && path.hashes.empty() && path.full.empty() && path.cells.size() == 11);
+    assert(hdr_of(b)->mod_count == before);
     assert(b.finish_dedup(plan, true) == 12 && b.total_blocks() == 0);
+    assert(hdr_of(b)->mod_count == before + 1);
     expect_healthy(b);
 
     std::vector<int32_t> unused[3];

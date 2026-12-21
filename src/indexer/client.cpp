@@ -189,13 +189,7 @@ void RadixClient::bootstrap_cluster() {
                 return local_->tree().node_head_matches(tree_node_id, first_hash);
             };
         if (local_ && cfg_.rht_only)   // the radix-server's client, one per rank
-            rc.routes = [this] {
-                const int32_t rank = peer_reg_->my_rank();
-                std::vector<RhtInsertEntry> out;
-                for (const NodeHead& h : local_->tree().node_heads())
-                    out.push_back({h.first_hash, rank, h.tree_node_id, h.num_blocks});
-                return out;
-            };
+            rc.routes = [this] { return local_routes(); };
         rht_ = make_redis_rht(rc, peer_reg_->my_rank(), peer_faults());
     } else
         rht_ = std::make_unique<RdmaRht>(sm, *peer_reg_, peer_faults(),
@@ -285,6 +279,26 @@ void RadixClient::publish_chain(const uint64_t* hashes, int n, const InsertResul
     }
 }
 
+std::vector<RhtInsertEntry> RadixClient::local_routes() const {
+    const int32_t rank = peer_reg_->my_rank();
+    const auto heads = local_->tree().node_heads();
+    std::vector<RhtInsertEntry> routes;
+    routes.reserve(heads.size());
+    for (const NodeHead& h : heads)
+        routes.push_back({h.first_hash, rank, h.tree_node_id, h.num_blocks});
+    return routes;
+}
+
+void RadixClient::publish_restored_routes() {
+    if (!local_ || !rht_ || peer_reg_->my_rank() < 0) return;
+    local_->tree().note_route_publish();
+    const auto routes = local_routes();
+    constexpr size_t batch = 16384;
+    for (size_t i = 0; i < routes.size(); i += batch)
+        rht_->insert_batch(routes.data() + i, static_cast<int>(std::min(batch, routes.size() - i)));
+    rht_->flush();
+}
+
 void RadixClient::dist_flush() { if (rht_) rht_->flush(); }
 
 PeerFaultCounters* RadixClient::peer_faults() const {
@@ -368,9 +382,12 @@ RemoteStatus RadixClient::missing_peer_status(int rank) const {
 // RadixClient
 // =====================================================================
 
-RadixClient::RadixClient(const std::string& name, bool local_read_only)
-    : local_(std::make_unique<LocalTreeConnector>(name)),
-      local_read_only_(local_read_only) {
+RadixClient::RadixClient(const std::string& name, bool local_read_only, bool writer_lock,
+                         const std::string& hugepage_path)
+    : local_read_only_(local_read_only) {
+    if (!writer_lock && !local_read_only)
+        throw std::invalid_argument("writer_lock=False requires a local_read_only monitor");
+    local_ = std::make_unique<LocalTreeConnector>(name, hugepage_path, writer_lock);
     if (local_read_only_) return;   // tree only; the cluster plane is never built
     auto* hdr = static_cast<ShmHeader*>(local_->tree().shm_base());
     // The shm header carries the cluster identity; bootstrap_cluster reads
@@ -416,7 +433,7 @@ RadixClient::RadixClient(const RadixClientConfig& cfg)
 }
 
 RadixClient::RadixClient(RadixServer& server)
-    : RadixClient(server.shm_name()) {
+    : RadixClient(server.shm_name(), false, true, server.hugepage_path()) {
     // Embedded form == name-attach form; client builds its own RDMA plane.
 }
 

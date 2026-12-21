@@ -98,6 +98,14 @@ def parse_args(argv=None) -> argparse.Namespace:
     g.add_argument("--hugepage-path", default="",
                    help="hugetlbfs mount for the index and the slot store (default: plain /dev/shm)")
 
+    g = p.add_argument_group("checkpoint persistence (index-only)")
+    g.add_argument("--persist-dir", default="", help="this node's checkpoint directory (default off). "
+                   "Requires client storage_id and slot_meta_path. Local writers must share /dev/shm.")
+    g.add_argument("--persist-interval-s", type=float, default=60,
+                   help="checkpoint interval in seconds, 1 to 31536000 (default 60)")
+    g.add_argument("--persist-fence-wait-s", type=float, default=30,
+                   help="seconds to wait for old writers before slot reuse (default 30, 0 tries once)")
+
     g = p.add_argument_group("data plane (--data-bytes selects the mode; the others need it)")
     g.add_argument("--data-bytes", type=parse_size, default=None,
                    help="slot store budget, e.g. 64G; absent = index only")
@@ -198,6 +206,8 @@ def build_config(a: argparse.Namespace) -> ServerConfig:
         monitor_tree_nodes=a.monitor_tree_nodes, monitor_cluster_nodes=a.monitor_cluster_nodes,
         writeback_max_held_ratio=a.writeback_max_held,
         kv_events_endpoint=a.kv_events_endpoint,
+        persist_dir=a.persist_dir, persist_interval_s=a.persist_interval_s,
+        persist_fence_wait_s=a.persist_fence_wait_s,
         cluster=cluster, **kw)
 
 

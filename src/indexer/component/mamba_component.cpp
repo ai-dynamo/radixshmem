@@ -70,6 +70,7 @@ InsertResult RadixShmemTree::insert_mamba(const uint64_t* hashes, int n,
     TreeNode* node = nodes_.get(end_id);
     if (node->mamba_checkpoint_slot == INVALID_COMPONENT_SLOT) {
         node->mamba_checkpoint_slot = slots[0];
+        tree_changed_ = true;
         mamba_lru_.push_tail(slots[0], end_id, 0, now_ts());
     } else {
         result.unused_slots.push_back(slots[0]);   // FWW: the incumbent stays
@@ -114,6 +115,7 @@ int RadixShmemTree::evict_mamba_walk(int need_slots) {
             cs->remote_mamba_ref_count.load(std::memory_order_relaxed) != 0)
             continue;
         nodes_.get(e.node_id)->mamba_checkpoint_slot = INVALID_COMPONENT_SLOT;
+        tree_changed_ = true;
         mamba_lru_.unlink(slot);
         tmp.push_back(slot);
     }

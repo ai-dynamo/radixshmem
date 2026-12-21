@@ -28,6 +28,7 @@ The Python package runs one server process per node, which holds the index, the 
   - [5.4 Transfer backends](#54-transfer-backends)
   - [5.5 `radixshmem._core`](#55-radixshmem_core)
   - [5.6 KV-event stream](#56-kv-event-stream)
+  - [5.7 Persistent index-only storage](#57-persistent-index-only-storage)
 
 ## 1. Configuration
 
@@ -58,6 +59,8 @@ The layout of one tree, fixed when the server creates it; processes that attach 
 |---|---|---|---|
 | `name` | `std::string` | `"/radixshmem"` | shm name; in a cluster `_<node_name>` is appended. |
 | `shm` | `ShmConfig` | `{}` | See [1.1](#11-shmconfig). |
+| `persist` | `persist::WorkerConfig` | `{}` | Checkpoint settings. Empty `dir` disables checkpoints. |
+| `persist_fence_wait_s` | `double` | `30` | Seconds to wait for old writers before reusing slots. |
 | `rank` | `int` | `0` | Output: the rank etcd assigned, set by `bootstrap()`. |
 | `world_size` | `int` | `1` | Output: the cluster's node count after `bootstrap()`. On input, > 1 selects cluster mode. |
 | `registry` | `std::string` | `"etcd://127.0.0.1:2379"` | etcd endpoint. |
@@ -147,6 +150,10 @@ The first constructor only stores `cfg`. `bootstrap()` creates the shm, starts b
 
 The destructor stops background eviction, leaves the cluster and unlinks the shm; attached processes keep their mapping until they detach.
 
+For recovery, call `set_restore_source(ck, storage_id, slot_meta_path)` before `bootstrap()`. Call `finalize_persistence()` before releasing the checkpoint lock. The Python server handles both.
+
+`cancel_bootstrap()` interrupts the wait for old writers.
+
 | Method | Returns |
 |---|---|
 | `is_distributed()` | `world_size() > 1`. |
@@ -186,7 +193,8 @@ While `active()` is false (the initial state), background eviction recycles what
 ### 3.1 Construction
 
 ```cpp
-explicit RadixClient(const std::string& name, bool local_read_only = false);
+explicit RadixClient(const std::string& name, bool local_read_only = false,
+                     bool writer_lock = true, const std::string& hugepage_path = "/dev/hugepages");
 explicit RadixClient(const RadixClientConfig& cfg);
 explicit RadixClient(RadixServer& server);
 ```
@@ -194,7 +202,8 @@ explicit RadixClient(RadixServer& server);
 - `name`: attaches the shm by name. If the server put it in a cluster, the client joins the cluster too, with the etcd settings stored in the shm.
 - `local_read_only = true`: attaches the tree and never joins the cluster, for processes that only read. `query()` is always local, `is_distributed()` is false, `world_size()` is 1, `rank()` is the server's rank, and `insert`, `allocate_slots`, `recycle_slots` and `reset` throw `std::runtime_error`.
 - `cfg`: finds the shm through etcd ([1.3](#13-radixclientconfig)).
-- `server`: same as `RadixClient(server.shm_name())`.
+- `server` uses the name and hugepage path of the server. For by-name attach, pass the server's `hugepage_path` (empty for POSIX only).
+- With `writer_lock = true`, the client takes a [shared lock](#restarting-a-persistent-index) before attaching if the lock file exists. Set it to `false` only for local read-only monitors that never access slots.
 
 A failure to join the cluster throws `std::runtime_error`. The destructor detaches; it does not unlink the shm.
 
@@ -208,6 +217,8 @@ InsertResult insert(const uint64_t* hashes, int n,
 ```
 
 Publishes one component of the prefix `hashes[0, n)`. The local tree is updated before `insert` returns; in a cluster the routes go to the RHT asynchronously (see [`flush`](#34-slots-reset-and-flush)). `insert` never evicts.
+
+With persistent index-only storage, [publish each slot's metadata](#write-a-slot) after completing its data writes and before calling `insert`.
 
 **FULL** (default): `slots[i]` holds block `hashes[start + i]`. With `matched` the prefix the tree already holds:
 
@@ -299,7 +310,7 @@ Remote operations act on another node's tree through its gRPC endpoint. The firs
 
 - A bad rank (own, negative, out of range) gives `BAD_TARGET`, in `remote_status` for inserts; nothing throws.
 - A rank without a `/peers` entry gives `UNAVAILABLE` without sending. So does a peer marked down after an `UNAVAILABLE` or a timeout, until it registers again or a backoff (1 s, doubling to 30 s) lets one request probe it.
-- A request that reaches a restarted target is refused with `STALE_TARGET`.
+- A restarted server rejects requests from an old gRPC session with `STALE_TARGET`. A new session can address the same rank, so discard old slot IDs after a restart or reset.
 - `TIMEOUT` and `UNAVAILABLE` do not tell whether the target ran the operation: do not assume that slots it may have allocated are free. `RESOURCE_EXHAUSTED` and `STALE_TARGET` mean it did not run. An allocation or query that waited past its deadline on the target is not run; inserts, recycles, releases and dedup requests always run.
 - One operation carries at most `MAX_REMOTE_OP_BLOCKS` (134,217,471) blocks; more is `BAD_REQUEST`.
 
@@ -433,6 +444,7 @@ Audits the local tree for held locks, slots allocated but neither inserted nor r
 | `full`, `swa`, `mamba` | One `Pool` per slot pool: `enabled`, `total`, `used`, `in_tree`, `leaked` (allocated, not in the tree), `dangling` (in the tree, free or out of range), `duplicate` (in the tree more than once), `held` (held for write-back). |
 | `nodes_with_refs`, `ref_total` | Pinned nodes and the sum of their pins. |
 | `nodes_reachable`, `nodes_in_pool` | Nodes reachable from the root, and the node pool's count. |
+| `persist` | [Checkpoint and recovery counters](#recovery-outcomes) shared with `server.stats()["persist"]`. |
 | `describe()` | One line per failure; `"healthy\n"` when healthy. |
 
 ## 4. Types and enums
@@ -565,9 +577,19 @@ The server goes from `starting` to `waiting` (no geometry yet), `configuring` an
 | `wait_ready(timeout_s)` | Blocks until `ready`. `TimeoutError` while waiting or configuring, `RuntimeError` after a failed configuration. |
 | `describe()` | The `NodeInfo` ([5.2](#52-radixshmemradixclient)). |
 | `nodes()` | Every live server of the cluster as a dict (`node_name`, `role`, `rank`, `mode`, `data_plane`, `endpoint`), ranked nodes first. |
-| `stats()` | A dict of counters: transfers, jobs, the index and its pools, and `writeback` when write-back runs. |
+| `stats()` | Counters for transfers, jobs, the index and its pools. Includes `writeback` when active and [`persist`](#recovery-outcomes) when the index exists and checkpointing is enabled. |
 | `close()` | Stops the server. It first removes the routes of its tree's nodes from the RHT, so peers stop picking it, then stops serving them and leaves the cluster. A killed server leaves its routes until it rejoins. |
 | `mode`, `geometry`, `endpoint`, `index`, `writeback_handler` | Properties; `index` is the `_core.RadixServer`. |
+
+#### Restarting a persistent index
+
+Each node restores its local tree and republishes its routes. Wait for all nodes to report READY before resuming cross-node transfers.
+
+All local processes must share the same `/dev/shm` mount. Keep lock files in place across restarts.
+
+If the [index UUID](#geometry-and-index-identity) changes or `index_id` is empty, stop new requests, drain outstanding I/O and call `client.close()`. Release all references to the old index before reconnecting. The server waits for clients to release their shared locks before reusing slots.
+
+See [persistent index-only storage](#57-persistent-index-only-storage) for storage and writer requirements.
 
 ### 5.2 `radixshmem.RadixClient`
 
@@ -587,6 +609,7 @@ client.wait_ready()
 | `slot_view(slot, kind=FULL)` | The bytes of one slot. |
 | `pull_async(...)`, `push_async(...)` | Below. |
 | `wait(job, timeout=None)`, `wait_any(jobs, timeout=None)`, `cancel(job)` | Wait for one job, for the first of several, or give up a pull. |
+| `index_changed()` | Compares the attached UUID with a fresh Describe. Returns false before attach. RPC errors propagate. |
 | `close()` | Closes the client; pushes not finished complete with `complete=False`. |
 
 Other attributes are those of `index`: `client.query(...)`, `client.insert(...)`, `client.allocate_slots(...)` and the rest of [5.5](#55-radixshmem_core). `local_read_only=True` attaches the index read-only, as in [3.1](#31-construction); `pull_async`, `push_async`, `insert`, `allocate_slots`, `recycle_slots` and `reset` then raise `RuntimeError`.
@@ -605,9 +628,15 @@ Writes the path `hashes` from local slots to node `rank` and publishes it there.
 
 A transfer that fails while the engine still holds its batch is answered `"in flight"`: the data may still land, so its destination slots stay allocated. A pull's local slots go back once the server's next release of the batch succeeds (it retries every second), unless the tree was reset meanwhile; until then `check_health` reports them as leaked and `RadixServer.stats()["zombies"]` counts the batches. A push's slots on the target stay in its reservation: the server renews the lease while the engine holds the batch and returns the slots with `remote_recycle(lease_id)` once it is released. A push whose result the client never gets (server unreachable) leaves its slots to the lease. A batch the engine never lets go keeps its slots. A pull's items name the peer run its query was answered by, a push's the run the target was in before it reserved the slots: after the peer restarts, the server opens its new data segment for items of the new run and fails, without a transfer, items of the old one.
 
-`Geometry(block_size, full_slot_bytes=0, swa_slot_bytes=0, swa_window_blocks=0, mamba_slot_bytes=0, full_slots=0, swa_slots=0, mamba_slots=0, slot_align=0, register_chunk_tokens=0, hash_scheme="")` is the client's slot shape. A data-mode server takes the byte sizes and sizes the pools from `data_bytes`; an index-only server takes the counts. A pool exists when its bytes or its count is > 0; `slot_align` and `register_chunk_tokens` `0` mean the server's default. `hash_scheme` names how the client derives block hashes (`""` = `xxh64-v1`, `compute_hashes`); a client or cluster node with another scheme is refused like any geometry mismatch. `radixshmem.check_pools_aligned(index, store)` checks that the index pools match the SlotStore pools.
+#### Geometry and index identity
 
-`NodeInfo` fields: `mode`, `data_plane`, `index_name`, `data_name`, `hugepage_path`, `geometry`, `rank`, `world_size`, `node_name`, `segment`, `data_bytes`, `last_error`, `swa_ratio`, `mamba_ratio`, `role`, `index_id`. `index_id` is `"<uuid>.<reset generation>"` (`""` before the index is up): the uuid is drawn each time the server brings an index up and the generation counts resets, so it changes whenever the index starts over. A client that keeps data outside the server (the storage an index-only server's slots name) compares it with the id it recorded to tell whether the index still describes that data. It is read over RPC: a process attached to the old region of a restarted server must ask the server and compare.
+`Geometry(block_size, full_slot_bytes=0, swa_slot_bytes=0, swa_window_blocks=0, mamba_slot_bytes=0, full_slots=0, swa_slots=0, mamba_slots=0, slot_align=0, register_chunk_tokens=0, hash_scheme="", storage_id="", slot_meta_path="")` is the client's slot shape. A data-mode server computes slot counts from `data_bytes` and the slot sizes. An index-only server takes the counts directly. FULL is required. SWA needs `swa_window_blocks > 0`. Zero for `slot_align` or `register_chunk_tokens` selects the server default. `radixshmem.check_pools_aligned(index, store)` checks that the index pools match the SlotStore pools.
+
+`hash_scheme` names the client's prefix hash scheme (`""` = `xxh64-v1`, `compute_hashes`). All clients and cluster nodes must agree on it. [Persistent storage](#configure-the-server-and-storage) also requires a stable `storage_id` (1–255 UTF-8 bytes) and an absolute `slot_meta_path` on the server. With persistence off, the server ignores both fields.
+
+`NodeInfo` exposes `mode`, `data_plane`, `index_name`, `data_name`, `hugepage_path`, `geometry`, `rank`, `world_size`, `node_name`, `segment`, `data_bytes`, `last_error`, `swa_ratio`, `mamba_ratio`, `role`, `index_id` and `persist_enabled`. Check `RadixClient(name).info.persist_enabled` before Configure. In a cluster, `index_name` is empty until READY.
+
+`client.status().index_id` is `"<uuid>.<reset generation>"`, or `""` before the index is up. A reset invalidates old slot IDs and results but keeps the same UUID. If the UUID changes or disappears, `client.index_changed()` returns true and the client must [reconnect](#restarting-a-persistent-index).
 
 Exceptions, all `RuntimeError`: `ServerNotReady` (with `mode` and `last_error`), `GeometryMismatch`, `DataPlaneUnavailable`, `ServerBusy` (the server's job table is full).
 
@@ -646,7 +675,7 @@ The server moves slots through a `radixshmem.transfer.TransferBackend` chosen by
 
 The C++ classes, with these differences:
 
-- `RadixServer(config)`, and `RadixServer(name, ShmConfig)`, which bootstraps. `ShmConfig(...)` takes its fields as keywords; `RadixServerConfig()` is set by attribute (`cfg.rpc_port = 31001`). `RadixClientConfig` is not exported: the client constructors are `RadixClient(name, local_read_only=False)` and `RadixClient(server)`.
+- `RadixServer(config)`, and `RadixServer(name, ShmConfig)`, which bootstraps. `ShmConfig(...)` takes its fields as keywords; `RadixServerConfig()` is set by attribute (`cfg.rpc_port = 31001`). `RadixClientConfig` is not exported: the client constructors are `RadixClient(name, local_read_only=False, writer_lock=True, hugepage_path="/dev/hugepages")` and `RadixClient(server)`.
 - Arrays are numpy: `uint64` hashes, `int32` slots, `int64` token ids. Result fields are read-only; slot vectors are `int32` arrays.
 - `insert(hashes, slots, start=0, auto_recycle=True, *, component=ComponentType.FULL)`; `len(slots)` is `num_slots`.
 - `query(hashes, mask=COMPONENT_MASK_FULL, local_only=False, lock=False, update_meta=True)`; a `ComponentType` as `mask` raises `TypeError`. `ComponentQueryResult` has `full_fragments` as `[(source_rank, offset, slots)]`, `swa_source_rank`, `swa_start`, `swa_slots`, and `mamba` as `None` or `(source_rank, slot_id)`.
@@ -675,7 +704,38 @@ Each message is `[topic, seq, payload]`: `topic` is `b""`, `seq` an 8-byte big-e
 
 `node` is the cluster rank (0 standalone); `incarnation` is the uuid of `NodeInfo.index_id`; hashes are signed 64-bit, the bits the clients inserted. The server drains the ring every 10 ms; a batch with no events, sent each idle second, is a heartbeat. When the ring lost entries (the publisher fell a lap behind) the batch leads with `cleared` and carries only what followed the loss. Each subscriber may queue 256 batches; one that falls further behind loses batches.
 
+Consumers must compare the entire `hash_scheme` string, including any content fingerprint, and only combine placements with matching schemes and block sizes. Two models may emit identical token hashes for incompatible KV bytes.
+
 A consumer drops what it knows about a node on a seq gap, a new `incarnation` or `cleared`, then relearns from later events. Limits:
 
+- During checkpoint recovery, the KV-event ring may overflow. Consumers may miss restored blocks that remain in the local index.
 - No snapshot: blocks stored before a consumer joined or reset its view, and still held, are not announced again until they are evicted and stored anew.
 - Only FULL blocks: a node can drop the SWA or Mamba state of a block it still reports.
+
+### 5.7 Persistent index-only storage
+
+`radix-server --persist-dir DIR` (`ServerConfig.persist_dir`) enables checkpoints on an index-only server (`data_bytes=0`). The server saves the mapping from prefix hashes to slots. The storage owner keeps the KV bytes and a slot meta file with the hash of the last complete block in each slot.
+
+#### Configure the server and storage
+
+The server keeps one checkpoint per name. `--persist-interval-s` (`persist_interval_s`, default 60 seconds) sets the checkpoint interval. `--persist-fence-wait-s` (`persist_fence_wait_s`, default 30 seconds) limits how long the server waits for old writers.
+
+For new storage, generate a unique `storage_id` and call `radixshmem.persist.create_slot_meta(path, storage_id, full_slots, swa_slots=0, mamba_slots=0)` once. **Recreating the file invalidates every slot.** Reuse the ID and absolute `slot_meta_path` in [`Geometry`](#geometry-and-index-identity). Include the model and KV layout in `hash_scheme`. Open `meta = radixshmem.persist.SlotMetaWriter(path)` and verify its `storage_id` and `num_slots` before writing.
+
+#### Write a slot
+
+For delegated writes, send the full `index_id` recorded at allocation with the slot IDs. Writers without a mapping call `info = client.wait_ready()` before taking `lock = radixshmem.persist.WriterLock(info.index_name)`. Under the lock, use `client.status()` to verify READY, `index_name`, storage and the supplied `index_id`. Reject the write if verification fails.
+
+Keep the mapping or shared lock until all I/O completes or cancellation is confirmed. Even with checkpointing temporarily disabled, write in this order.
+
+1. Call `meta.invalidate(component, slot)`. Stop if it fails.
+2. Write the KV bytes and wait for all transfers. On failure, leave the slot invalid and stop.
+3. Call `meta.publish(component, slot, block_hash)` with the nonzero prefix hash. On success, call [`client.insert(...)`](#32-insert).
+
+#### Recovery outcomes
+
+On [restart](#restarting-a-persistent-index), the server restores only entries whose hashes match the slot meta file. It never reads the KV bytes. `server.stats()["persist"]` and `HealthReport.persist` report checkpoint failures and dropped blocks.
+
+- Inserts since the last checkpoint can be lost. If the checkpoint is missing or incompatible, the server starts empty.
+- `reset()` leaves slot metadata intact. To clear the cache, stop requests, drain writes and call `meta.invalidate_all()` before `client.reset()`. Also drain and invalidate before changing or rolling back `hash_scheme`.
+- For power-loss protection, call `meta.sync()` after step 1 and make the data durable before step 3. Otherwise, after a machine crash, invalidate all slots before recovery.
